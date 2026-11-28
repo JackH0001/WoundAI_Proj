@@ -400,6 +400,16 @@ actor LiteServiceClient {
         guard [404, 502, 504].contains(response.statusCode),
               let text = String(data: body, encoding: .utf8) else { return false }
         let mime = response.mimeType?.lowercased()
+        // A bare routing 404 can also come from a JSON intermediary.
+        // Keep application errors and any account, operation or receipt fields on the review path.
+        if response.statusCode == 404, mime == "application/json" {
+            // Decoding to a dictionary would hide repeated keys, including conflicting details.
+            let scanner = Scanner(string: text)
+            scanner.caseSensitive = true
+            scanner.charactersToBeSkipped = CharacterSet(charactersIn: " \t\r\n")
+            let routeNotFound = ["{", #""detail""#, ":", #""Not Found""#, "}"]
+            return routeNotFound.allSatisfy { scanner.scanString($0) != nil } && scanner.isAtEnd
+        }
         guard mime == nil || mime == "text/html" || mime == "text/plain" else { return false }
         let message = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if message.isEmpty || message.hasPrefix("<html") || message.hasPrefix("<!doctype html") { return true }

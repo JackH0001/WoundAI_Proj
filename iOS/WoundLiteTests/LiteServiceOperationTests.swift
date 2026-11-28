@@ -844,6 +844,61 @@ extension LiteServiceOperationTests {
         }
     }
 
+    func testBareNotFoundJSONRetainsOnlyAStatusLookupForTheOriginalOperation() async throws {
+        for action in ["prepare", "run"] {
+            let raw = action == "prepare" ? #"{"detail":"Not Found"}"# : " \r\n { \t \"detail\" \n : \"Not Found\" } \r "
+            let missingRoute = Data(raw.utf8)
+            let (fixture, wire, journal, service) = try await setup()
+            let id = fixture.capture_id
+            let ready = ServiceStep(action: "prepare", data: try fixture.bytes(fixture.prepare))
+            let notFound = ServiceStep(action: action, data: missingRoute, code: 404, wait: "7", contentType: "application/json")
+            await wire.plan(action == "run" ? [ready, notFound] : [notFound])
+            let interrupted = try await service.resume(id) { _ in fixture.image }
+            XCTAssertEqual(interrupted.note, "unavailable", action)
+            XCTAssertEqual(interrupted.next, "status", action)
+            guard interrupted.next == "status" else { continue }
+            let restarted = try client(wire, journal, 1007)
+            let saved = try await restarted.stored(id)
+            XCTAssertEqual(saved, interrupted)
+            let expectedReply = action == "prepare" ? fixture.prepare : fixture.completed
+            await wire.plan([ServiceStep(action: "status", data: try fixture.bytes(expectedReply))])
+            let checked = try await restarted.resume(id, statusOnly: true) { _ in
+                XCTFail("Checking the original operation must not load the photo")
+                return nil
+            }
+            XCTAssertEqual(checked.reply, expectedReply)
+            XCTAssertEqual(checked.operation, id)
+            XCTAssertEqual(checked.next, action == "prepare" ? "run" : "none")
+            let requests = await wire.requests()
+            XCTAssertEqual(requests.compactMap { $0.url?.lastPathComponent },
+                           action == "prepare" ? ["prepare", "status"] : ["prepare", "run", "status"])
+        }
+
+        for (status, body) in [
+            (404, #"{"detail":"Not Found","error":"invalid_proof"}"#),
+            (404, #"{"detail":"Not Found","operation":"other"}"#),
+            (404, #"{"detail":"Bad receipt"}"#),
+            (404, #"{"detail":"Not Found","detail":"Wrong"}"#),
+            (404, #"{"detail":"Wrong","detail":"Not Found"}"#),
+            (404, #"{"detail":"Not Found","detail":"Not Found"}"#),
+            (404, #"{"Detail":"not found"}"#),
+            (404, "\u{00A0}" + #"{"detail":"Not Found"}"#),
+            (502, #"{"detail":"Not Found"}"#)
+        ] {
+            let (fixture, wire, journal, service) = try await setup()
+            await wire.plan([ServiceStep(action: "prepare", data: Data(body.utf8), code: status, contentType: "application/json")])
+            let record = try await service.resume(fixture.capture_id) { _ in XCTFail(); return nil }
+            XCTAssertEqual(record.note, "review", body)
+            XCTAssertEqual(record.next, "none", body)
+            let reopened = try await client(wire, journal, 2000).resume(fixture.capture_id, statusOnly: true) { _ in
+                XCTFail("A prior terminal review must not send the photo"); return nil
+            }
+            XCTAssertEqual(reopened, record)
+            let requests = await wire.requests()
+            XCTAssertEqual(requests.count, 1)
+        }
+    }
+
     func testGatewayFormatsPreserveStructuredOrUnrecognizableFailuresForReview() async throws {
         for (body, type, expected) in [("", nil, "unavailable"), ("Not Found", nil, "unavailable"),
                                        ("Bad Gateway", nil, "unavailable"), ("Gateway Timeout", nil, "unavailable"),
