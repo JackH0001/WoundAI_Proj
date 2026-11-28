@@ -341,7 +341,7 @@ jobs:
           python tools/lite_fresh_bootstrap_probe.py --factory --output evidence/fresh-bootstrap-factory-probe.json
       - name: Owner-reviewed bootstrap commands (synthetic backup and terminal only)
         run: |
-          python -m unittest -v test_lite_bootstrap_commands > evidence/bootstrap-command-tests.log 2>&1
+          python -m unittest -v test_lite_bootstrap_commands test_lite_bootstrap_observations test_lite_observer_gcs_once > evidence/bootstrap-command-tests.log 2>&1
           python tools/lite_bootstrap_commands_probe.py --output evidence/bootstrap-command-probe.json
       - name: Bootstrap IAM boundaries and additive rollback rehearsal (no cloud calls)
         run: |

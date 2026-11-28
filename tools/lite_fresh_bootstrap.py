@@ -9,7 +9,7 @@ import copy
 from pathlib import Path
 from lite_attest_state import StateUnavailable, SQLiteStateStore, GCSStateStore, _encode
 from lite_usage_ledger import UsageConflict, digest, _hex, _subject
-from lite_subscription_executor import SignedEvidence, key, canonical, EvidenceContradiction
+from lite_subscription_executor import SignedEvidence, StoredObservation, key, canonical, EvidenceContradiction
 from lite_subscription_runtime import SubscriptionRuntime
 from lite_usage_rollout import UsageRollout
 from lite_usage_cutover import FIRST_INSTALL
@@ -158,7 +158,10 @@ class FreshBootstrapExecutor:
         row = self.observer.load(key('bootstrap-observation', self.plan['namespace']))
         if row is None: raise StateUnavailable('bootstrap observer absent')
         p = self.evidence.verify(row[1], 'observation')
-        if (set(p) != {'kind','namespace','manifest','inventory','writer_fence','route_closed',
+        reference = 'subscription_observation_sha256'
+        if reference in p:
+            _hex(p[reference])
+        if (set(p) - {reference} != {'kind','namespace','manifest','inventory','writer_fence','route_closed',
                        'legacy_disabled','legacy_inflight','bootstrap_inflight','issued_at','expires_at'}
                 or p['namespace'] != self.plan['namespace'] or p['manifest'] != self.identity
                 or p['inventory'] != digest(self.plan['inventory'])
@@ -168,6 +171,19 @@ class FreshBootstrapExecutor:
                 or type(p['bootstrap_inflight']) is not int or p['bootstrap_inflight'] != 0
                 or (after is not None and p['issued_at'] <= after)):
             raise EvidenceContradiction('independent closed-route and drained-writer proof required')
+        # The observer updates these two objects separately. A valid old proof
+        # for this gate can outlive a newer report of a busy subscription writer.
+        # Read between two matching generations of the bootstrap record.
+        subscription = self.plan['subscription']
+        other = StoredObservation(self.runtime.observations, self.evidence, subscription['namespace'])
+        proof = other.observe(subscription, drained=True, expected_signer=row[1]['key_id'],
+                              expected_envelope_digest=p.get(reference))
+        if (proof['issued_at'], proof['expires_at']) != (p['issued_at'], p['expires_at']):
+            raise StateUnavailable('bootstrap and subscription observations cover different windows')
+        latest = self.observer.load(key('bootstrap-observation', self.plan['namespace']))
+        if latest is None or latest[0] != row[0] or canonical(latest[1]) != canonical(row[1]):
+            raise StateUnavailable('bootstrap observation changed during subscription check')
+        self.evidence.verify(row[1], 'observation')
         return row[1]
 
     def _same_day(self):

@@ -147,20 +147,27 @@ class GCSStateStore:
             raise StateUnavailable('security state read failed') from exc
 
     def compare_exchange(self, key_id, expected_revision, state):
+        return self._compare_exchange(key_id, expected_revision, state, attempts=4)
+
+    def compare_exchange_once(self, key_id, expected_revision, state):
+        """Send one conditional upload, including when GCS responds with 429."""
+        return self._compare_exchange(key_id, expected_revision, state, attempts=1)
+
+    def _compare_exchange(self, key_id, expected_revision, state, *, attempts):
         name = self._name(key_id); _revision(expected_revision, creating=True); data = _encode(state)
         try:
             blob = self.bucket.blob(name)
             # GCS can throttle repeated mutations of the same journal object.
             # Retry only an explicit 429, with bounded backoff and the ORIGINAL
             # generation/data. Never rebase here or retry an unknown outcome.
-            for attempt in range(4):
+            for attempt in range(attempts):
                 try:
                     blob.upload_from_string(data, content_type='application/json',
                                             if_generation_match=expected_revision, checksum='crc32c',
                                             timeout=10, retry=None)
                     break
                 except TooManyRequests:
-                    if attempt == 3:
+                    if attempt + 1 == attempts:
                         raise
                     time.sleep(1.1 * (2 ** attempt))
             generation = _revision(blob.generation)
