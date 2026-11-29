@@ -15,7 +15,7 @@ import test_lite_native_purchase as native
 
 
 class IdentityFixture:
-    def __init__(self,host,runtime_fixture=None):
+    def __init__(self,host,runtime_fixture=None,*,namespace='sandbox-candidate'):
         self.h=runtime_fixture or native.Fixture(host);self.now=lambda:self.h.a.now
         self.private=rsa.generate_private_key(public_exponent=65537,key_size=2048)
         k=json.loads(jwt.algorithms.RSAAlgorithm.to_jwk(self.private.public_key()))
@@ -25,7 +25,7 @@ class IdentityFixture:
             fetched_at=self.now()-1,expires_at=self.now()+3599,clock=self.now)
         def store(n):return SQLiteStateStore(self.h.f.root/(n+'.sqlite'))
         self.b=AccountIdentityBridge(runtime=self.h.r,verifier=self.verifier,store=store('identity'),
-            audit_store=store('identity-audit'),namespace='sandbox-candidate',identity_key=b'x'*32)
+            audit_store=store('identity-audit'),namespace=namespace,identity_key=b'x'*32)
     def use(self,n,device):
         a=self.h.accounts.resolve(device);f=self.h.f
         if a['subject'] not in self.days:

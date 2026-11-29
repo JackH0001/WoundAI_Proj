@@ -25,6 +25,7 @@ from lite_disposition_progress import DispositionProgress, CATALOG, SHARED_CATAL
 from lite_disposition_worker import AccountDispositionWorker
 from lite_fenced_store import FencedPrivacy
 from lite_grant_key_custody import AccountGrantCipher, GoogleGrantKeyProvider
+from lite_native_schema import ALL_STORES as NATIVE_STORES, PRODUCTION_NAMESPACE, validate_native_prefix
 from lite_rotating_grant_keys import RotatingGrantCipher, RotatingGrantKeyProvider, shared_settings, shared_mode
 from lite_reconsent import Reconsent
 from lite_research_media_disposition import ResearchMediaDisposition
@@ -44,6 +45,27 @@ WRITE = ('keys', 'grants', 'deletion', 'results', 'progress', 'research', 'resea
          'research_media', 'service_history', 'research_history', 'worker', 'executor')
 AUDIT = tuple(n+'_audit' for n in WRITE if n != 'research')
 STORES = READ + WRITE + AUDIT + ('operations', 'provider_budget', 'provider_budget_audit')
+NATIVE_ROLES = tuple(role for role in STORES if role in NATIVE_STORES)
+
+
+def native_origin(stores, binding, deployment, grant_keys):
+    return digest(['lite-disposition-native-origin/1', deployment['project'], deployment['project_number'],
+                   binding, grant_keys['crypto_key'], {name: stores[name] for name in NATIVE_ROLES}])
+
+
+def native_writer_origin(raw, expected_config):
+    """Derive the independent worker pin from the reviewed native configuration alone."""
+    if not 1 <= len(raw) <= 256 * 1024 or hashlib.sha256(raw).hexdigest() != expected_config:
+        raise ValueError('native writer configuration pin differs')
+    c = loads_json_object_strict(raw.decode())
+    if (c['schema'] != 'lite-native-startup/4' or c['enabled'] is not True or c['namespace'] != PRODUCTION_NAMESPACE
+            or c['apple']['environment'] != 'Production'):
+        raise ValueError('expected production native writer')
+    for name in NATIVE_ROLES:
+        validate_native_prefix('Production', name, c['stores'][name]['prefix'])
+    binding = dict(namespace=c['namespace'], issuer='https://appleid.apple.com', audience=c['app']['bundle'],
+                   identity_key_sha256=c['secrets']['identity']['sha256'])
+    return native_origin(c['stores'], binding, c['deployment'], c['grant_keys'])
 
 
 def exact(v, fields):
@@ -79,7 +101,8 @@ def research_associations(spec, *, native_audit=None, research_state=None):
     return ResearchAssociations(*keys, spec['proofs'])
 
 
-def preflight(raw, *, expected_config, expected_source, expected_image, expected_research_origin, secrets, clock):
+def preflight(raw, *, expected_config, expected_source, expected_image, expected_research_origin, secrets, clock,
+              account_environment='Sandbox', expected_native_origin=None):
     _hex(expected_config); _hex(expected_source, 40); _hex(expected_image)
     if (type(raw) is not bytes or not 1 <= len(raw) <= 65536
             or hashlib.sha256(raw).hexdigest() != expected_config): raise ValueError('bounded pinned configuration required')
@@ -88,18 +111,23 @@ def preflight(raw, *, expected_config, expected_source, expected_image, expected
     has_associations = 'research_associations' in c
     exact(c, expected + (' research_associations' if has_associations else '')
           + (' grant_keys' if 'grant_keys' in c else ''))
-    if c['schema'] not in ('lite-disposition-startup/2','lite-disposition-startup/3') or c['enabled'] is not True:
+    production = c['schema'] == 'lite-disposition-startup/4'
+    if c['schema'] not in ('lite-disposition-startup/2','lite-disposition-startup/3','lite-disposition-startup/4') or c['enabled'] is not True:
         raise ValueError('explicit private disposition enablement required')
+    if account_environment != ('Production' if production else 'Sandbox'):
+        raise ValueError('private worker schema differs from reviewed account environment')
     d = exact(c['deployment'], 'source image project project_number service_account keyring')
     if d['source'] != expected_source or d['image'] != expected_image: raise ValueError('source/image pins differ')
     text(d['project'], r'[a-z][a-z0-9-]{4,28}[a-z0-9]'); text(d['project_number'], r'[1-9][0-9]{5,19}')
     text(d['service_account'], r'[a-z][a-z0-9-]{4,28}[a-z0-9]@'+re.escape(d['project'])+r'\.iam\.gserviceaccount\.com')
     text(d['keyring'], r'projects/'+re.escape(d['project'])+r'/locations/asia-east1/keyRings/[A-Za-z0-9_-]+')
-    shared = c['schema'] == 'lite-disposition-startup/3'
-    if shared != ('grant_keys' in c): raise ValueError('shared keys require private schema 3')
+    shared = c['schema'] in ('lite-disposition-startup/3', 'lite-disposition-startup/4')
+    if shared != ('grant_keys' in c): raise ValueError('shared keys require a shared-key worker profile')
     if shared: shared_settings(c['grant_keys'], d['keyring'])
     b = exact(c['binding'], 'namespace issuer audience identity_key_sha256')
     _subject(b['namespace']); _hex(b['identity_key_sha256'])
+    if (b['namespace'] == PRODUCTION_NAMESPACE) != production:
+        raise ValueError('private worker and native account namespaces differ')
     if b['issuer'] != 'https://appleid.apple.com' or b['audience'] != 'com.woundai.lite': raise ValueError('Lite binding required')
     validate_manifest(c['manifest'], expected_manifest=c['manifest_sha256'], expected_source=expected_source, expected_image=expected_image)
     limits = validate_policy(c['provider_budget'], digest(c['provider_budget']))
@@ -146,8 +174,18 @@ def preflight(raw, *, expected_config, expected_source, expected_image, expected
         if name != 'research':
             if loc['bucket'] == research['bucket']:
                 raise ValueError('research security bucket must be dedicated')
-            text(loc['prefix'], r'lite-(?:native|disposition|research)/[a-z0-9_-]{1,64}/[a-z0-9_-]{1,64}')
+            if not production:
+                text(loc['prefix'], r'lite-(?:native|disposition|research)/[a-z0-9_-]{1,64}/[a-z0-9_-]{1,64}')
+            elif name in NATIVE_ROLES:
+                validate_native_prefix(account_environment, name, loc['prefix'])
+            elif loc['prefix'] != f'lite-disposition-production/{PRODUCTION_NAMESPACE}/{name}':
+                raise ValueError('production disposition prefix differs from its reviewed role')
         locations.append(('gcs', loc['bucket'], loc['prefix']))
+    if production:
+        if native_origin(c['stores'], b, d, c['grant_keys']) != expected_native_origin:
+            raise ValueError('private worker and production native writer origins differ')
+    elif expected_native_origin is not None:
+        raise ValueError('production writer pin requires the production worker')
     if media['bucket'] not in c['buckets'] or media['bucket'] in {x[1] for x in locations}:
         raise ValueError('separate research media bucket required')
     if {x[1] for x in locations} | {media['bucket']} != set(c['buckets']): raise ValueError('unused bucket')
@@ -236,9 +274,10 @@ class CloudProviders:
 
 
 def build_disposition(raw, *, expected_config, expected_source, expected_image, expected_research_origin, secrets, providers=None,
-                      clock=lambda:int(time.time())):
+                      clock=lambda:int(time.time()), account_environment='Sandbox', expected_native_origin=None):
     c, signers, secret = preflight(raw, expected_config=expected_config, expected_source=expected_source,
-        expected_image=expected_image, expected_research_origin=expected_research_origin, secrets=secrets, clock=clock)
+        expected_image=expected_image, expected_research_origin=expected_research_origin, secrets=secrets, clock=clock,
+        account_environment=account_environment, expected_native_origin=expected_native_origin)
     p = CloudProviders() if providers is None else providers
     try:
         p.connect(c, clock=clock)
@@ -260,6 +299,11 @@ def build_disposition(raw, *, expected_config, expected_source, expected_image, 
         if any(location(store)[:2] == ('gcs', route['bucket']) for n, store in s.items() if n != 'research'):
             raise ValueError('resolved auxiliary state shares research security bucket')
         locs = [location(x) for x in s.values()]
+        if account_environment == 'Production':
+            for role, loc in zip(s, locs):
+                pin = c['stores'][role]
+                if loc[0] == 'gcs' and loc != ('gcs', pin['bucket'], pin['prefix']):
+                    raise ValueError('resolved production store differs from its reviewed role')
         if any(overlaps(a,b) for i,a in enumerate(locs) for b in locs[i+1:]): raise ValueError('resolved storage overlaps')
         if any(loc[0]=='gcs' and loc[1]==c['media']['bucket'] for loc in locs): raise ValueError('resolved state shares research media')
         budget = ProviderBudget(policy=c['provider_budget'],expected=digest(c['provider_budget']),
@@ -284,7 +328,7 @@ def build_disposition(raw, *, expected_config, expected_source, expected_image, 
     scope = life.scope; namespace = c['binding']['namespace']
     # Native baseline must already exist. This factory cannot silently start a
     # fresh account/key/progress history after configuration or evidence loss.
-    shared = c['schema']=='lite-disposition-startup/3'
+    shared = c['schema'] in ('lite-disposition-startup/3', 'lite-disposition-startup/4')
     mode = (shared_mode(scope,c['deployment']['keyring'],c['grant_keys']) if shared else
         dict(v=1,scheme='account-kms-envelope-1',scope=scope,keyring=c['deployment']['keyring']))
     catalog = SHARED_CATALOG if shared else CATALOG
@@ -339,5 +383,17 @@ def application(environment=None):
         raise ValueError('bounded regular configuration required')
     try:
         return build_disposition(path.read_bytes(),expected_config=env[names[1]],expected_source=env[names[2]],
-            expected_image=env[names[3]],secrets=env[names[4]],expected_research_origin=env[names[5]]).create_app()
+            expected_image=env[names[3]],secrets=env[names[4]],expected_research_origin=env[names[5]],
+            account_environment=env.get('LITE_DISPOSITION_ACCOUNT_ENVIRONMENT', 'Sandbox'),
+            expected_native_origin=env.get('LITE_DISPOSITION_NATIVE_ORIGIN_SHA256')).create_app()
     except Exception: raise RuntimeError('private disposition startup refused; preserve evidence') from None
+
+
+if __name__ == '__main__':
+    import argparse
+    parser = argparse.ArgumentParser(description='Read the independently reviewed native writer settings to derive the worker origin pin.')
+    parser.add_argument('--native-config', required=True, type=Path)
+    parser.add_argument('--sha256', required=True)
+    args = parser.parse_args()
+    with args.native_config.open('rb') as source:
+        print(native_writer_origin(source.read(256 * 1024 + 1), args.sha256))

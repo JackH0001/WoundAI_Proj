@@ -208,7 +208,7 @@ jobs:
           python tools/lite_disposition_executor_probe.py --output evidence/disposition-executor-probe.json
       - name: Private disposition startup and package (synthetic only)
         run: |
-          python -m unittest -v test_lite_disposition_startup test_lite_disposition_package > evidence/disposition-startup-tests.log 2>&1
+          python -m unittest -v test_lite_disposition_startup test_lite_disposition_production test_lite_disposition_package > evidence/disposition-startup-tests.log 2>&1
           python tools/lite_disposition_startup_probe.py --output evidence/disposition-startup-probe.json
       - name: Durable provider budget and real SDK transport boundaries (synthetic only)
         run: |

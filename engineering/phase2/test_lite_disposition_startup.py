@@ -45,13 +45,15 @@ class Providers:
 
 
 class Fixture:
+    operation_prefix='lite-native/test/operations'
+
     def __init__(self,host):
         init=startup.GoogleGrantKeyProvider.__init__
         def region(provider,*,session,keyring):
             return init(provider,session=session,keyring=keyring.replace("/locations/test/","/locations/asia-east1/"))
         with patch.object(startup.GoogleGrantKeyProvider,"__init__",region):self.f=WorkerFixture(host)
         f=self.f
-        f.f.ops.store=GCSStateStore(f.service_bucket,prefix='lite-native/test/operations')
+        f.f.ops.store=GCSStateStore(f.service_bucket,prefix=self.operation_prefix)
         f.service=ServiceResultHistory(disposition=f.f.results,store=f.service.jobs,audit_store=f.service.audit,
             policy=dict(v=1,id='synthetic-v1',bucket=f.service_bucket.name,prefix=f.f.ops.store.prefix))
         self.security = HistoryBucket()

@@ -26,6 +26,36 @@ routes, rather than Python module imports alone, enforce these operation limits.
 
 ## Startup contract
 
+### Production account storage
+
+The Production revision uses `lite-disposition-startup/4` with
+`LITE_DISPOSITION_ACCOUNT_ENVIRONMENT=Production`. As in native startup/4,
+the binding namespace is `native-production` and the shared KMS key is pinned.
+The Sandbox worker remains on schema 2 or 3 with the default account environment.
+
+Derive `LITE_DISPOSITION_NATIVE_ORIGIN_SHA256` from the reviewed personal
+service's startup/4 JSON, using that service's independently verified
+configuration SHA-256. The command prints the digest and only reads the
+configuration file. Mounts holding secret values are unnecessary.
+
+```sh
+PYTHONPATH=Backend/Flask python -m lite_disposition_startup \
+  --native-config "$NATIVE_CONFIG" --sha256 "$NATIVE_CONFIG_SHA256"
+```
+
+This digest binds the project, account identity scope, KMS key resource and
+all bucket/prefix pairs shared with the native writer. Each shared role uses
+`lite-native-production/native-production/<role>`. Worker-owned jobs, budgets
+and audits use `lite-disposition-production/native-production/<role>`.
+Keep the separate research writer's media/security origin pin and its verified
+cross-service associations. A pending research link leaves its media intact.
+
+A restarted worker reads the existing account closure, original plan, command
+and budget journals. For an uncertain run, inspect the journal, confirm the old
+worker has drained, then supply the signed replacement and independent drain
+proof. Replaying a completed command returns its receipt. With shared keys the
+receipt continues to list pending backup/key retirement after current lanes finish.
+
 - Required environment: `LITE_DISPOSITION_CONFIG`, `LITE_DISPOSITION_CONFIG_SHA256`,
   `LITE_DISPOSITION_SOURCE`, `LITE_DISPOSITION_IMAGE_SHA256`, `LITE_DISPOSITION_SECRETS`,
   `LITE_DISPOSITION_RESEARCH_ORIGIN_SHA256`, and `DISABLE_GCS_PYTHON_CLIENT_OTEL_BUCKET_METADATA=true`.
