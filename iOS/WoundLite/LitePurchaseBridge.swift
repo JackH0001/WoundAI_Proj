@@ -1,6 +1,6 @@
 import Foundation
 
-enum LitePurchaseFailure: Error, Equatable { case invalid, accountMismatch, accountChanged, unavailable, journalConflict, offerChanged, contextExpired }
+enum LitePurchaseFailure: Error, Equatable { case invalid, accountMismatch, accountChanged, unavailable, journalConflict, offerChanged, contextExpired, contextServiceUnavailable }
 
 /// Only the reviewed one-month product is offered. Storefront belongs to the
 /// quote, even where two storefronts use the same currency and display price.
@@ -94,6 +94,10 @@ struct LiteSignedPurchaseTransport: LiteAuthenticatedTransport {
         self.origin=origin; self.environment=environment; self.transport=transport
     }
     func installation() async throws -> String { try await transport.installation() }
+    private struct ContextOutage: Decodable {
+        let error: String
+        let keep_local: Bool
+    }
     private func send<T: Decodable>(_ path: String, body: [String:String], owner: String, as type:T.Type) async throws -> T {
         guard try await installation() == owner else { throw LitePurchaseFailure.accountMismatch }
         var request = URLRequest(url:origin.appendingPathComponent("api/v1/lite/purchase/"+path))
@@ -103,8 +107,15 @@ struct LiteSignedPurchaseTransport: LiteAuthenticatedTransport {
         guard try await installation() == owner, data.count <= 20000,
               response.url?.scheme == origin.scheme, response.url?.host == origin.host,
               response.url?.port == origin.port, response.url?.path == request.url?.path,
-              response.url?.query == nil, response.url?.fragment == nil, response.url?.user == nil, response.url?.password == nil,
-              response.statusCode == 200 else { throw LitePurchaseFailure.unavailable }
+              response.url?.query == nil, response.url?.fragment == nil, response.url?.user == nil,
+              response.url?.password == nil else { throw LitePurchaseFailure.unavailable }
+        if path == "context", body["mode"] == nil, response.statusCode == 503, response.mimeType == "application/json" {
+            if let problem = try? JSONDecoder().decode(ContextOutage.self, from: data),
+               problem.error == "lite_purchase_unconfirmed", problem.keep_local {
+                throw LitePurchaseFailure.contextServiceUnavailable
+            }
+        }
+        guard response.statusCode == 200 else { throw LitePurchaseFailure.unavailable }
         return try JSONDecoder().decode(type,from:data)
     }
     func context(operation: String, existingOnly: Bool = false) async throws -> LitePurchaseContext {
@@ -346,7 +357,10 @@ enum LitePurchaseUpdate: Sendable { case event(LitePurchaseEvent), invalid }
         let c: LitePurchaseContext
         do { c = try await context(for: account, generation: generation) }
         catch LitePurchaseFailure.accountChanged { failed(LitePurchaseFailure.accountChanged); return }
-        catch {
+        catch LitePurchaseFailure.contextServiceUnavailable {
+            message = "訂閱服務暫時無法使用。這次未開啟 Apple 付款，請稍後回到方案頁查看。"
+            return
+        } catch {
             message = "服務帳號尚未核對，尚未向 Apple 發起購買。請確認連線並登入原服務帳號後再試。"
             return
         }
@@ -398,7 +412,10 @@ enum LitePurchaseUpdate: Sendable { case event(LitePurchaseEvent), invalid }
         let c: LitePurchaseContext
         do { c = try await context(for: account, generation: generation) }
         catch LitePurchaseFailure.accountChanged { failed(LitePurchaseFailure.accountChanged); return }
-        catch {
+        catch LitePurchaseFailure.contextServiceUnavailable {
+            message = "訂閱服務暫時無法使用。這次尚未向 Apple 查詢，請稍後再按「恢復購買」。"
+            return
+        } catch {
             message = "服務帳號尚未核對，尚未向 Apple 查詢既有訂閱。請確認連線並登入原服務帳號後再試。"
             return
         }

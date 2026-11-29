@@ -995,10 +995,93 @@ private actor PurchaseWire:LiteAuthenticatedTransport {
     func requests()->[URLRequest]{sent}
     func send(_ request:URLRequest,installation:String) async throws->(Data,HTTPURLResponse){
         guard owner==installation else{throw LitePurchaseFailure.accountMismatch};sent.append(request)
-        return(payload,HTTPURLResponse(url:alternate ?? request.url!,statusCode:status,httpVersion:nil,headerFields:[:])!)
+        return(payload,HTTPURLResponse(url:alternate ?? request.url!,statusCode:status,httpVersion:nil,headerFields:["Content-Type": "application/json"])!)
     }
 }
 @MainActor final class LitePurchaseHTTPTests:XCTestCase {
+    private let unavailableBody = Data(#"{"error":"lite_purchase_unconfirmed","keep_local":true}"#.utf8)
+    private let purchaseOutage = "訂閱服務暫時無法使用。這次未開啟 Apple 付款，請稍後回到方案頁查看。"
+    private let restoreOutage = "訂閱服務暫時無法使用。這次尚未向 Apple 查詢，請稍後再按「恢復購買」。"
+
+    func testContextOutageForSignedInAccountShowsActionSpecificGuidanceWithoutApplePaymentOrSync() async throws {
+        for restore in [false, true] {
+            let wire = PurchaseWire()
+            await wire.plan(unavailableBody, code: 503)
+            let http = try LitePurchaseHTTPService(origin: URL(string: "https://synthetic.invalid")!,
+                                                   environment: "Sandbox", transport: wire)
+            let provider = PurchaseProvider(), journal = PurchaseJournal()
+            let store = LiteNativePurchaseStore(service: http, provider: provider, journal: journal,
+                                                accountGeneration: { 7 })
+            let account = LiteNativeSession.PurchaseAccount(generation: 7, token: purchaseToken)
+            await store.loadOffer()
+            if restore {
+                await store.restore(for: account, currentAccount: { account })
+            } else {
+                let offer = try XCTUnwrap(store.offer)
+                await store.purchase(accepting: offer, for: account)
+            }
+            let expected = restore ? restoreOutage : purchaseOutage
+            let english = restore
+                ? "The subscription service is temporarily unavailable. Apple has not been asked to restore purchases. Try Restore Purchases again later."
+                : "The subscription service is temporarily unavailable. No Apple payment sheet opened for this attempt. Check the plan page again later."
+            XCTAssertEqual(store.message, expected)
+            XCTAssertEqual(LiteServiceCopy.text(store.message, locale: Locale(identifier: "zh-Hant")), expected)
+            XCTAssertEqual(LiteServiceCopy.text(store.message, locale: Locale(identifier: "en")), english)
+            let requests = await wire.requests()
+            XCTAssertEqual(requests.map { $0.url?.path }, ["/api/v1/lite/purchase/context"])
+            XCTAssertEqual(provider.purchases, 0)
+            XCTAssertEqual(provider.restoreCalls, 0)
+            XCTAssertEqual(provider.finishes, 0)
+            let rows = await journal.values()
+            XCTAssertTrue(rows.isEmpty)
+        }
+    }
+
+    func testOtherContextResponsesRetainAccountGuidance() async throws {
+        let wire = PurchaseWire()
+        let http = try LitePurchaseHTTPService(origin: URL(string: "https://synthetic.invalid")!,
+                                               environment: "Sandbox", transport: wire)
+        let provider = PurchaseProvider()
+        let store = LiteNativePurchaseStore(service: http, provider: provider, journal: PurchaseJournal(), accountGeneration: { 7 })
+        let account = LiteNativeSession.PurchaseAccount(generation: 7, token: purchaseToken)
+        await store.loadOffer()
+        let offer = try XCTUnwrap(store.offer)
+        let wrongOrigin = URL(string: "https://other.invalid/api/v1/lite/purchase/context")
+        let responses: [(Int, Data, URL?)] = [
+            (401, unavailableBody, nil), (403, unavailableBody, nil), (409, unavailableBody, nil),
+            (503, Data(#"{"error":"other","keep_local":true}"#.utf8), nil),
+            (503, Data(#"{"error":"lite_purchase_unconfirmed","keep_local":false}"#.utf8), nil),
+            (503, Data(#"{"error":"lite_purchase_unconfirmed","keep_local":1}"#.utf8), nil),
+            (503, unavailableBody, wrongOrigin)
+        ]
+        for (status, body, url) in responses {
+            await wire.plan(body, code: status, url: url)
+            await store.purchase(accepting: offer, for: account)
+            XCTAssertTrue(store.message.contains("尚未向 Apple 發起購買"))
+            XCTAssertFalse(store.message.contains("訂閱服務暫時無法使用"))
+            await store.restore(for: account, currentAccount: { account })
+            XCTAssertTrue(store.message.contains("尚未向 Apple 查詢既有訂閱"))
+            XCTAssertFalse(store.message.contains("訂閱服務暫時無法使用"))
+        }
+        XCTAssertEqual(provider.purchases, 0)
+        XCTAssertEqual(provider.restoreCalls, 0)
+    }
+
+    func testConfirmOutageAfterPaymentNeverUsesPrepaymentGuidance() async throws {
+        let wire = PurchaseWire(), service = PurchaseService()
+        let http = try LitePurchaseHTTPService(origin: service.origin, environment: "Sandbox", transport: wire)
+        let context = try await service.context(operation: String(repeating: "2", count: 32))
+        await wire.plan(unavailableBody, code: 503)
+        do {
+            _ = try await http.confirm(context, event: event())
+            XCTFail("A confirmation outage cannot acknowledge the purchase")
+        } catch {
+            XCTAssertEqual(error as? LitePurchaseFailure, .unavailable)
+        }
+        let requests = await wire.requests()
+        XCTAssertEqual(requests.map { $0.url?.path }, ["/api/v1/lite/purchase/confirm"])
+    }
+
     func testCachedReceiptLookupUsesOnlyTheExistingOperation() async throws {
         let wire = PurchaseWire(), service = PurchaseService(), op = String(repeating: "1", count: 32)
         let saved = try await service.context(operation: op)

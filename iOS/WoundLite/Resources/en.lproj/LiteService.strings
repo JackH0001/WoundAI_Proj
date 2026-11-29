@@ -76,6 +76,8 @@
 "暫時無法讀取原裝置登記。請解鎖後重新核對。" = "The original device registration cannot be read right now. Unlock the device and check again.";
 "有步驟尚待確認，可核對原進度，不會另建要求。" = "Some steps still need confirmation. Check the original progress; no new request will be created.";
 "服務帳號" = "Service account";
+"訂閱服務暫時無法使用。這次未開啟 Apple 付款，請稍後回到方案頁查看。" = "The subscription service is temporarily unavailable. No Apple payment sheet opened for this attempt. Check the plan page again later.";
+"訂閱服務暫時無法使用。這次尚未向 Apple 查詢，請稍後再按「恢復購買」。" = "The subscription service is temporarily unavailable. Apple has not been asked to restore purchases. Try Restore Purchases again later.";
 "服務帳號尚未核對，尚未向 Apple 查詢既有訂閱。請確認連線並登入原服務帳號後再試。" = "The service account is not yet verified. Apple has not been queried for existing subscriptions. Check your connection and sign in to your original service account before trying again.";
 "服務帳號尚未核對，尚未向 Apple 發起購買。請確認連線並登入原服務帳號後再試。" = "The service account is not yet verified. No Apple purchase was started. Check your connection and sign in to your original service account before trying again.";
 "服務帳號已確認。請核對月費，再按訂閱並在 Apple 確認；已有訂閱請使用恢復購買。" = "Service account confirmed. Review the monthly price, tap Subscribe, and confirm with Apple. For an existing subscription, use Restore purchases.";
