@@ -230,3 +230,5 @@
 "目前沒有待確認的登入。若要登入，請點選「使用 Apple 登入」。" = "There is no pending sign-in. To sign in, tap Sign in with Apple.";
 "請查看更新後的方案與月費，再決定是否訂閱。" = "Review the updated plan and monthly price before deciding whether to subscribe.";
 "請重新登入原服務帳號，再按「恢復購買」。" = "Sign in to your original service account, then tap Restore Purchases again.";
+"目前無法確認 App 的商店來源。您仍可使用本機紀錄。" = "The app’s store source could not be verified. You can still use your local records.";
+"個人服務尚未開放。您仍可使用本機紀錄。" = "Personal services are not available yet. You can still use your local records.";

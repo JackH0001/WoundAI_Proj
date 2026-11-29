@@ -1,4 +1,5 @@
 import XCTest
+import StoreKit
 @testable import WoundLite
 
 private let purchaseToken="10000000-0000-4000-8000-000000000001"
@@ -424,6 +425,31 @@ private actor PurchaseJournal:LiteServiceJournal {
         XCTAssertEqual(service.calls, 1)
         XCTAssertEqual(service.contexts, 1)
     }
+    func testRestoreAfterTestFlightUpgradeAssociatesOnlyCurrentEnvironmentWithoutANewPurchase() async {
+        let selector = LiteStoreKitPurchaseProvider(serviceEnvironment: .production)
+        let old = event(environment: "Sandbox", transaction: "101")
+        let current = event(environment: "Production", transaction: "202")
+        for (arrivals, count) in [([old, current], 1), ([old], 0)] {
+            let (service, provider, journal, store) = setup()
+            service.environment = "Production"
+            // Synthesize the signed environment values at the StoreKit trust boundary;
+            // the product selector, restore, validations, and checkpoint use their real implementations.
+            provider.restored = arrivals.compactMap { candidate in
+                selector.existingEvent(verifiedEnvironment: .init(rawValue: candidate.environment)) { candidate }
+            }
+            await store.restore()
+            XCTAssertEqual(service.calls, count)
+            XCTAssertEqual(store.confirmedUpdates, count)
+            XCTAssertEqual(provider.finishes, count)
+            XCTAssertEqual(provider.purchases, 0)
+            XCTAssertEqual(provider.restoreCalls, 1)
+            let rows = await journal.values()
+            let saved = rows.compactMap { try? JSONDecoder().decode(LitePurchaseCheckpoint.self, from: $0) }
+            XCTAssertFalse(saved.contains { $0.event?.transaction == old.transaction })
+            if count == 1 { XCTAssertTrue(saved.contains { $0.event?.transaction == current.transaction }) }
+        }
+    }
+
     func testMixedAccountRestoreBatchDoesNotFinishItsFirstValidEvent() async {
         let (service, provider, _, store) = setup()
         provider.restored = [event(), event("20000000-0000-4000-8000-000000000001")]
@@ -726,7 +752,6 @@ private actor PurchaseJournal:LiteServiceJournal {
 }
 
 #if DEBUG && targetEnvironment(simulator)
-import StoreKit
 import StoreKitTest
 @MainActor final class LiteNativeStoreKitTests:XCTestCase {
     func testNewPurchaseRequiresMatchingVerifiedDistributionAndBundle() throws {
@@ -762,6 +787,24 @@ import StoreKitTest
         XCTAssertTrue(session.allTransactions().isEmpty, "A mismatched distribution reached Apple payment")
         XCTAssertEqual(service.calls, 0)
     }
+
+    #if WOUND_LITE_STORE_DISTRIBUTION
+    func testStoreEntryRejectsRealXcodeDistributionBeforeCreatingSessionOrPayment() async throws {
+        let config = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "WoundLiteCommerce", withExtension: "storekit"))
+        let store = try freshCommerceTestSession(url: config)
+        defer { store.clearTransactions() }
+        let distribution = try await AppTransaction.shared.payloadValue
+        XCTAssertEqual(distribution.environment, .xcode)
+        XCTAssertEqual(distribution.bundleID, Bundle.main.bundleIdentifier)
+        do {
+            _ = try await LiteNativeCandidateBinding.installed()
+            XCTFail("The real Xcode app transaction selected a network service")
+        } catch {
+            XCTAssertEqual(error as? LitePurchaseFailure, .purchaseDistributionUnavailable)
+        }
+        XCTAssertTrue(store.allTransactions().isEmpty)
+    }
+    #endif
 
     func testStoreKitCreatesNoTransactionWhenAccountCheckRejectsPayment() async throws {
         let config = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "WoundLiteCommerce", withExtension: "storekit"))
@@ -870,6 +913,16 @@ import StoreKitTest
         await m.purchase(accepting: offer)
         let unfinished=try await p.unfinished();XCTAssertEqual(unfinished.count,1)
         XCTAssertEqual(unfinished.first?.token,purchaseToken);XCTAssertEqual(s.calls,1)
+        let actual = try XCTUnwrap(unfinished.first)
+        let wrongEnvironment = LitePurchaseEvent(transaction: actual.transaction, original: actual.original,
+            token: actual.token, product: actual.product, environment: "Production", signed: actual.signed)
+        do {
+            try await p.finish(wrongEnvironment)
+            XCTFail("A receipt from another environment finished a pending transaction")
+        } catch { XCTAssertEqual(error as? LitePurchaseFailure, .invalid) }
+        let stillPending = try await p.unfinished()
+        XCTAssertEqual(stillPending.map(\.transaction), [actual.transaction])
+
         s.fail=false;await m.purchase(accepting: offer);XCTAssertEqual(s.calls,2)
         let remaining=try await p.unfinished();XCTAssertTrue(remaining.isEmpty)
         await m.restore();XCTAssertEqual(s.calls,2)

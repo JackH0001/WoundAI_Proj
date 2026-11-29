@@ -212,7 +212,7 @@ struct LiteSandboxSignedTransport: LiteAuthenticatedTransport {
                  journal: any LiteServiceJournal, register: @escaping @Sendable () async throws -> String,
                  existing: @escaping @Sendable () async throws -> String?,
                  resumableEnrollment: LiteAttestClient?,
-                 captures: LiteCaptureDraftStore? = nil, access: LiteSandboxAccess, now: @escaping @Sendable () -> Date) throws {
+                 captures: LiteCaptureDraftStore? = nil, serviceEnvironment: LiteNativePurchaseEnvironment = .sandbox, access: LiteSandboxAccess, now: @escaping @Sendable () -> Date) throws {
         guard origin.scheme == "https", origin.host != nil, origin.port == nil, origin.path.isEmpty,
               origin.user == nil, origin.password == nil, origin.query == nil, origin.fragment == nil,
               !origin.absoluteString.contains("%"),
@@ -236,7 +236,7 @@ struct LiteSandboxSignedTransport: LiteAuthenticatedTransport {
             transport: scoped("account", ["challenge", "confirm", "status", "logout", "renew"], ordinary: false)),
             provider: identityProvider, journal: storage("identity-deletion"), now: now)
         access.identity = identity
-        purchases = LiteNativePurchaseStore(service: try LitePurchaseHTTPService(origin: origin, environment: "Sandbox",
+        purchases = LiteNativePurchaseStore(service: try LitePurchaseHTTPService(origin: origin, environment: serviceEnvironment.rawValue,
             transport: scoped("purchase", ["context", "confirm"], ordinary: true)),
             provider: purchaseProvider, journal: storage("purchases"), accountGeneration: { [identity] in identity.generation }, now: now)
         service = try LiteServiceClient(origin: origin,
@@ -254,18 +254,25 @@ struct LiteSandboxSignedTransport: LiteAuthenticatedTransport {
         try sandbox(client: client, window: { [weak anchor] in anchor }, directory: directory)
     }
     static func sandbox(client: LiteAttestClient, window: @escaping () -> ASPresentationAnchor?, directory: URL) throws -> LiteNativeSession {
+        try compose(client: client, window: window, directory: directory, environment: .sandbox)
+    }
+
+    /// A personal service always constructs its StoreKit provider and its HTTP
+    /// verifier with the same environment. Callers supply an environment-specific directory.
+    private static func compose(client: LiteAttestClient, window: @escaping () -> ASPresentationAnchor?,
+                                directory: URL, environment: LiteNativePurchaseEnvironment) throws -> LiteNativeSession {
         let access = LiteSandboxAccess()
         let session = try LiteNativeSession(origin: client.origin,
             transport: LiteSandboxSignedTransport(client: client, access: access),
-            identityProvider: LiteAppleSignInProvider(window: window), purchaseProvider: LiteStoreKitPurchaseProvider(),
+            identityProvider: LiteAppleSignInProvider(window: window), purchaseProvider: LiteStoreKitPurchaseProvider(serviceEnvironment: environment),
             journal: LiteServiceFileJournal(directory: directory), register: { try await client.registeredInstallation() },
             existing: { try await client.existingInstallation() }, resumableEnrollment: client,
-            captures: LiteCaptureDraftStore(directory: directory.appendingPathComponent("capture-drafts")), access: access, now: { Date() })
+            captures: LiteCaptureDraftStore(directory: directory.appendingPathComponent("capture-drafts")), serviceEnvironment: environment, access: access, now: { Date() })
         session.enrollmentKeyID = { try await client.prepareEnrollmentKeyID() }
         // Create the transport lazily. Viewing account settings never registers
         // an installation, re-enables research or sends an association request.
         let configured = AppSettings.backendURL()
-        if configured == LiteBackendConfiguration.dedicatedOrigin, let original = URL(string: configured) {
+        if environment == .sandbox, configured == LiteBackendConfiguration.dedicatedOrigin, let original = URL(string: configured) {
             session.researchLink = try LiteResearchDeletionLink(nativeOrigin: client.origin, researchOrigin: original,
                 native: LiteSandboxSignedTransport(client: client, access: access),
                 research: LiteExistingResearchTransport(origin: original), journal: session.identity.journal)
@@ -287,6 +294,18 @@ struct LiteSandboxSignedTransport: LiteAuthenticatedTransport {
         }
         return session
     }
+
+    #if WOUND_LITE_NATIVE_SANDBOX
+    static func bound(client: LiteAttestClient, scope: LiteNativeCandidateBinding,
+                      window: @escaping () -> ASPresentationAnchor?, support: URL) throws -> LiteNativeSession {
+        guard client.origin == scope.origin, client.audience == scope.environment.audience else {
+            throw LiteAttestFailure.invalidConfiguration
+        }
+        return try compose(client: client, window: window,
+            directory: support.appendingPathComponent(scope.environment.storageDirectory, isDirectory: true),
+            environment: scope.environment)
+    }
+    #endif
 
     /// A fresh installation is expected. Never turn a missing local identity into
     /// a deletion warning, or a locked/corrupt identity into a new registration.

@@ -1,12 +1,21 @@
 import Foundation
 import StoreKit
 
+enum LiteNativePurchaseEnvironment: String {
+    case sandbox = "Sandbox"
+    case production = "Production"
+
+    var storeKit: AppStore.Environment { self == .sandbox ? .sandbox : .production }
+    var audience: String { self == .sandbox ? "woundlite-native-sandbox-v1" : "woundlite-native-production-v1" }
+    var storageDirectory: String { self == .sandbox ? "lite-native-sandbox-v1" : "lite-native-production-v1" }
+}
+
 /// Native purchase adapter for the candidate service and the local StoreKit lab.
 @MainActor final class LiteStoreKitPurchaseProvider: LitePurchaseProvider {
     private var transactions:[String:Transaction]=[:]
     private var quotedProduct: (offer: LiteMonthlyOffer, item: Product)?
     private let environment: AppStore.Environment
-    init() { environment = .sandbox }
+    init(serviceEnvironment: LiteNativePurchaseEnvironment = .sandbox) { environment = serviceEnvironment.storeKit }
     #if DEBUG && targetEnvironment(simulator)
     init(xcodeTest:Bool) { environment = xcodeTest ? .xcode : .sandbox }
     #endif
@@ -60,9 +69,27 @@ import StoreKit
         @unknown default:throw LitePurchaseFailure.unavailable
         }
     }
+    // When TestFlight is replaced with the public app, StoreKit may enumerate
+    // earlier purchases. Never cache, acknowledge, or finish the other scope.
+    func existingEvent(verifiedEnvironment: AppStore.Environment?,
+                       decode: () throws -> LitePurchaseEvent) rethrows -> LitePurchaseEvent? {
+        if (environment == .production && verifiedEnvironment == .sandbox) ||
+            (environment == .sandbox && verifiedEnvironment == .production) { return nil }
+        return try decode()
+    }
+
+    private func existingEvent(_ result: VerificationResult<Transaction>) throws -> LitePurchaseEvent? {
+        let signedEnvironment: AppStore.Environment?
+        if case .verified(let transaction) = result { signedEnvironment = transaction.environment }
+        else { signedEnvironment = nil }
+        return try existingEvent(verifiedEnvironment: signedEnvironment) { try event(result) }
+    }
+
     func unfinished() async throws -> [LitePurchaseEvent] {
         var out:[LitePurchaseEvent]=[]
-        for await r in Transaction.unfinished { out.append(try event(r)) }
+        for await result in Transaction.unfinished {
+            if let parsed = try existingEvent(result) { out.append(parsed) }
+        }
         return out
     }
     func restore() async throws -> [LitePurchaseEvent] {
@@ -71,7 +98,9 @@ import StoreKit
     }
     func knownPurchases() async throws -> [LitePurchaseEvent] {
         var out:[String:LitePurchaseEvent]=[:]
-        for await r in Transaction.currentEntitlements { let e=try event(r);out[e.transaction]=e }
+        for await result in Transaction.currentEntitlements {
+            if let parsed = try existingEvent(result) { out[parsed.transaction] = parsed }
+        }
         for e in try await unfinished() { out[e.transaction]=e }
         return out.values.sorted{$0.transaction<$1.transaction}
     }
@@ -80,7 +109,9 @@ import StoreKit
             let task=Task { [weak self] in
                 for await r in Transaction.updates {
                     guard !Task.isCancelled,let self else{break}
-                    do { continuation.yield(.event(try self.event(r))) }
+                    do {
+                        if let parsed = try self.existingEvent(r) { continuation.yield(.event(parsed)) }
+                    }
                     catch { continuation.yield(.invalid) }
                 }
                 continuation.finish()
@@ -89,7 +120,8 @@ import StoreKit
         }
     }
     func finish(_ event:LitePurchaseEvent) async throws {
-        guard let t=transactions[event.transaction],String(t.originalID)==event.original,
+        guard event.environment == environment.rawValue, let t=transactions[event.transaction],
+              t.environment == environment, t.productID == event.product, String(t.originalID)==event.original,
               t.appAccountToken?.uuidString.lowercased()==event.token else { throw LitePurchaseFailure.invalid }
         await t.finish()
     }

@@ -235,7 +235,10 @@ struct LiteSettingsView: View {
                     Section(LiteServiceCopy.text("個人服務")) {
                         switch nativeSetupNotice {
                         case .missingConfiguration:
-                            Text(copy.text("此測試版本的服務網址尚未設定完成。您仍可使用本機紀錄。"))
+                            Text(LiteServiceCopy.text("個人服務尚未開放。您仍可使用本機紀錄。"))
+                        case .distributionUnavailable(let retry):
+                            Text(LiteServiceCopy.text("目前無法確認 App 的商店來源。您仍可使用本機紀錄。"))
+                            Button(copy.text("重新準備服務入口"), action: retry)
                         case .storageUnavailable(let retry):
                             Text(copy.text("服務資料暫時無法讀取。請解鎖裝置後再試。"))
                             Button(copy.text("重新準備服務入口"), action: retry)
