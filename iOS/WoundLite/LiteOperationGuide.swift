@@ -35,9 +35,9 @@ struct LiteHelpTopic: Identifiable {
                 .init(id: "balance", title: "如何核對今天剩餘的辨識次數？", path: "設定 → 查看個人帳號今日額度",
                       steps: "登入後查看服務回覆的餘額。每日成功辨識免費 2 次、Plus 共 10 次，由同帳戶所有傷口合計。在手機上保存或匯出 PDF 不會扣次。", terms: ["次數", "額度", "用完", "免費", "扣次", "餘額", "quota"]),
                 .init(id: "subscription", title: "在哪裡看月費或恢復購買？", path: "設定 → Plus 方案與價格",
-                      steps: "登入後可查看方案。只有選擇訂閱並在 Apple 確認後才會付款。已有訂閱請點「恢復購買」，視需要登入原服務帳號。", terms: ["月費", "價格", "訂閱", "恢復購買", "付費", "plus", "price", "restore purchases", "restore subscription"]),
+                      steps: "登入前即可查看 Apple 顯示的當地月費。若要訂閱，依提示登入並向 Apple 確認。TestFlight 的測試購買不收費，測試訂閱不會轉到 App Store 正式版。若要恢復既有訂閱，點「恢復購買」，並使用原服務帳號及當時購買的 Apple 帳號。", terms: ["月費", "價格", "訂閱", "恢復購買", "付費", "plus", "price", "restore purchases", "restore subscription"]),
                 .init(id: "billing", title: "怎麼取消續訂或申請退款？", path: "iPhone 或 iPad 的設定 → 您的姓名 → 訂閱",
-                      steps: "也可在 WoundAILite 的設定點「管理 Apple 訂閱」，使用當初購買的 Apple 帳號選擇 WoundAILite Plus，查看續訂日期或取消續訂。申請退款請使用 Apple 帳單支援。", terms: ["取消訂閱", "取消續訂", "取消續費", "自動續費", "自動續訂", "退訂", "退款", "refund", "cancel subscription"]),
+                      steps: "TestFlight 的測試購買不收費。如要管理 App Store 正式版的 Plus，點「管理 Apple 訂閱」，用當時購買的 Apple 帳號查看續訂日期或取消續訂。帳單若有實際扣款，可到 Apple 帳單支援查看購買記錄或申請退款。", terms: ["取消訂閱", "取消續訂", "取消續費", "自動續費", "自動續訂", "退訂", "退款", "refund", "cancel subscription"]),
                 .init(id: "deletion", title: "如何刪除服務帳號？", path: "設定 → 服務登入、訂閱與刪帳 → 服務帳號與刪除",
                       steps: "刪帳會一併要求撤回可對應的研究資料，請先閱讀畫面並核對處理進度。Apple 續訂需另外到系統的訂閱設定管理。", terms: ["刪帳", "刪除帳號", "delete account"]),
             ]

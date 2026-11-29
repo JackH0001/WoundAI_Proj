@@ -18,22 +18,26 @@ struct LiteConsentView: View {
                         Text(copy.text("本次測試只使用紙上標靶或人造模型。請勿拍攝或上傳真人傷口。"))
                             .accessibilityIdentifier("lite.research.betaTargets")
                     }
+                    if let notice = LiteResearchCopy.limitedCaptureNotice {
+                        Text(copy.text(notice)).font(.subheadline)
+                            .accessibilityIdentifier("lite.research.consentCaptureScope")
+                    }
                     if renewingUnsentWithdrawal {
                         Text(copy.text("您正在重新同意研究上傳。僅在確認撤回尚未送出、此服務沒有已登記身分或綁定紀錄後，才會取消這次未送出的撤回。原撤回與本次選擇會保留；舊服務紀錄不會移轉或重傳。"))
                             .font(.subheadline)
                     }
                     if renewingCompletedWithdrawal {
-                        Text(copy.text("先前撤回已完成，已清除的雲端影像與深度不會恢復。這次只重新同意之後新拍攝的資料上傳；舊紀錄、舊待傳及未上傳的本機照片都不會自動補送。沿用原裝置身分，並保留撤回與本次同意的稽核紀錄。"))
+                        Text(copy.text(LiteResearchCopy.limitedCaptureNotice != nil ? "先前撤回已完成。重新同意只適用於之後的研究參與。已清除的雲端資料不會恢復，舊紀錄不會補送。沿用原裝置身分並保留撤回與重新同意紀錄。" : "先前撤回已完成，已清除的雲端影像與深度不會恢復。這次只重新同意之後新拍攝的資料上傳；舊紀錄、舊待傳及未上傳的本機照片都不會自動補送。沿用原裝置身分，並保留撤回與本次同意的稽核紀錄。"))
                             .font(.subheadline)
-                        Text(copy.text("必須取得雲端重新加入的確認，才會開啟研究上傳；中斷時保留同一次要求供核對。"))
+                        Text(copy.text(LiteResearchCopy.limitedCaptureNotice != nil ? "研究服務確認後才完成重新加入。若中斷，可核對同一次要求。" : "必須取得雲端重新加入的確認，才會開啟研究上傳；中斷時保留同一次要求供核對。"))
                             .font(.footnote)
                     }
 
                     box(title: LiteNativeBuild.includesService ? "同意研究上傳" : "🔬 同意研究上傳（啟用自動辨識）", tint: .blue, lines: [
-                        LiteNativeBuild.includesService ? "您可自行圈選，或登入個人服務後明確送出照片供辨識。同意研究上傳會讓符合研究條件的新紀錄進入研究送件流程。" : "拍攝後由雲端 AI 自動圈出傷口，再由您確認或修改。",
+                        LiteResearchCopy.limitedCaptureNotice != nil ? "您可自行圈選，或登入個人服務後選擇傳送照片供辨識。研究同意另外選擇。" : LiteNativeBuild.includesService ? "您可自行圈選，或登入個人服務後明確送出照片供辨識。同意研究上傳會讓符合研究條件的新紀錄進入研究送件流程。" : "拍攝後由雲端 AI 自動圈出傷口，再由您確認或修改。",
                         "研究資料包括照片、量測估算、傷口分組與側別部位。若有 AI 圈選，即使您沒有修邊，也可保存原始輪廓。您確認或修改的輪廓另有紀錄。",
-                        "若拍到 LiDAR 深度，會一併傳送整張深度圖和相機參數。圈選外的物品也可能留下距離資訊。請避開臉部、姓名與證件。隨機安裝代碼可連結同一安裝的歷次資料。",
-                        "已送出的研究照片若有修訂，會同步圈選與量測資料。重新開啟後，原同意期間仍在等候的研究送件也可能續傳。",
+                        LiteResearchCopy.limitedCaptureNotice != nil ? "研究同意涵蓋 LiDAR 的整張深度圖和相機參數。圈選外的物品也可能留下距離資訊。請避開臉部、姓名與證件。隨機安裝代碼可連結同一安裝的歷次資料。" : "若拍到 LiDAR 深度，會一併傳送整張深度圖和相機參數。圈選外的物品也可能留下距離資訊。請避開臉部、姓名與證件。隨機安裝代碼可連結同一安裝的歷次資料。",
+                        LiteResearchCopy.limitedCaptureNotice != nil ? "原同意期間已上傳且仍符合條件的紀錄，若有待同步的修訂，重新開啟研究上傳後可續傳圈選與量測資料。" : "已送出的研究照片若有修訂，會同步圈選與量測資料。重新開啟後，原同意期間仍在等候的研究送件也可能續傳。",
                         "用途：改進傷口辨識與 3D 量測精度的研究與模型訓練。",
                         "本版使用獨立 WoundAILite 服務；舊服務的影像與紀錄不會自動轉移。切換服務後須重新選擇是否上傳。",
                         "可在設定關閉未來上傳；另可要求撤回研究並清除本安裝目前可見的雲端影像與深度。本機紀錄保留；備份、歷史版本、研究標註與既有模型的刪除仍待驗證。",
@@ -57,7 +61,7 @@ struct LiteConsentView: View {
                     Button {
                         onChoose(true)
                     } label: {
-                        Text(copy.text(renewingCompletedWithdrawal ? "重新同意：只啟用之後的新上傳" : renewingUnsentWithdrawal ? "重新同意並取消尚未送出的撤回" : LiteNativeBuild.includesService ? "同意研究上傳" : "同意研究上傳，使用自動辨識"))
+                        Text(copy.text(renewingCompletedWithdrawal ? renewedConsentTitle : renewingUnsentWithdrawal ? "重新同意並取消尚未送出的撤回" : LiteNativeBuild.includesService ? "同意研究上傳" : "同意研究上傳，使用自動辨識"))
                             .frame(maxWidth: .infinity).padding(.vertical, 6)
                     }
                     .buttonStyle(.borderedProminent)
@@ -76,6 +80,10 @@ struct LiteConsentView: View {
             }
             .navigationTitle("WoundAILite")
         }
+    }
+
+    private var renewedConsentTitle: String {
+        LiteResearchCopy.limitedCaptureNotice == nil ? "重新同意：只啟用之後的新上傳" : "重新同意研究"
     }
 
     private var declineTitle: String {
@@ -262,10 +270,15 @@ struct LiteSettingsView: View {
                         .id(consent)
                         .accessibilityIdentifier("lite.research.toggle")
                         .disabled(LitePrefs.researchPausedForAccountDeletion || withdrawal.blocksUploads || withdrawal.busy)
-                    Text(copy.text(consent && !LitePrefs.researchPausedForAccountDeletion
-                         ? "研究送件可包含照片、整張深度圖、原始 AI 圈選與後續修訂，以及量測估算與側別部位。可隨時關閉。"
-                         : LiteNativeBuild.includesService ? "可在本機圈選，或登入後從量測頁選擇個人雲端辨識。個人服務和研究使用分開決定。" : "完全離線：照片與深度只留在手機，輪廓手動圈選。"))
-                        .font(.footnote).foregroundStyle(.secondary)
+                    if let notice = LiteResearchCopy.limitedCaptureNotice {
+                        Text(copy.text(notice)).font(.footnote).foregroundStyle(.secondary)
+                            .accessibilityIdentifier("lite.research.settingsCaptureScope")
+                    } else {
+                        Text(copy.text(consent && !LitePrefs.researchPausedForAccountDeletion
+                             ? "研究送件可包含照片、整張深度圖、原始 AI 圈選與後續修訂，以及量測估算與側別部位。可隨時關閉。"
+                             : LiteNativeBuild.includesService ? "可在本機圈選，或登入後從量測頁選擇個人雲端辨識。個人服務和研究使用分開決定。" : "完全離線：照片與深度只留在手機，輪廓手動圈選。"))
+                            .font(.footnote).foregroundStyle(.secondary)
+                    }
                     if LitePrefs.researchPausedForAccountDeletion {
                         Text(copy.text("因刪帳要求，這部手機已暫停研究上傳。請至帳號刪除頁核對已連結資料的撤回進度。"))
                             .font(.footnote)
@@ -334,11 +347,11 @@ struct LiteSettingsView: View {
                     Text(copy.text("關閉研究上傳只停止未來傳送，不會刪除已上傳資料。以下撤回適用於目前服務、此 App 保有可驗證身分的安裝；不刪除手機紀錄，也不代表其他服務或舊版匿名資料已刪除。"))
                         .font(.footnote).foregroundStyle(.secondary)
                     if withdrawal.record != nil {
-                        Text(copy.text(withdrawal.statusTitle))
+                        Text(copy.withdrawalStatus(withdrawal.statusTitle))
                             .font(.subheadline).bold()
                     }
                     if let message = withdrawal.message {
-                        Text(copy.text(message)).font(.footnote).textSelection(.enabled)
+                        Text(copy.withdrawalStatus(message)).font(.footnote).textSelection(.enabled)
                     }
                     Text(copy.text("歷史版本、備份、既有研究標註及已訓練模型的處理尚未完成驗證，不能保證全部刪除。撤回後本安裝維持離線，不會自動建立新身分或恢復研究上傳。"))
                         .font(.footnote).foregroundStyle(.secondary)
@@ -350,7 +363,7 @@ struct LiteSettingsView: View {
                         Button(copy.text("閱讀說明並重新加入研究")) { confirmedRenewalChoice = false; reviewRenewedConsent = true }
                             .accessibilityIdentifier("lite.research.rejoin")
                             .disabled(withdrawal.busy || submittingRenewal)
-                        Text(copy.text("重新加入只適用於之後的新拍攝，不會恢復已清除資料或補送舊紀錄。"))
+                        Text(copy.text(LiteResearchCopy.limitedCaptureNotice != nil ? "重新加入只適用於之後的研究參與。本版不會補送舊紀錄或恢復已清除的資料。" : "重新加入只適用於之後的新拍攝，不會恢復已清除資料或補送舊紀錄。"))
                             .font(.footnote).foregroundStyle(.secondary)
                     }
                     if submittingRenewal {
@@ -358,7 +371,7 @@ struct LiteSettingsView: View {
                             .accessibilityIdentifier("lite.research.rejoin.progress")
                     }
                     if let renewalResult {
-                        Text(copy.text(renewalResult)).font(.footnote).textSelection(.enabled)
+                        Text(copy.withdrawalStatus(renewalResult)).font(.footnote).textSelection(.enabled)
                             .accessibilityIdentifier("lite.research.rejoin.result")
                     }
                     Button(copy.text(withdrawal.busy ? "處理中…" : (withdrawal.record == nil || withdrawal.cancelledBeforeSubmission || withdrawal.renewed ? "撤回研究並要求清除雲端媒體" : "重試／查核撤回")), role: .destructive) {
@@ -396,7 +409,7 @@ struct LiteSettingsView: View {
             .alert(copy.text(renewalSucceeded ? "已確認重新加入研究" : "重新加入尚未完成"), isPresented: $showRenewalResult) {
                 Button(copy.text("確定"), role: .cancel) { }
             } message: {
-                Text(copy.text(renewalResult ?? LiteWithdrawalFailure.renewalUnconfirmed.localizedDescription))
+                Text(copy.withdrawalStatus(renewalResult ?? LiteWithdrawalFailure.renewalUnconfirmed.localizedDescription))
             }
         }
     }

@@ -10,6 +10,37 @@ import XCTest
         return try XCTUnwrap(PropertyListSerialization.propertyList(from: Data(contentsOf: url), format: nil) as? [String: String])
     }
 
+    func testStoreCaptureLimitMatchesTheCompiledProfileAndPreservesWithdrawalErrors() throws {
+        #if WOUND_LITE_STORE_DISTRIBUTION
+        let restricted = Bundle.main.object(forInfoDictionaryKey: "LiteResearchCaptureEnabled") as? String != "YES"
+        #else
+        let restricted = false
+        #endif
+        XCTAssertEqual(LiteResearchCopy.limitedCaptureNotice != nil, restricted)
+        let title = "已重新同意：僅啟用新的研究上傳"
+        let success = "已確認重新加入。僅新的拍攝可研究上傳；先前撤回、舊待傳版本與手機紀錄保留，不會自動重傳。"
+        let reloaded = "已確認重新加入。僅新的拍攝可研究上傳，先前撤回與手機紀錄保留，舊資料不會自動重傳。"
+        let cancelled = "已保留原撤回與本次重新同意紀錄。這只恢復今後的研究上傳，不代表舊服務資料已刪除或轉移。"
+        for copy in [zh, en] {
+            let problem = LiteWithdrawalFailure.renewalUnconfirmed.localizedDescription
+            XCTAssertEqual(copy.withdrawalStatus(problem), copy.text(problem))
+            if restricted {
+                let note = copy.text(try XCTUnwrap(LiteResearchCopy.limitedCaptureNotice))
+                XCTAssertTrue(note.contains(copy.locale == en.locale ? "new photos" : "新拍的照片"))
+                XCTAssertTrue(note.contains(copy.locale == en.locale ? "original research consent" : "原研究同意"))
+                XCTAssertTrue(note.contains(copy.locale == en.locale ? "edits" : "修訂"))
+                XCTAssertEqual(copy.withdrawalStatus(title), copy.text("已重新同意研究"))
+                for key in [success, reloaded, cancelled] {
+                    XCTAssertTrue(copy.withdrawalStatus(key).contains(copy.locale == en.locale ? "does not send new photos" : "不傳送新拍的研究照片"))
+                }
+            } else {
+                for key in [title, success, reloaded, cancelled] {
+                    XCTAssertEqual(copy.withdrawalStatus(key), copy.text(key))
+                }
+            }
+        }
+    }
+
     func testPackagedTablesPreserveChineseAndFormatArguments() throws {
         let english = try table("en"), chinese = try table("zh-Hant")
         XCTAssertEqual(Set(english.keys), Set(chinese.keys))

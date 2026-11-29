@@ -86,6 +86,23 @@ final class LiteGuideCopyTests: XCTestCase {
         XCTAssertTrue(try steps("subscription").contains("do not purchase again"))
     }
 
+    func testSubscriptionGuideSeparatesTestFlightTransactionsFromAppStoreBilling() throws {
+        let expectations = [
+            (zh, "登入前", "TestFlight 的測試購買不收費", "不會轉到 App Store 正式版", "原服務帳號", "實際扣款"),
+            (en, "before signing in", "TestFlight purchases are free", "do not carry over to the App Store version", "original service account", "actual charge")
+        ]
+        for (locale, price, free, carryOver, account, charge) in expectations {
+            let topics = LiteHelpTopic.topics(personal: true, locale: locale)
+            let subscription = try XCTUnwrap(topics.first { $0.id == "subscription" })
+            let billing = try XCTUnwrap(topics.first { $0.id == "billing" })
+            for phrase in [price, free, carryOver, account] {
+                XCTAssertTrue(subscription.steps.contains(phrase), "\(locale): \(phrase)")
+            }
+            XCTAssertTrue(billing.steps.contains("TestFlight"))
+            XCTAssertTrue(billing.steps.contains(charge))
+        }
+    }
+
     func testModelInstructionsStayWithinAvailableTopicsAndMedicalJudgmentIsExcluded() {
         for locale in [en, zh] {
             let topics = LiteHelpTopic.topics(personal: false, locale: locale)
