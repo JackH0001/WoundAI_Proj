@@ -4,6 +4,11 @@ name: Lite commerce lab (manual)
 # Manual to avoid adding recurring macOS runner cost to unrelated changes.
 on:
   workflow_dispatch:
+    inputs:
+      verify_store_profile:
+        description: Also check that the App Store profile rejects a local Xcode transaction
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -73,6 +78,21 @@ jobs:
           xcrun xcresulttool get test-results summary --path ServiceReleaseTests.xcresult > service-release-summary.json
           xcrun xcresulttool get test-results tests --path ServiceReleaseTests.xcresult > service-release-tree.json
           python3 ../tools/verify_xctest_results.py service-release-summary.json service-release-tree.json
+      - name: Check store distribution before starting a payment
+        if: inputs.verify_store_profile
+        working-directory: iOS
+        run: |
+          set -euo pipefail
+          xcodegen generate --spec project.lite-store.yml
+          xcodebuild test -project WoundAILiteStore.xcodeproj -scheme WoundLite \
+            -configuration Debug -destination "platform=iOS Simulator,id=$LITE_SIMULATOR" \
+            -only-testing:WoundLiteTests/LiteNativeStoreKitTests/testStoreEntryRejectsRealXcodeDistributionBeforeCreatingSessionOrPayment \
+            -test-timeouts-enabled YES -maximum-test-execution-time-allowance 60 -parallel-testing-enabled NO \
+            -derivedDataPath "$RUNNER_TEMP/LiteStoreBuild" -resultBundlePath StoreDistribution.xcresult \
+            CODE_SIGNING_ALLOWED=YES CODE_SIGN_IDENTITY=- 2>&1 | tee store-distribution.log
+          xcrun xcresulttool get test-results summary --path StoreDistribution.xcresult > store-distribution-summary.json
+          xcrun xcresulttool get test-results tests --path StoreDistribution.xcresult > store-distribution-tree.json
+          python3 ../tools/verify_xctest_results.py store-distribution-summary.json store-distribution-tree.json
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -86,3 +106,7 @@ jobs:
             iOS/service-release-tests.log
             iOS/service-release-summary.json
             iOS/service-release-tree.json
+            iOS/StoreDistribution.xcresult
+            iOS/store-distribution.log
+            iOS/store-distribution-summary.json
+            iOS/store-distribution-tree.json

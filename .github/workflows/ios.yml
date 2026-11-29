@@ -76,6 +76,9 @@ jobs:
           brew install xcodegen
           xcodegen generate --spec project.institution.yml
 
+      - name: Verify generated WoundLite store profile
+        run: python3 -B ci/verify_store_profile.py
+
       - name: Show SDK / Simulator list
         run: |
           xcodebuild -version
