@@ -418,10 +418,11 @@ actor LiteServiceClient {
         return ["not found", "bad gateway", "gateway timeout"].contains(message)
     }
 
-    func resume(_ id: String, statusOnly: Bool = false,
+    func resume(_ id: String, statusOnly: Bool = false, expectedOperation: String? = nil,
                 loadJPEG: @Sendable (String) async throws -> Data?) async throws -> LiteServiceRecord {
         guard !busy else { throw LiteServiceFailure.busy }; busy=true; defer { busy=false }
         var (previous,r)=try await read(id)
+        if let expectedOperation, r.operation != expectedOperation { throw LiteServiceFailure.conflict }
         guard try await transport.installation() == r.installation else { throw LiteAttestFailure.identityMismatch }
         guard !statusOnly || r.next == "status" else { return r }
         if r.retryAt > now().timeIntervalSince1970+3600 {

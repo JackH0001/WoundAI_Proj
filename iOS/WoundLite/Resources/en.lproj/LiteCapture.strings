@@ -169,3 +169,6 @@
 "暫時無法確認追蹤名額。這次拍攝仍在，可稍後再按「存入紀錄」。" = "Your capture is still here. Your wound limit could not be checked. Tap “Save record” to try again.";
 "請管理目前追蹤的傷口以騰出名額，再回來存入這次拍攝。" = "Manage the wounds you track to free a slot, then return to save this capture.";
 "查看 Plus：同時追蹤最多 5 處傷口" = "View Plus: track up to 5 wounds at a time";
+"這筆辨識已停止續傳。可在原照片上圈選傷口，再存入紀錄。" = "This analysis has stopped. You can outline the wound on the original photo and save the record.";
+"送出此筆照片供服務辨識" = "Send this saved photo for analysis";
+"無法核對這筆服務紀錄。請先重讀本機服務紀錄。" = "The service record could not be verified. Reload the record on this device.";

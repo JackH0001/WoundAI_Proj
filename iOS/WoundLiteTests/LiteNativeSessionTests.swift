@@ -1283,6 +1283,63 @@ private actor SessionWire: LiteAuthenticatedTransport {
         let counts = await wire.counts(); XCTAssertEqual(counts["service/run"], 1); XCTAssertEqual(counts["service/status"], 1)
     }
 
+    func testSavedRecordStatusButtonCannotUploadWhenReadyOrWhenItsViewIsStale() async throws {
+        let wire = try SessionWire(), journal = SessionJournal(), initial = try runtime(wire, journal)
+        let image = await wire.image(), id = "00000000-0000-0000-0000-000000000001"
+        await initial.identity.signIn()
+        await wire.losePrepareBeforeReady()
+        let waiting = try await initial.performSavedRecordAction(recordID: id, displayed: nil, jpeg: image)
+        XCTAssertEqual(LiteNativeSession.SavedRecordAction(displayed: waiting), .status)
+        let reopened = try runtime(wire, journal, time: sessionTime + 10)
+        let ready = try await reopened.performSavedRecordAction(recordID: id, displayed: waiting, jpeg: image)
+        XCTAssertEqual(LiteNativeSession.SavedRecordAction(displayed: ready), .send)
+        XCTAssertEqual(ready.operation, waiting.operation)
+        let counts = await wire.counts()
+        XCTAssertEqual(counts["service/status"], 1)
+        XCTAssertEqual(counts["service/prepare"], 1)
+        XCTAssertNil(counts["service/run"])
+
+        let staleQuery = try await reopened.performSavedRecordAction(recordID: id, displayed: waiting, jpeg: image)
+        let staleFirst = try await reopened.performSavedRecordAction(recordID: id, displayed: nil, jpeg: image)
+        XCTAssertEqual(staleQuery, ready)
+        XCTAssertEqual(staleFirst, ready)
+        let afterStale = await wire.counts()
+        XCTAssertEqual(afterStale, counts)
+
+        let completed = try await reopened.performSavedRecordAction(recordID: id, displayed: ready, jpeg: image)
+        XCTAssertEqual(completed.note, "confirmed")
+        XCTAssertEqual(completed.operation, waiting.operation)
+        XCTAssertNil(LiteNativeSession.SavedRecordAction(displayed: completed))
+        let done = await wire.counts()
+        XCTAssertEqual(done["service/prepare"], 1)
+        XCTAssertEqual(done["service/status"], 1)
+        XCTAssertEqual(done["service/run"], 1)
+    }
+
+    func testSavedRecordQueryCannotCreateMissingWorkOrAcceptAnotherPhotoOrOperation() async throws {
+        let wire = try SessionWire(), journal = SessionJournal(), first = try runtime(wire, journal)
+        let image = await wire.image(), id = "00000000-0000-0000-0000-000000000001"
+        await first.identity.signIn()
+        await wire.losePrepareBeforeReady()
+        let waiting = try await first.performSavedRecordAction(recordID: id, displayed: nil, jpeg: image)
+        let service = try runtime(wire, journal, time: sessionTime + 10)
+        let before = await journal.snapshot(), requests = await wire.counts()
+        var otherOperation = waiting
+        otherOperation.operation = String(repeating: "f", count: 32)
+        for (capture, displayed, photo) in [
+            ("00000000-0000-0000-0000-000000000002", waiting, image),
+            (id, waiting, image + Data([0])), (id, otherOperation, image)
+        ] {
+            do {
+                _ = try await service.performSavedRecordAction(recordID: capture, displayed: displayed, jpeg: photo)
+                XCTFail("A stale or mismatched choice must not create or continue another operation")
+            } catch LiteServiceFailure.conflict { }
+        }
+        let after = await journal.snapshot(), calls = await wire.counts()
+        XCTAssertEqual(after, before)
+        XCTAssertEqual(calls, requests)
+    }
+
     func testOtherAccountCannotReplayPreparedRecognitionOnSameInstallation() async throws {
         let wire = try SessionWire(), journal = SessionJournal()
         let first = try runtime(wire, journal)
@@ -1824,6 +1881,39 @@ extension LiteNativeSessionTests {
         XCTAssertNil(calls["service/run"])
     }
 
+    func testStoppedLegacyDraftReopensWithManualActionAndKeepsOriginalOperation() async throws {
+        let path = captureFiles()
+        defer { try? FileManager.default.removeItem(at: path) }
+        let wire = try SessionWire(), journal = SessionJournal(), files = LiteCaptureDraftStore(directory: path)
+        let draft = try await captureFixture(wire, in: files)
+        let session = try runtime(wire, journal, captures: files)
+        let capture = try LiteNativeSession.captureID(recordID: draft.id)
+        _ = try await session.service.enqueue(captureID: capture, jpeg: draft.jpeg)
+        let snapshot = await journal.snapshot()
+        let row = try XCTUnwrap(snapshot.first { (try? JSONDecoder().decode(LiteServiceRecord.self, from: $0.value))?.captureID == capture })
+        var legacy = try JSONDecoder().decode(LiteServiceRecord.self, from: row.value)
+        legacy.note = "review"
+        legacy.next = "none"
+        let original = try JSONEncoder().encode(legacy)
+        try await journal.replace(row.key, expected: row.value, with: original)
+
+        let store = LiteStore(fileURL: path.appendingPathComponent("index.json"))
+        let vm = LiteMeasureVM(native: session)
+        let calls = await wire.counts()
+        let restored = await vm.restoreDraft(draft.id, in: store)
+        XCTAssertTrue(restored)
+        XCTAssertEqual(vm.note, "這筆辨識已停止續傳。可在原照片上圈選傷口，再存入紀錄。")
+        await vm.resumePendingRecognition()
+        vm.beginManualEditing()
+        XCTAssertNotNil(vm.manualEditor)
+        XCTAssertEqual(vm.draft, draft)
+        XCTAssertEqual(vm.captureJPEG, draft.jpeg)
+        let retained = await journal.load(row.key)
+        let after = await wire.counts()
+        XCTAssertEqual(retained, original)
+        XCTAssertEqual(after, calls)
+    }
+
     func testStatusCheckReadsReadyWithoutUploadingUntilAnExplicitCaptureTap() async throws {
         let path = captureFiles(); defer { try? FileManager.default.removeItem(at: path) }
         let wire = try SessionWire(), journal = SessionJournal(), files = LiteCaptureDraftStore(directory: path)
@@ -1844,6 +1934,12 @@ extension LiteNativeSessionTests {
         let before = await wire.counts()
         XCTAssertEqual(before["service/status"], 1)
         XCTAssertNil(before["service/run"])
+        // A status button from the previous render can fire after the row has become ready.
+        let checkedOperation = try XCTUnwrap(next.serviceResult?.operation)
+        await next.recognizeNative(fromButton: true, queryOperation: checkedOperation)
+        let afterOldButton = await wire.counts()
+        XCTAssertEqual(afterOldButton["service/status"], before["service/status"])
+        XCTAssertNil(afterOldButton["service/run"])
         await next.resumePendingRecognition()
         await next.restoreDraft(draft.id, in: store)
         await next.resumePendingRecognition()

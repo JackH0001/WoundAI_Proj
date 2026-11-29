@@ -32,7 +32,11 @@ import SwiftUI
         let complexOutlineNotice = "雲端無法傳回完整輪廓，這次未計入成功辨識次數。可在這張照片上圈選，或重新拍攝。"
         XCTAssertNotNil(a[complexOutlineNotice])
         XCTAssertNotNil(b[complexOutlineNotice])
-        XCTAssertEqual(a.count, 170); XCTAssertEqual(Set(a.keys), Set(b.keys))
+        XCTAssertEqual(a["這筆辨識已停止續傳。可在原照片上圈選傷口，再存入紀錄。"],
+                       "This analysis has stopped. You can outline the wound on the original photo and save the record.")
+        XCTAssertEqual(a["送出此筆照片供服務辨識"], "Send this saved photo for analysis")
+        XCTAssertNotNil(a["無法核對這筆服務紀錄。請先重讀本機服務紀錄。"])
+        XCTAssertEqual(a.count, 173); XCTAssertEqual(Set(a.keys), Set(b.keys))
         for (key, value) in a {
             XCTAssertEqual(b[key],key); XCTAssertFalse(value.isEmpty)
             XCTAssertEqual(key.components(separatedBy: "%@").count,value.components(separatedBy: "%@").count)

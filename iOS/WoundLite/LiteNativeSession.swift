@@ -557,6 +557,49 @@ struct LiteSandboxSignedTransport: LiteAuthenticatedTransport {
         _ = try await service.enqueue(captureID: id, jpeg: jpeg)
         return try await service.resume(id) { _ in jpeg }
     }
+
+    enum SavedRecordAction: String {
+        case first = "送出此筆照片供服務辨識"
+        case status = "查詢這次辨識結果"
+        case send = "送出原照片繼續辨識"
+
+        init?(displayed: LiteServiceRecord?) {
+            guard let displayed else { self = .first; return }
+            guard !displayed.canResubmit else { return nil }
+            switch displayed.next {
+            case "status": self = .status
+            case "prepare", "run", "recover", "resubmit": self = .send
+            default: return nil
+            }
+        }
+    }
+
+    /// The button owns the displayed intent. A newly ready journal needs another tap to send a photo.
+    func performSavedRecordAction(recordID: String, displayed: LiteServiceRecord?, jpeg: Data) async throws -> LiteServiceRecord {
+        let id = try Self.captureID(recordID: recordID)
+        guard let action = SavedRecordAction(displayed: displayed) else { throw LiteServiceFailure.invalidState }
+        let stored = try await service.storedIfPresent(id)
+        if let stored {
+            guard stored.imageSHA256 == LiteServiceBytes.hash(jpeg) else { throw LiteServiceFailure.conflict }
+            guard let displayed else { return stored }
+            guard displayed.captureID == id, displayed.operation == stored.operation else { throw LiteServiceFailure.conflict }
+            guard displayed == stored else { return stored }
+        } else if displayed != nil {
+            throw LiteServiceFailure.conflict
+        }
+        switch action {
+        case .status:
+            return try await service.resume(id, statusOnly: true, expectedOperation: displayed?.operation) { _ in
+                throw LiteServiceFailure.invalidState
+            }
+        case .first:
+            let new = try await service.enqueue(captureID: id, jpeg: jpeg)
+            guard new.revision == 1, new.next == "prepare", new.operation == id else { return new }
+            return try await service.resume(id, expectedOperation: id) { _ in jpeg }
+        case .send:
+            return try await service.resume(id, expectedOperation: displayed?.operation) { _ in jpeg }
+        }
+    }
 }
 
 struct LiteNativeSessionView: View {
@@ -654,6 +697,7 @@ struct LiteSavedServiceView: View {
     @State private var busy = false
     @State private var reviewed = false
     @State private var failureMessage: String?
+    @Environment(\.locale) private var locale
     private var record: LiteRecord? { records.records.first { $0.id == recordID } }
     private var jpeg: Data? { record.flatMap { records.images.rawBytes($0.imageName) } }
     private func reload() async {
@@ -681,20 +725,23 @@ struct LiteSavedServiceView: View {
                             .id([result.captureID, String(result.revision), record?.imageName ?? ""])
                     }
                 }
-                if result == nil || (result?.next != "none" && result?.canResubmit != true) {
-                    Button(busy ? "正在核對同一筆…" : result == nil ? "送出此筆照片供服務辨識" : "核對原服務工作（不另建工作）") {
+                if let action = LiteNativeSession.SavedRecordAction(displayed: result) {
+                    let displayed = result
+                    Button(LiteCaptureCopy(locale: locale).text(action.rawValue)) {
                         guard !busy, let jpeg else { return }; busy = true
                         Task { @MainActor in
                             defer { busy = false }
-                            do { result = try await session.recognizeSaved(recordID: recordID, jpeg: jpeg); failureMessage = nil }
-                            catch { failureMessage = "尚未確認；請先核對服務帳號登入及原紀錄，勿重新拍攝或重建工作。" }
+                            do {
+                                result = try await session.performSavedRecordAction(recordID: recordID, displayed: displayed, jpeg: jpeg)
+                                failureMessage = nil
+                            } catch { failureMessage = "無法核對這筆服務紀錄。請先重讀本機服務紀錄。" }
                         }
                     }.buttonStyle(.borderedProminent)
                         .disabled(session.registration != .confirmed || busy || !reviewed || records.needsReload ||
                                   record.map { records.images.exists($0.imageName) } != true)
                 }
                 if busy { ProgressView() }
-                if let failureMessage { Text(failureMessage).foregroundStyle(.orange) }
+                if let failureMessage { Text(LiteCaptureCopy(locale: locale).message(failureMessage)).foregroundStyle(.orange) }
                 Button("重讀本機服務紀錄（不連網）") { Task { await reload() } }.disabled(busy)
             }.padding()
         }.navigationTitle("服務辨識驗收").task {

@@ -347,7 +347,9 @@ final class LiteMeasureVM: ObservableObject {
             estimate = nil; uploadMessage = nil
             if unreadable {
                 note = "照片、深度與圈選已讀回；辨識回執無法核對，已停止雲端續傳。可繼續自行圈選並存入手機，原回執保留。"
-            } else if let journal, journal.note == "resultTooComplex" {
+            } else if let journal, journal.next == "none", journal.note == "review" {
+                note = "這筆辨識已停止續傳。可在原照片上圈選傷口，再存入紀錄。"
+            } else if let journal, journal.next == "none", journal.note != "confirmed" {
                 note = journal.message
             } else {
                 note = "已讀回尚未存入紀錄的拍攝；照片、深度與圈選保留，未重新送出辨識。"
@@ -397,15 +399,16 @@ final class LiteMeasureVM: ObservableObject {
     var recognitionButtonTitle: String {
         switch serviceResult?.next {
         case "status": return "查詢這次辨識結果"
-        case "run": return "送出原照片繼續辨識"
+        case "run", "prepare", "recover", "resubmit": return "送出原照片繼續辨識"
         case nil: return "使用個人雲端辨識"
         default: return "繼續辨識這張照片"
         }
     }
 
     /// Only the user's explicit resubmission can request a replacement operation.
-    func recognizeNative(resubmit: Bool = false, fromButton: Bool = false) async {
+    func recognizeNative(resubmit: Bool = false, fromButton: Bool = false, queryOperation: String? = nil) async {
         guard let native, let draft, !busy, manualEditor == nil, !serviceUnreadable, !draftNeedsReload else { return }
+        if let queryOperation, resubmit || serviceResult?.operation != queryOperation { return }
         guard recordStore?.captureCanResume(draft.id) != false else { note = "這次拍攝已捨棄或紀錄尚待核對，未再送出辨識。"; return }
         captureBusy = true; busyHint = "正在核對個人雲端辨識…"
         var statusOnly = false
@@ -415,7 +418,7 @@ final class LiteMeasureVM: ObservableObject {
         }
         let generation = gen
         let captureImage = image
-        let queryRequested = serviceResult?.next == "status"
+        let queryRequested = queryOperation != nil || serviceResult?.next == "status"
         func sameCapture() -> Bool {
             // Local outline edits can increment gen while a read for the same JPEG is in flight.
             self.draft?.id == draft.id && recordStore?.captureCanResume(draft.id) != false
@@ -433,6 +436,7 @@ final class LiteMeasureVM: ObservableObject {
             guard sameCapture() else { return }
             guard saved != nil || serviceResult == nil else { throw LiteServiceFailure.conflict }
             serviceResult = saved
+            if let queryOperation, saved?.operation != queryOperation || saved?.next != "status" { return }
         } catch {
             if sameCapture() { serviceUnreadable = true; note = "辨識回執無法核對，暫停雲端處理；仍可保存本機圈選。" }
             return
@@ -462,7 +466,9 @@ final class LiteMeasureVM: ObservableObject {
                 statusOnly = true
                 queryingRecognitionStatus = true
                 captureBusy = false
-                result = try await native.service.resume(id, statusOnly: true) { _ in throw LiteServiceFailure.invalidState }
+                result = try await native.service.resume(id, statusOnly: true, expectedOperation: queryOperation ?? serviceResult?.operation) { _ in
+                    throw LiteServiceFailure.invalidState
+                }
             } else {
                 if resubmit { _ = try await native.service.requestResubmission(id) }
                 result = try await native.recognizeSaved(recordID: draft.id, jpeg: draft.jpeg)
@@ -530,7 +536,7 @@ final class LiteMeasureVM: ObservableObject {
         guard let native, !busy, manualEditor == nil, recognitionAwaitingTap != gen, let result = serviceResult, !serviceUnreadable,
               result.next == "status",
               result.retryAt <= native.identity.now().timeIntervalSince1970 else { return }
-        await recognizeNative()
+        await recognizeNative(queryOperation: result.operation)
     }
 
     /// Explicit replacement is required after a manual edit. Service result hashes
@@ -1239,7 +1245,7 @@ struct LiteMeasureView: View {
                 Button(waiting
                        ? copy.format("%@ 後可再試", retryDate.formatted(Date.FormatStyle(date: .omitted, time: .standard).locale(locale)))
                        : copy.text(vm.recognitionButtonTitle)) {
-                    Task { await vm.recognizeNative(fromButton: true) }
+                    Task { await vm.recognizeNative(fromButton: true, queryOperation: record.next == "status" ? record.operation : nil) }
                 }.buttonStyle(.borderedProminent).disabled(vm.busy || waiting)
                     .accessibilityIdentifier("lite.capture.personalRecognition")
                     .task(id: record.retryAt) {
