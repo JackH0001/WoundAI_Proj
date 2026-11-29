@@ -1,10 +1,10 @@
-"""Explicit Sandbox service composition; no environment discovery or activation.
+"""Personal-service composition for a single trusted subscription environment.
 
 Trusted startup supplies reviewed providers, isolated stores and previously
 activated subscription/usage controls. The returned WSGI app contains only
 device, account, purchase and service routes. It cannot migrate, provision KMS,
 advance deletion workers, or reach the research/medical API. Legacy app:app is
-unchanged. This is a candidate entry, not a production deployment factory.
+unchanged. Mounted configuration is validated in lite_native_startup.
 """
 from dataclasses import dataclass
 from itertools import combinations
@@ -35,7 +35,7 @@ from lite_usage_cutover import CutoverPolicy
 from lite_usage_ledger import digest, _subject, _hex
 
 
-from lite_native_schema import STORE_NAMES
+from lite_native_schema import STORE_NAMES, validate_commerce_scope, validate_control_namespace, validate_native_prefix
 
 
 from lite_store_locations import location, overlaps
@@ -62,6 +62,8 @@ class NativeBackend:
         if link_signer is not None:
             from lite_attest_request import RESEARCH_OFFER_PATH
             if link_signer.role!='native':raise ValueError('native research issuer required')
+            if self.purchases.authority.policy.environment == 'Production' and link_signer.scope != self.deletion.scope:
+                raise ValueError('production research issuer must match the account lifecycle')
             paths.add(RESEARCH_OFFER_PATH)
         source_issuer = None
         if type(research_source_enabled) is not bool:
@@ -95,20 +97,21 @@ class NativeBackend:
 
 
 def compose_native_backend(*, enabled=False, runtime, rollout, security, budget, privacy,
-        verifier, oauth, key_provider, stores, namespace, identity_key, inference, model_version, key_readiness=None, shared_keys=False):
+        verifier, oauth, key_provider, stores, namespace, identity_key, inference, model_version, key_readiness=None,
+        shared_keys=False, iap_environment='Sandbox'):
     """Validate the complete graph before any component writes config markers.
 
     Never calls activate_fresh(), rollout.execute(), a provider, or a cleanup
     worker. Paused/unpublished releases may start so account deletion remains
     accessible; the existing durable guards still deny login and new work.
     """
-    if type(shared_keys) is not bool:
+    if type(shared_keys) is not bool or (iap_environment == 'Production' and not shared_keys):
         raise ValueError('explicit key scheme required')
     expected_provider = RotatingGrantKeyProvider if shared_keys else GoogleGrantKeyProvider
     if shared_keys and key_readiness is not None:
         raise ValueError('shared keys cannot use per-account key preparation')
     if enabled is not True:
-        raise ValueError('native Sandbox candidate requires explicit enablement')
+        raise ValueError('native service requires explicit enablement')
     if (not isinstance(runtime, SubscriptionRuntime) or not isinstance(rollout, UsageRollout)
             or not isinstance(security, RegistrationService) or not isinstance(budget, RequestBudget)
             or not isinstance(privacy, (PrivacyState, FencedPrivacy))
@@ -121,6 +124,9 @@ def compose_native_backend(*, enabled=False, runtime, rollout, security, budget,
     reader = runtime.service_release
     if not isinstance(reader, ServiceReleaseReader) or rollout.service_release is not reader:
         raise ValueError('one shared durable service release required')
+    validate_commerce_scope(iap_environment, namespace, security.admission.audience)
+    validate_control_namespace(iap_environment, reader.manifest['namespace'])
+    validate_control_namespace(iap_environment, rollout.ledger.namespace)
     if make_manifest(runtime, rollout, namespace=reader.manifest['namespace']) != reader.manifest:
         raise ValueError('runtime, quota and release pins differ')
     cutover = rollout.ledger.cutover
@@ -134,8 +140,8 @@ def compose_native_backend(*, enabled=False, runtime, rollout, security, budget,
     if (bundle != 'com.woundai.lite' or oauth.client_id != bundle
             or security.admission.policy.app_id.split('.', 1)[-1] != bundle
             or security.admission.environment != 'production'
-            or any(a.policy.bundle != bundle or a.policy.environment != 'Sandbox' for a in runtime.links.catalog.values())):
-        raise ValueError('matching Lite app and Sandbox subscription policy required')
+            or any(a.policy.bundle != bundle or a.policy.environment != iap_environment for a in runtime.links.catalog.values())):
+        raise ValueError('matching Lite app, production attestation and subscription policy required')
     if type(stores) is not dict or set(stores) != set(STORE_NAMES):
         raise ValueError('complete explicit native store map required')
     peers = dict(security=security.store, budget=budget.store,
@@ -150,7 +156,11 @@ def compose_native_backend(*, enabled=False, runtime, rollout, security, budget,
         if not any(authority.proofs is s for s in proof_stores):
             proof_stores.append(authority.proofs)
             peers['apple_proof_'+str(len(proof_stores))] = authority.proofs
-    named = [('native_'+k, location(s)) for k,s in stores.items()] + [(k, location(s)) for k,s in peers.items()]
+    named = [(k, location(s)) for k,s in (*stores.items(), *peers.items())]
+    for name, loc in named:
+        if loc[0] == 'gcs' and (iap_environment == 'Production' or loc[2].startswith('lite-native-production/')):
+            role = 'apple_proofs' if name.startswith('apple_proof_') else name
+            validate_native_prefix(iap_environment, role, loc[2])
     for (an,a), (bn,b) in combinations(named,2):
         if overlaps(a,b): raise ValueError('native storage scopes overlap: '+an+' / '+bn)
     if isinstance(privacy,FencedPrivacy) and any(

@@ -15,6 +15,38 @@ ready. Legacy `Backend/Flask/Dockerfile` still starts `app:app` unchanged.
 
 ## Reviewed settings contract
 
+### Production subscriptions
+
+The Gunicorn factory defaults to Sandbox commerce for the existing startup
+schemas 1–3. A separate service revision can select Production commerce with
+`LITE_NATIVE_IAP_ENVIRONMENT=Production` and a hash-pinned
+`lite-native-startup/4` configuration. The schema requires all of these inputs.
+
+- Set `apple.environment` to `Production`, and use independently mounted Apple
+  credentials and the shared-key configuration used by schema 3. The signed
+  transaction verifier and App Store Server API client both use Production.
+- Set the account namespace and the release and usage namespaces to
+  `native-production`. For each store role, set its physical prefix to
+  `lite-native-production/native-production/<role>`. Initialize an independent
+  durable release and usage ledger before starting the service.
+- Configure App Attest for production attestations with the personal-service
+  audience `woundlite-native-production-v1`. StoreKit Sandbox also uses production
+  device attestations for TestFlight builds, under its own personal-service audience.
+- If the deployment enables research linking, its native issuer must match the
+  Production account lifecycle scope. Confirm the corresponding research service
+  accepts this issuer and uses the approved research destination before enabling
+  the feature.
+
+Run this entry as the general service. The owner enrollment entry remains
+specific to the Sandbox candidate. Each deployment verifies transactions only
+in its selected environment. Purchase confirmation looks up the saved context
+for the same installation and signed-in account. An App Review Sandbox
+transaction requires the separate Sandbox path in the distributed app.
+
+The startup contract covers the personal HTTP process. Provisioning, service
+IAM, private deletion workers, the app’s routing and the live Apple acceptance
+are separate rollout steps.
+
 The factory requires all five environment values. No local ADC, `.env`, service
 account JSON key or automatic lookup of another service is supported:
 
