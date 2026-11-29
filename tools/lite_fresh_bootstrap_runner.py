@@ -15,7 +15,7 @@ import time
 from audit_chain_contract import loads_json_object_strict
 from lite_attest_state import GCSStateStore, StateUnavailable
 from lite_disposition_bootstrap import acquire, google_session, validate_limits
-from lite_fresh_bootstrap_factory import build, GCSFactory, NAMES
+from lite_fresh_bootstrap_factory import build, GCSFactory, NAMES, operational_prefix
 from lite_store_locations import overlaps
 from lite_provider_budget import ProviderBudget, validate_policy
 from lite_provider_transport import BudgetedSession
@@ -41,7 +41,7 @@ def preflight(raw, native_raw, request_raw, *, expected_config, expected_native,
     request = checked(request_raw, expected_request, 32768)
     fields = {'schema','enabled','deployment','native_config','plan','sources','writers',
               'locations','buckets','budget_stores','provider_budget','bootstrap_budget'}
-    if set(c) != fields or c['schema'] != 'lite-bootstrap-runner/1' or c['enabled'] is not True:
+    if set(c) != fields or c['schema'] not in ('lite-bootstrap-runner/1', 'lite-bootstrap-runner/2') or c['enabled'] is not True:
         raise ValueError('explicit private bootstrap runner required')
     _hex(expected_source,40); _hex(expected_image)
     d = c['deployment']
@@ -60,11 +60,14 @@ def preflight(raw, native_raw, request_raw, *, expected_config, expected_native,
         raise ValueError('separate budget lanes required')
     pairs = [('gcs',v['bucket'],v['prefix']) for v in n['stores'].values()]
     pairs += [('gcs',v['bucket'],v['prefix']) for v in c['locations'].values()]
-    for loc in c['budget_stores'].values():
+    environment = 'Production' if c['schema'] == 'lite-bootstrap-runner/2' else 'Sandbox'
+    prefix = operational_prefix(environment, c['plan']['namespace'])
+    for role, loc in c['budget_stores'].items():
         if (type(loc) is not dict or set(loc) != {'bucket','prefix'}
                 or not re.fullmatch(r'[a-z0-9][a-z0-9-]{1,61}[a-z0-9]',loc['bucket'])
                 or not re.fullmatch(r'[a-z0-9_-]+(?:/[a-z0-9_-]+)+',loc['prefix'])
-                or not loc['prefix'].startswith('lite-bootstrap/'+c['plan']['namespace']+'/')):
+                or not loc['prefix'].startswith(prefix)
+                or environment == 'Production' and loc['prefix'] != prefix + 'budget-' + role):
             raise ValueError('explicit dedicated budget location required')
         pair = ('gcs',loc['bucket'],loc['prefix'])
         if any(overlaps(pair,other) for other in pairs): raise ValueError('budget aliases data/control')
@@ -87,7 +90,8 @@ def preflight(raw, native_raw, request_raw, *, expected_config, expected_native,
             or request['mode'] == 'inspect' and (request['command'] is not None or request['inner'] is not None)):
         raise ValueError('exact single bootstrap request required')
     args = dict(raw=native_raw,expected_config=expected_native,plan=c['plan'],expected_plan=digest(c['plan']),
-                sources=c['sources'],writers=c['writers'],locations=c['locations'],expected_locations=digest(c['locations']),clock=clock)
+                sources=c['sources'],writers=c['writers'],locations=c['locations'],expected_locations=digest(c['locations']),clock=clock,
+                iap_environment=environment)
     # Validate ALL core manifests before even metadata credentials are obtained.
     x = build(**args,state_factory=lambda *_:NoState())
     if request['mode'] == 'execute':

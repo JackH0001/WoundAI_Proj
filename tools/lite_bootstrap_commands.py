@@ -116,7 +116,10 @@ def sign(draft, raw, native_raw, receipt_raw, *, material, expected_manifest, ke
     require('operator' in material.keys, 'operator material required; observer cannot sign this command')
     require(digest(material.manifest())==expected_manifest, 'independent custody manifest differs')
     scope=material.scope
-    require(scope['environment']=='owner-sandbox' and scope['project']==native['deployment']['project']
+    custody_environment = 'production' if native['apple']['environment'] == 'Production' else 'owner-sandbox'
+    if custody_environment == 'production':
+        require(set(material.keys) == {'operator'}, 'separately held production operator material required')
+    require(scope['environment']==custody_environment and scope['project']==native['deployment']['project']
             and scope['namespace']==native['namespace'] and scope['audience']==native['app']['bundle']
             and scope['issuer']=='https://appleid.apple.com','operator scope differs')
     private=Ed25519PrivateKey.from_private_bytes(material.keys['operator'])

@@ -13,7 +13,8 @@ from audit_chain_contract import loads_json_object_strict
 from lite_attest_state import GCSStateStore, StateUnavailable, _encode
 from lite_bucket_policy import validate_bucket_policy
 from lite_store_locations import overlaps
-from lite_native_schema import ALL_STORES, exact, text
+from lite_native_schema import (ALL_STORES, exact, text, validate_commerce_scope,
+                                validate_control_namespace, validate_native_prefix)
 from lite_subscription_authority import ApplePolicy, AppleSubscriptionAuthority
 from lite_subscription_executor import SignedEvidence, key
 from lite_subscription_migration import StableSubscriptionLinks
@@ -130,8 +131,14 @@ and is valid only within an already-claimed bootstrap quota step.
             fresh_inventory_sha256=m['fresh_inventory_sha256'],prior_quota_accounts=0,prior_account_mappings=0)
 
 
+def operational_prefix(environment, namespace):
+    validate_control_namespace(environment, namespace)
+    root = 'lite-bootstrap-production' if environment == 'Production' else 'lite-bootstrap'
+    return f'{root}/{namespace}/'
+
+
 def build(raw, *, expected_config, plan, expected_plan, sources, writers,
-          locations, expected_locations, state_factory, clock=lambda:int(time.time())):
+          locations, expected_locations, state_factory, clock=lambda:int(time.time()), iap_environment='Sandbox'):
     """Wire existing real core APIs. Read public config only; do not initialize.
 
     Physical locations are independently pinned, including the read-only data
@@ -144,17 +151,26 @@ def build(raw, *, expected_config, plan, expected_plan, sources, writers,
     if digest(plan)!=expected_plan or plan.get('config')!=expected_config:
         raise ValueError('pinned bootstrap plan differs')
     inventory(plan['inventory'],sources=sources,writers=writers)
-    if c.get('schema')!='lite-native-startup/3' or c.get('enabled') is not True:
-        raise ValueError('reviewed shared-key candidate config required')
+    expected_schema = {'Sandbox': 'lite-native-startup/3', 'Production': 'lite-native-startup/4'}.get(iap_environment)
+    if not expected_schema or c.get('schema') != expected_schema or c.get('enabled') is not True:
+        raise ValueError('reviewed shared-key config must match the bootstrap environment')
     d=exact(c['deployment'],'source image project project_number service_account keyring')
     a=exact(c['app'],'bundle app_id team version attest_audience');apple=c['apple']
-    if a['bundle']!='com.woundai.lite' or apple['environment']!='Sandbox':raise ValueError('wrong candidate application')
-    policy=ApplePolicy(a['bundle'],a['app_id'],apple['product'],'Sandbox');policy.validate()
+    validate_commerce_scope(iap_environment, c['namespace'], a['attest_audience'])
+    if a['bundle'] != 'com.woundai.lite' or apple['environment'] != iap_environment:
+        raise ValueError('wrong bootstrap application or Apple policy')
+    policy=ApplePolicy(a['bundle'],a['app_id'],apple['product'],iap_environment);policy.validate()
     controls=exact(c['controls'],'operator_keys observer_keys release usage baselines')
     if (type(locations) is not dict or set(locations)!=NAMES or digest(locations)!=expected_locations
             or set(c['stores'])!=set(ALL_STORES) or controls['usage']!=plan['usage']
             or controls['release']!=plan['release'] or controls['baselines']!=[]):
         raise ValueError('exact bootstrap locations and controls required')
+    for role, location in c['stores'].items():
+        exact(location, 'bucket prefix')
+        validate_native_prefix(iap_environment, role, location['prefix'])
+    for control in (plan['subscription'], controls['usage'], controls['release']):
+        validate_control_namespace(iap_environment, control['namespace'])
+    prefix = operational_prefix(iap_environment, plan['namespace'])
     # A self-consistent inventory can still describe the wrong physical data.
     # Bind coverage to this service's actual stores before opening any adapter.
     # Additional reviewed legacy locations remain mandatory external inputs;
@@ -169,7 +185,8 @@ def build(raw, *, expected_config, plan, expected_plan, sources, writers,
         exact(loc,'bucket prefix');text(loc['bucket'],r'[a-z0-9][a-z0-9-]{1,61}[a-z0-9]')
         text(loc['prefix'],r'[a-z0-9_-]+(?:/[a-z0-9_-]+)+')
         if name not in OPERATIONS and loc!=c['stores'][name]:raise ValueError('native storage location changed')
-        if name in OPERATIONS and not loc['prefix'].startswith('lite-bootstrap/'+plan['namespace']+'/'):
+        if name in OPERATIONS and (not loc['prefix'].startswith(prefix)
+                or iap_environment == 'Production' and loc['prefix'] != prefix + name):
             raise ValueError('dedicated operational namespace required')
         pairs.append(('gcs',loc['bucket'],loc['prefix']))
     if any(overlaps(a,b) for i,a in enumerate(pairs) for b in pairs[i+1:]):raise ValueError('bootstrap lanes overlap')

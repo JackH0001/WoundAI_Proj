@@ -57,7 +57,8 @@ class BootstrapObservations:
         sub = plan['subscription']
         self.scope = dict(plan=self.identity, inventory=digest(plan['inventory']), fence=sub['fence'],
                           source=sub['source'], image=sub['image'], writers=config['writers'])
-        self.custody_scope = dict(project=native['deployment']['project'], environment='owner-sandbox',
+        custody_environment = 'production' if native['apple']['environment'] == 'Production' else 'owner-sandbox'
+        self.custody_scope = dict(project=native['deployment']['project'], environment=custody_environment,
                                   namespace=native['namespace'], audience=native['app']['bundle'],
                                   issuer='https://appleid.apple.com')
         controls = native['controls']

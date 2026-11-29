@@ -16,7 +16,7 @@
   這不取代實際 IAM 驗收或外部 writer fence。
 - 不取得 Apple／KMS／模型憑證，不簽署 observer、不改 IAM、流量或入口。
 
-輸入為三份公開設定：runner（schema `lite-bootstrap-runner/1`）、已固定的 native config、
+輸入為三份公開設定：runner（Sandbox 使用 `lite-bootstrap-runner/1`；Production 使用 `lite-bootstrap-runner/2`）、已固定的 native config、
 單次 request（schema `lite-bootstrap-request/1`）；三份均要獨立 SHA-256。
 runner 同時綁定工具 source/image、native config、原方案、明列來源／writer／儲存位置、
 bucket 世代及 `ProviderBudget` 上限。預算的 control/audit 不得與任何 App 或 bootstrap lane 重疊。
@@ -36,6 +36,18 @@ python tools/lite_fresh_bootstrap_runner.py
 設定單一工作、硬性時限及停止舊工作程序。單一 HTTP 呼叫可能在 OS 中等待；transport
 在邊界檢查時限，不能宣稱單靠 Python 可提供硬性終止。CLI 只輸出摘要或去識別化錯誤類型，
 不輸出憑證、provider 原始錯誤內容或完整 traceback。
+
+## Production 首次啟用
+
+正式環境須配對 native schema `lite-native-startup/4`、Apple `Production`、App Attest audience
+`woundlite-native-production-v1` 與帳號、額度及服務的 `native-production` namespace。
+App 資料各使用 `lite-native-production/native-production/<role>`。初始化的控制列及操作預算分別使用
+`lite-bootstrap-production/native-production/<role>` 與同根目錄的 `budget-control`、`budget-audit`。
+
+執行前取得正式環境獨立保管的 operator 與 observer 材料，核對其 manifest、環境及對應公鑰。既有
+`owner-sandbox` 備份只可用於本人測試環境。在外部寫入途徑均已停止後，依現場觀測確認清冊及在途數量，
+由 observer 簽署。操作員依序對 `subscription`、`quota`、`release` 各簽一次命令並讀回結果。
+待最後一步完成，正式 runtime 重啟後可沿用耐久服務狀態。現場流量切換與 Apple 實際交易各自驗收。
 
 ## 失敗及續接
 
