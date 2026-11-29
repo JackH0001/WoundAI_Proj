@@ -1,6 +1,6 @@
 import Foundation
 
-enum LitePurchaseFailure: Error, Equatable { case invalid, accountMismatch, accountChanged, unavailable, journalConflict, offerChanged, contextExpired, contextServiceUnavailable }
+enum LitePurchaseFailure: Error, Equatable { case invalid, accountMismatch, accountChanged, unavailable, journalConflict, offerChanged, contextExpired, contextServiceUnavailable, purchaseDistributionUnavailable }
 
 /// Only the reviewed one-month product is offered. Storefront belongs to the
 /// quote, even where two storefronts use the same currency and display price.
@@ -382,6 +382,8 @@ enum LitePurchaseUpdate: Sendable { case event(LitePurchaseEvent), invalid }
             }
         } catch LitePurchaseFailure.contextExpired {
             message = "購買前的帳號核對已逾時。請再按一次訂閱，重新核對帳號與月費。"
+        } catch LitePurchaseFailure.purchaseDistributionUnavailable {
+            message = "此版本目前無法開始新的訂閱。您仍可查看方案或恢復既有購買。"
         } catch LitePurchaseFailure.offerChanged {
             offer = nil
             message = "商店或商品資料已變更。請重新讀取價格後再決定是否訂閱。"

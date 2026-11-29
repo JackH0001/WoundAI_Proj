@@ -1,23 +1,22 @@
 import Foundation
 import StoreKit
 
-/// Opt-in Sandbox adapter; not connected to the public UI or startup.
+/// Native purchase adapter for the candidate service and the local StoreKit lab.
 @MainActor final class LiteStoreKitPurchaseProvider: LitePurchaseProvider {
     private var transactions:[String:Transaction]=[:]
     private var quotedProduct: (offer: LiteMonthlyOffer, item: Product)?
-    private let environment:String
-    init() { environment="Sandbox" }
+    private let environment: AppStore.Environment
+    init() { environment = .sandbox }
     #if DEBUG && targetEnvironment(simulator)
-    init(xcodeTest:Bool) { environment=xcodeTest ? "Xcode":"Sandbox" }
+    init(xcodeTest:Bool) { environment = xcodeTest ? .xcode : .sandbox }
     #endif
     private func event(_ result:VerificationResult<Transaction>) throws -> LitePurchaseEvent {
         guard case .verified(let t)=result, t.productID == LiteMonthlyOffer.productID,
               t.productType == .autoRenewable, t.ownershipType == .purchased, !t.isUpgraded,
               let token=t.appAccountToken else { throw LitePurchaseFailure.invalid }
-        let env=t.environment == .sandbox ? "Sandbox" : t.environment == .xcode ? "Xcode":"Production"
-        guard env == environment else { throw LitePurchaseFailure.invalid }
+        guard t.environment == environment else { throw LitePurchaseFailure.invalid }
         let e=LitePurchaseEvent(transaction:String(t.id),original:String(t.originalID),token:token.uuidString.lowercased(),
-            product:t.productID,environment:env,signed:result.jwsRepresentation)
+            product:t.productID,environment:t.environment.rawValue,signed:result.jwsRepresentation)
         transactions[e.transaction]=t;return e
     }
     func monthlyOffer() async throws -> LiteMonthlyOffer {
@@ -38,7 +37,16 @@ import StoreKit
         return offer
     }
 
+    func checkPurchaseDistribution(_ verifiedEnvironment: AppStore.Environment?, bundleID: String?) throws {
+        guard verifiedEnvironment == environment, let bundleID, bundleID == Bundle.main.bundleIdentifier else {
+            throw LitePurchaseFailure.purchaseDistributionUnavailable
+        }
+    }
+
     func purchase(offer: LiteMonthlyOffer, token: UUID, checkAccount: @MainActor () throws -> Void) async throws -> LitePurchaseOutcome {
+        // An app transaction exists before the first subscription; payloadValue rejects unverified data.
+        let distribution = try? await AppTransaction.shared.payloadValue
+        try checkPurchaseDistribution(distribution?.environment, bundleID: distribution?.bundleID)
         guard await Storefront.current?.id == offer.storefront,
               let quote = quotedProduct, quote.offer == offer else {
             throw LitePurchaseFailure.offerChanged

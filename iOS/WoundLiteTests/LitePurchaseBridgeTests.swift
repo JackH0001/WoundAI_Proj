@@ -729,6 +729,40 @@ private actor PurchaseJournal:LiteServiceJournal {
 import StoreKit
 import StoreKitTest
 @MainActor final class LiteNativeStoreKitTests:XCTestCase {
+    func testNewPurchaseRequiresMatchingVerifiedDistributionAndBundle() throws {
+        let sandbox = LiteStoreKitPurchaseProvider()
+        let bundle = try XCTUnwrap(Bundle.main.bundleIdentifier)
+        XCTAssertNoThrow(try sandbox.checkPurchaseDistribution(.sandbox, bundleID: bundle))
+        for actual: AppStore.Environment? in [.production, .xcode, .init(rawValue: "Unknown"), nil] {
+            XCTAssertThrowsError(try sandbox.checkPurchaseDistribution(actual, bundleID: bundle)) {
+                XCTAssertEqual($0 as? LitePurchaseFailure, .purchaseDistributionUnavailable)
+            }
+        }
+        XCTAssertThrowsError(try sandbox.checkPurchaseDistribution(.sandbox, bundleID: nil))
+        XCTAssertThrowsError(try sandbox.checkPurchaseDistribution(.sandbox, bundleID: bundle + ".other"))
+    }
+
+    func testNewSandboxPurchaseRefusesXcodeDistributionBeforeAppleTakesPayment() async throws {
+        let config = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "WoundLiteCommerce", withExtension: "storekit"))
+        let session = try freshCommerceTestSession(url: config)
+        defer { session.clearTransactions() }
+        let distribution = try await AppTransaction.shared.payloadValue
+        XCTAssertEqual(distribution.environment, .xcode)
+        XCTAssertEqual(distribution.bundleID, Bundle.main.bundleIdentifier)
+        let service = PurchaseService(), journal = PurchaseJournal()
+        let store = LiteNativePurchaseStore(service: service, provider: LiteStoreKitPurchaseProvider(),
+            journal: journal, accountGeneration: { service.generation },
+            now: { Date(timeIntervalSince1970: Double(service.issuedAt)) })
+        store.startObserving(accountToken: purchaseToken)
+        defer { store.stopObserving() }
+        await store.purchaseDisplayedTestOffer()
+        XCTAssertEqual(store.message, "此版本目前無法開始新的訂閱。您仍可查看方案或恢復既有購買。")
+        XCTAssertEqual(LiteServiceCopy.text(store.message, locale: Locale(identifier: "en_US")),
+            "New subscriptions are currently unavailable in this version. You can still view plans or restore a previous purchase.")
+        XCTAssertTrue(session.allTransactions().isEmpty, "A mismatched distribution reached Apple payment")
+        XCTAssertEqual(service.calls, 0)
+    }
+
     func testStoreKitCreatesNoTransactionWhenAccountCheckRejectsPayment() async throws {
         let config = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "WoundLiteCommerce", withExtension: "storekit"))
         let localStore = try freshCommerceTestSession(url: config)
