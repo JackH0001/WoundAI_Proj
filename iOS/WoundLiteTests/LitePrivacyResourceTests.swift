@@ -15,6 +15,32 @@ final class LitePrivacyResourceTests: XCTestCase {
         }
     }
 
+    func testEachLanguageDistinguishesNewResearchPhotosFromExistingRecordRevisions() throws {
+        let url = try XCTUnwrap(Bundle.main.url(forResource: "woundlite", withExtension: "html"))
+        let html = try String(contentsOf: url, encoding: .utf8)
+        let disclosures = [
+            ("zh-Hant", ["一般外測 1.0（70）", "不支援新研究拍攝傳送", "新拍的照片與深度圖不會傳給研究服務",
+                         "研究上傳仍開啟時", "關閉研究上傳也會停止這些修訂的傳送",
+                         "研究同意說明仍為 2026-11-03.1",
+                         "先前已上傳的紀錄仍可同步圈選與量測修訂", "仍可在設定中撤回研究",
+                         "在支援新研究送件的版本，另行同意後"]),
+            ("en", ["general TestFlight build 1.0 (70)", "does not support research uploads for new captures",
+                    "new photos and depth maps are not sent to the research service", "and research uploads are still on",
+                    "Turning off research uploads also stops these corrections from being sent",
+                    "consent notice remains version 2026-11-03.1",
+                    "outline and measurement corrections can still sync for previously uploaded records",
+                    "You can still withdraw from research in Settings", "In builds that support new research submissions, separate consent"])
+        ]
+        for (language, expected) in disclosures {
+            let start = try XCTUnwrap(html.range(of: "<section lang=\"\(language)\">")?.upperBound)
+            let end = try XCTUnwrap(html.range(of: "</section>", range: start..<html.endIndex)?.lowerBound)
+            let section = html[start..<end]
+            for phrase in expected {
+                XCTAssertTrue(section.contains(phrase), "Missing research scope in \(language): \(phrase)")
+            }
+        }
+    }
+
     func testStorageLocationAndRetentionAreScopedInEachLanguage() throws {
         let url = try XCTUnwrap(Bundle.main.url(forResource: "woundlite", withExtension: "html"))
         let html = try String(contentsOf: url, encoding: .utf8)
