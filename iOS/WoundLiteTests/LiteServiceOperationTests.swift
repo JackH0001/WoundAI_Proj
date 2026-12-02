@@ -321,6 +321,7 @@ private struct ServiceStep: Sendable {
     var wait: String?
     var delay=false
     var contentType: String?
+    var ambiguousCapacity = false
 }
 private actor ServiceWire: LiteAuthenticatedTransport {
     var owner: String
@@ -337,10 +338,60 @@ private actor ServiceWire: LiteAuthenticatedTransport {
         guard request.url?.lastPathComponent == s.action else { throw LiteServiceFailure.invalidState }
         if s.delay { try await Task.sleep(nanoseconds:100_000_000) }
         if let networkError = s.networkError { throw URLError(networkError) }
+        if s.ambiguousCapacity { throw ResearchCapacityWait(notBefore: Date(timeIntervalSince1970: 1060)) }
         var headers = [String: String]()
         headers["Retry-After"] = s.wait
         headers["Content-Type"] = s.contentType
         return (s.data,HTTPURLResponse(url:request.url!,statusCode:s.code,httpVersion:nil,headerFields:headers)!)
+    }
+}
+
+/// The 429 is returned by the unsigned challenge endpoint; the business wire
+/// only sees requests that the real signing client actually sent.
+private actor RecognitionChallengeHTTP: LiteAttestTransport {
+    let attest = AttestHTTPDouble()
+    let business = ServiceWire(owner: String(repeating: "a", count: 32))
+    private let device = AttestDeviceDouble(), vault = AttestMemory()
+    private var serverTime = 1000
+    private var throttle: (after: Int, header: String?, body: Data)?
+    private(set) var challengeCount = 0
+
+    func throttleChallenge(after: Int = 0, header: String?, body: Data) {
+        throttle = (after, header, body)
+    }
+
+    func signer(origin: URL, at time: Double) async throws -> LiteSignedServiceTransport {
+        serverTime = Int(time)
+        let client = try LiteAttestClient(origin: origin, audience: "lite-test", device: device,
+            persistence: vault, transport: self, now: { Date(timeIntervalSince1970: time) })
+        _ = try await client.registeredInstallation()
+        return LiteSignedServiceTransport(client: client, allowService: { true })
+    }
+
+    func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        let url = try XCTUnwrap(request.url)
+        if url.path.hasPrefix("/api/v1/lite/attest/") {
+            if url.lastPathComponent == "challenge" {
+                challengeCount += 1
+                if let wait = throttle {
+                    if wait.after == 0 {
+                        throttle = nil
+                        var headers = ["Content-Type": "application/json"]
+                        headers["Retry-After"] = wait.header
+                        return (wait.body, HTTPURLResponse(url: url, statusCode: 429, httpVersion: nil, headerFields: headers)!)
+                    }
+                    throttle = (wait.after - 1, wait.header, wait.body)
+                }
+            }
+            let (data, response) = try await attest.send(request)
+            if url.lastPathComponent == "challenge", response.statusCode == 200 {
+                var value = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+                value["expires_at"] = serverTime + 120
+                return (try JSONSerialization.data(withJSONObject: value), response)
+            }
+            return (data, response)
+        }
+        return try await business.send(request, installation: attest.owner)
     }
 }
 
@@ -359,6 +410,99 @@ final class LiteServiceOperationTests: XCTestCase {
         [ServiceStep(action:"prepare",data:try f.bytes(f.prepare)),ServiceStep(action:"run",data:try f.bytes(f.completed))]
     }
     private func error(_ name:String) -> Data { try! JSONSerialization.data(withJSONObject:["error":name]) }
+
+    private func signedRecognition() async throws -> (ServiceFixture, RecognitionChallengeHTTP, ServiceMemory, LiteServiceClient) {
+        let f = try ServiceFixture.load(), http = RecognitionChallengeHTTP(), memory = ServiceMemory()
+        let service = try await client(http.signer(origin: origin, at: 1000), memory)
+        _ = try await service.enqueue(captureID: f.capture_id, jpeg: f.image)
+        return (f, http, memory, service)
+    }
+
+    func testPrepareChallengeWaitPersistsItsDeadlineBeforeSendingTheOriginalPhoto() async throws {
+        for (header, body, seconds) in [("20", 0, 20), ("", 60, 60), ("20", 33, 33), ("9999999", 10, 3600), ("invalid", 0, 5)] {
+            let (f, http, memory, service) = try await signedRecognition()
+            let bytes = try JSONSerialization.data(withJSONObject: ["error": "lite_service_budget", "retry_after": body])
+            await http.throttleChallenge(header: header.isEmpty ? nil : header, body: bytes)
+            let blocked = try await service.resume(f.capture_id) { _ in XCTFail("unsent prepare read the photo"); return nil }
+            XCTAssertEqual(blocked.next, "prepare")
+            XCTAssertEqual(blocked.note, "capacity")
+            XCTAssertEqual(blocked.retryAt, 1000 + Double(seconds))
+            let challenges = await http.challengeCount
+            let earlyTime = 999 + Double(seconds)
+            let early = try await client(http.signer(origin: origin, at: earlyTime), memory, earlyTime)
+            let unchanged = try await early.resume(f.capture_id) { _ in XCTFail(); return nil }
+            XCTAssertEqual(unchanged, blocked)
+            let earlyChallenges = await http.challengeCount, earlyPosts = await http.business.requests()
+            XCTAssertEqual(earlyChallenges, challenges)
+            XCTAssertTrue(earlyPosts.isEmpty)
+            guard blocked.next == "prepare", unchanged == blocked else { continue }
+            await http.business.plan(try doneSteps(f))
+            let dueTime = 1000 + Double(seconds)
+            let due = try await client(http.signer(origin: origin, at: dueTime), memory, dueTime)
+            let jpeg = f.image
+            let done = try await due.resume(f.capture_id) { _ in jpeg }
+            XCTAssertEqual(done.note, "confirmed")
+            XCTAssertEqual(done.operation, blocked.operation)
+            XCTAssertEqual(done.imageSHA256, blocked.imageSHA256)
+            let posts = await http.business.requests()
+            XCTAssertEqual(posts.map { $0.url?.lastPathComponent }, ["prepare", "run"])
+        }
+    }
+
+    func testRunAndStatusChallengeWaitQueryTheOriginalReceiptWithoutResendingThePhoto() async throws {
+        for lostRunReply in [false, true] {
+            let (f, http, memory, service) = try await signedRecognition()
+            let rejection = Data(#"{"error":"lite_service_budget","retry_after":60}"#.utf8)
+            let prepared = ServiceStep(action: "prepare", data: try f.bytes(f.prepare))
+            await http.business.plan(lostRunReply ? [prepared, ServiceStep(action: "run", data: Data(), networkError: .timedOut)] : [prepared])
+            if !lostRunReply { await http.throttleChallenge(after: 1, header: "20", body: rejection) }
+            let jpeg = f.image
+            var blocked = try await service.resume(f.capture_id) { _ in jpeg }
+            if lostRunReply {
+                await http.throttleChallenge(header: "20", body: rejection)
+                let check = try await client(http.signer(origin: origin, at: 1005), memory, 1005)
+                blocked = try await check.resume(f.capture_id, statusOnly: true) { _ in XCTFail(); return nil }
+            }
+            XCTAssertEqual(blocked.note, "capacity")
+            XCTAssertEqual(blocked.next, "status")
+            let deadline: Double = lostRunReply ? 1065 : 1060
+            XCTAssertEqual(blocked.retryAt, deadline)
+            XCTAssertEqual(blocked.requestDigest, f.prepare.receipt?.request_digest)
+            let prior = await http.business.requests(), challenges = await http.challengeCount
+            XCTAssertEqual(prior.map { $0.url?.lastPathComponent }, lostRunReply ? ["prepare", "run"] : ["prepare"])
+            let early = try await client(http.signer(origin: origin, at: deadline - 1), memory, deadline - 1)
+            let saved = try await early.resume(f.capture_id) { _ in XCTFail(); return nil }
+            XCTAssertEqual(saved, blocked)
+            let earlyChallenges = await http.challengeCount
+            XCTAssertEqual(earlyChallenges, challenges)
+            guard saved == blocked else { continue }
+            await http.business.plan([ServiceStep(action: "status", data: try f.bytes(f.completed))])
+            let due = try await client(http.signer(origin: origin, at: deadline), memory, deadline)
+            let done = try await due.resume(f.capture_id, statusOnly: true) { _ in XCTFail("reread photo for stored receipt"); return nil }
+            XCTAssertEqual(done.note, "confirmed")
+            XCTAssertEqual(done.operation, blocked.operation)
+            let requests = await http.business.requests()
+            XCTAssertEqual(requests.map { $0.url?.lastPathComponent }, prior.map { $0.url?.lastPathComponent } + ["status"])
+        }
+    }
+
+    func testCapacityErrorFromAnUnspecifiedTransportDoesNotAuthorizeAnotherPrepareOrRun() async throws {
+        let (f, wire, memory, service) = try await setup()
+        let jpeg = f.image
+        await wire.plan([
+            ServiceStep(action: "prepare", data: try f.bytes(f.prepare)),
+            ServiceStep(action: "run", data: Data(), ambiguousCapacity: true)
+        ])
+        let waiting = try await service.resume(f.capture_id) { _ in jpeg }
+        XCTAssertEqual(waiting.next, "status")
+        XCTAssertEqual(waiting.note, "unavailable")
+        await wire.plan([ServiceStep(action: "status", data: try f.bytes(f.completed))])
+        let done = try await client(wire, memory, waiting.retryAt).resume(f.capture_id) { _ in XCTFail(); return nil }
+        XCTAssertEqual(done.operation, waiting.operation)
+        XCTAssertEqual(done.note, "confirmed")
+        let requests = await wire.requests()
+        XCTAssertEqual(requests.map { $0.url?.lastPathComponent }, ["prepare", "run", "status"])
+    }
 
     func testVerifiedAccountSurvivesResubmissionAndSuccessorPrepare() async throws {
         let f = try ServiceResubmitFixture.load(), wire = ServiceWire(owner: f.installation)

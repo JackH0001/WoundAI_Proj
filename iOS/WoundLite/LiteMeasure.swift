@@ -1275,7 +1275,7 @@ struct LiteMeasureView: View {
             } else if vm.serviceResult?.canResubmit == true {
                 Button(copy.text("預留已逾時：重新送出")) { Task { await vm.recognizeNative(resubmit: true, fromButton: true) } }
                     .disabled(vm.busy)
-            } else if let record = vm.serviceResult, record.next == "status" || record.note == "quota" {
+            } else if let record = vm.serviceResult, record.next == "status" || record.note == "quota" || record.note == "capacity" {
                 let retryDate = Date(timeIntervalSince1970: record.retryAt)
                 let wait = retryDate.timeIntervalSinceNow
                 let waiting = wait > 0 && wait <= 3600 && elapsedQuotaRetryAt != record.retryAt

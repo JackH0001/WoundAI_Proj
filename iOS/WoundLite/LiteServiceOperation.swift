@@ -316,14 +316,17 @@ actor LiteServiceFileJournal: LiteServiceJournal {
 struct LiteSignedServiceTransport: LiteAuthenticatedTransport {
     let client: LiteAttestClient
     let allowService: @Sendable () async -> Bool
+    static func recognizes(_ url: URL) -> Bool {
+        ["prepare", "run", "status", "recover", "resubmit"].contains(url.lastPathComponent)
+            && url.path == "/api/v1/lite/service/" + url.lastPathComponent
+    }
     func installation() async throws -> String {
         guard await allowService() else { throw LiteAttestFailure.consentRequired }
         guard let owner = try await client.existingInstallation() else { throw LiteAttestFailure.invalidState }
         guard await allowService() else { throw LiteAttestFailure.consentRequired }; return owner
     }
     func send(_ request: URLRequest, installation: String) async throws -> (Data, HTTPURLResponse) {
-        guard ["prepare","run","status","recover","resubmit"].contains(request.url?.lastPathComponent ?? ""),
-              request.url?.path == "/api/v1/lite/service/"+(request.url?.lastPathComponent ?? ""),
+        guard let url = request.url, Self.recognizes(url),
               try await self.installation() == installation else { throw LiteAttestFailure.invalidRequest }
         return try await client.send(request,installation:installation,requestID:UUID(),allowSending:allowService)
     }
@@ -468,7 +471,14 @@ actor LiteServiceClient {
                     account = nil
                 }
             }
-            catch {
+            catch let wait as LiteAttestClient.RecognitionChallengeWait {
+                let current = now().timeIntervalSince1970
+                r.retryAt = min(current + ResearchCapacityWait.maximumDelay, max(current, wait.notBefore.timeIntervalSince1970))
+                r.note = "capacity"
+                if action == "prepare", r.requestDigest == nil { r.next = "prepare" }
+                try await save(&r, previous: &previous)
+                return r
+            } catch {
                 if (error as? URLError)?.code == .notConnectedToInternet { r.lastRequestWasOffline = true }
                 r.note="unavailable";r.retryAt=now().timeIntervalSince1970+5
                 try await save(&r,previous:&previous); return r
