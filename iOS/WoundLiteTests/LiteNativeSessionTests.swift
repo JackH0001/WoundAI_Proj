@@ -94,6 +94,7 @@ private actor SessionWire: LiteAuthenticatedTransport {
             var result = try XCTUnwrap(completed["result"] as? [String: Any])
             var receipt = try XCTUnwrap(completed["receipt"] as? [String: Any])
             result["wound_polygons"] = contours
+            receipt["outcome"] = contours.isEmpty ? "empty" : "succeeded"
             let bytes = try JSONSerialization.data(withJSONObject: result, options: [.sortedKeys])
             receipt["result_sha256"] = LiteServiceBytes.hash(bytes)
             completed["result"] = result; completed["result_json"] = String(decoding: bytes, as: UTF8.self)
@@ -2151,6 +2152,141 @@ extension LiteNativeSessionTests {
         let counts = await wire.counts(); XCTAssertEqual(counts["service/run"], 1)
         XCTAssertEqual(counts["service/prepare"], 1); XCTAssertEqual(counts["service/status"], 1)
     }
+    func testEmptyConfirmedResultKeepsOriginalDraftThroughReopenAndManualSave() async throws {
+        let path = captureFiles(); defer { try? FileManager.default.removeItem(at: path) }
+        let wire = try SessionWire(contours: []), files = LiteCaptureDraftStore(directory: path)
+        let draft = try await captureFixture(wire, in: files)
+        let session = try runtime(wire, SessionJournal(), captures: files)
+        await session.identity.signIn()
+        let store = LiteStore(fileURL: path.appendingPathComponent("index.json"))
+        let vm = LiteMeasureVM(native: session)
+        await vm.restoreDraft(draft.id, in: store)
+        await vm.recognizeNative()
+        let receipt = try XCTUnwrap(vm.serviceResult)
+        XCTAssertEqual(receipt.note, "confirmed")
+        XCTAssertEqual(receipt.reply?.result?.wound_polygons, [])
+        XCTAssertEqual(receipt.reply?.receipt?.outcome, "empty")
+        XCTAssertFalse(vm.canOfferSavedOutline)
+        XCTAssertFalse(vm.resultApplicationPending)
+        XCTAssertEqual(vm.draft, draft)
+        let notice = try XCTUnwrap(vm.note)
+        XCTAssertTrue(LiteCaptureCopy(locale: Locale(identifier: "en")).message(notice).contains("No usable outline"))
+        XCTAssertTrue(LiteCaptureCopy(locale: Locale(identifier: "zh-Hant")).message(notice).contains("未找到可用圈選"))
+        let reopened = LiteMeasureVM(native: session)
+        await reopened.restoreDraft(draft.id, in: store)
+        XCTAssertEqual(reopened.serviceResult, receipt)
+        XCTAssertFalse(reopened.canOfferSavedOutline)
+        XCTAssertEqual(reopened.note, notice)
+        let readback = try await files.load(draft.id)
+        XCTAssertEqual(readback, draft)
+        let outline = [[[5,5],[5,55],[55,55],[55,5]]]
+        await reopened.applyManual(outline, correctionIoU: nil)
+        let permit = try await session.woundPermit(id: LiteWoundRoster.newID(for: draft.id), owner: nil)
+        let row = try XCTUnwrap(reopened.saveCapture(in: store, selectedWoundID: "",
+            location: .init(side: "right", site: "heel"), permit: permit))
+        defer { store.images.delete(row.imageName); if let depth = row.depthName { store.images.delete(depth) } }
+        XCTAssertEqual(row.id, draft.id)
+        XCTAssertEqual(row.contourOrigin, .manual)
+        XCTAssertEqual(store.images.rawBytes(row.imageName), draft.jpeg)
+        XCTAssertEqual(reopened.polys, outline)
+        let counts = await wire.counts()
+        XCTAssertEqual(counts["service/prepare"], 1); XCTAssertEqual(counts["service/run"], 1)
+        XCTAssertNil(counts["service/status"])
+    }
+
+    func testUnusableConfirmedResultCannotReplaceManualOutlineEvenWithDelayedApply() async throws {
+        let cases: [[[[Int]]]] = [[], [[[1,1],[2,2],[3,3]]]]
+        for contours in cases {
+            let path = captureFiles(); defer { try? FileManager.default.removeItem(at: path) }
+            let wire = try SessionWire(contours: contours), files = LiteCaptureDraftStore(directory: path)
+            let draft = try await captureFixture(wire, in: files)
+            let session = try runtime(wire, SessionJournal(), captures: files)
+            await session.identity.signIn()
+            let store = LiteStore(fileURL: path.appendingPathComponent("index.json"))
+            let vm = LiteMeasureVM(native: session)
+            await vm.restoreDraft(draft.id, in: store)
+            let outline = [[[5,5],[5,55],[55,55],[55,5]]]
+            await vm.applyManual(outline, correctionIoU: 0.75)
+            let manual = try await files.load(draft.id)
+            let originalArea = try XCTUnwrap(vm.estimate).surfaceAreaCm2
+            await vm.recognizeNative()
+            let receipt = try XCTUnwrap(vm.serviceResult)
+            XCTAssertEqual(receipt.note, "confirmed")
+            XCTAssertFalse(vm.canOfferSavedOutline)
+            let counts = await wire.counts()
+            await vm.replaceWithNativeResult()
+            XCTAssertEqual(vm.polys, outline)
+            XCTAssertTrue(vm.hasManualContour)
+            XCTAssertEqual(vm.estimate?.surfaceAreaCm2, originalArea)
+            let reopened = LiteMeasureVM(native: session)
+            await reopened.restoreDraft(draft.id, in: store)
+            XCTAssertFalse(reopened.canOfferSavedOutline)
+            await reopened.replaceWithNativeResult()
+            let persisted = try await files.load(draft.id)
+            XCTAssertEqual(persisted, manual)
+            XCTAssertEqual(reopened.contourOrigin, manual.origin)
+            XCTAssertEqual(reopened.serviceResult, receipt)
+            let afterLocalActions = await wire.counts()
+            XCTAssertEqual(afterLocalActions, counts)
+        }
+    }
+
+    func testDegenerateRingIsExcludedFromOtherwiseSelectableTargets() async throws {
+        let path = captureFiles(); defer { try? FileManager.default.removeItem(at: path) }
+        let first = [[4,4],[4,26],[26,26],[26,4]], second = [[30,30],[54,30],[54,54],[30,54]]
+        let line = [[1,1],[2,2],[3,3]]
+        let wire = try SessionWire(contours: [line, first, second]), files = LiteCaptureDraftStore(directory: path)
+        let session = try runtime(wire, SessionJournal(), captures: files)
+        await session.identity.signIn()
+        let draft = try await captureFixture(wire, in: files)
+        let store = LiteStore(fileURL: path.appendingPathComponent("index.json"))
+        let vm = LiteMeasureVM(native: session)
+        await vm.restoreDraft(draft.id, in: store)
+        await vm.recognizeNative()
+        let targets = try XCTUnwrap(vm.availableTargets)
+        XCTAssertEqual(targets.polygons, [first, second])
+        await vm.confirmNativeTarget(1, from: targets)
+        let saved = try await files.load(draft.id)
+        XCTAssertEqual(saved.polygons, [second])
+        XCTAssertEqual(saved.source, "cloud")
+        let counts = await wire.counts()
+        XCTAssertEqual(counts["service/run"], 1)
+    }
+
+    func testDelayedEmptyStatusLeavesOpenManualEditorReadyToSaveWithoutAnApplyAction() async throws {
+        let path = captureFiles(); defer { try? FileManager.default.removeItem(at: path) }
+        let wire = try SessionWire(contours: []), journal = SessionJournal(), files = LiteCaptureDraftStore(directory: path)
+        let draft = try await captureFixture(wire, in: files)
+        let store = LiteStore(fileURL: path.appendingPathComponent("index.json"))
+        let first = try runtime(wire, journal, captures: files)
+        await first.identity.signIn()
+        await wire.loseRun()
+        let pending = try await first.recognizeSaved(recordID: draft.id, jpeg: draft.jpeg)
+        let resumed = try runtime(wire, journal, time: sessionTime + 6, captures: files)
+        let vm = LiteMeasureVM(native: resumed)
+        await vm.restoreDraft(draft.id, in: store)
+        await wire.onServiceStatus { vm.beginManualEditing() }
+        await vm.resumePendingRecognition()
+        let receipt = try XCTUnwrap(vm.serviceResult)
+        XCTAssertEqual(receipt.operation, pending.operation)
+        XCTAssertEqual(receipt.reply?.receipt?.outcome, "empty")
+        XCTAssertFalse(vm.resultApplicationPending)
+        XCTAssertFalse(vm.canOfferSavedOutline)
+        let editor = try XCTUnwrap(vm.manualEditor)
+        let drawing = [[[5,5],[5,55],[55,55],[55,5]]]
+        let saved = await vm.applyManual(drawing, editor: editor)
+        XCTAssertTrue(saved)
+        let persisted = try await files.load(draft.id)
+        XCTAssertEqual(persisted.revision, draft.revision + 1)
+        XCTAssertEqual(persisted.polygons, drawing)
+        XCTAssertEqual(persisted.origin, .manual)
+        XCTAssertEqual(persisted.jpeg, draft.jpeg)
+        XCTAssertEqual(persisted.encodedDepth, draft.encodedDepth)
+        let counts = await wire.counts()
+        XCTAssertEqual(counts["service/prepare"], 1); XCTAssertEqual(counts["service/run"], 1)
+        XCTAssertEqual(counts["service/status"], 1)
+    }
+
     func testManualContourSurvivesRecognitionUntilExplicitReplacement() async throws {
         let path = captureFiles(); defer { try? FileManager.default.removeItem(at: path) }
         let wire = try SessionWire(), files = LiteCaptureDraftStore(directory: path)
@@ -2162,6 +2298,7 @@ extension LiteNativeSessionTests {
         await vm.applyManual(manual, correctionIoU: 0.7)
         let beforeArea = try XCTUnwrap(vm.estimate).surfaceAreaCm2
         await vm.recognizeNative()
+        XCTAssertTrue(vm.canOfferSavedOutline)
         XCTAssertEqual(vm.polys, manual); XCTAssertTrue(vm.hasManualContour)
         XCTAssertEqual(vm.estimate?.surfaceAreaCm2, beforeArea)
         await vm.replaceWithNativeResult()

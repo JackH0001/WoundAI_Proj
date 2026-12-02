@@ -42,6 +42,35 @@ final class LiteMeasureVM: ObservableObject {
     private static let pendingRegistrationPrompt = "請續接裝置登記並登入，完成後會回到這張照片。"
     private static let unreadableRegistrationPrompt = "暫時無法讀取這部裝置的登記。請解鎖後再點辨識，或先在手機圈選。"
     @Published private(set) var serviceResult: LiteServiceRecord?
+    // Confirmed service records are validated before publication. Use the same
+    // pixel-space outlines for the button and the durable draft update.
+    private var savedAnalysisContours: [[[Int]]] {
+        guard let result = serviceResult?.reply?.result else { return [] }
+        return result.wound_polygons.compactMap { contour in
+            let pixels = contour.map { $0.map { Int($0.rounded(.down)) } }
+            guard DepthCapture.polygonsFit([pixels], width: imageW, height: imageH),
+                  var previous = pixels.last else { return nil }
+            var twiceArea = 0
+            for point in pixels {
+                twiceArea += previous[0] * point[1] - point[0] * previous[1]
+                previous = point
+            }
+            return twiceArea == 0 ? nil : pixels
+        }
+    }
+
+    var canOfferSavedOutline: Bool {
+        serviceResult?.note == "confirmed" && (resultApplicationPending || hasManualContour || polys.isEmpty)
+            && !savedAnalysisContours.isEmpty
+    }
+
+    private func showEmptyAnalysisResult() {
+        verifiedTargets = nil
+        presentedTargets = nil
+        resultApplicationPending = false
+        note = "未找到可用圈選；照片與深度已保留，可自行圈選。"
+    }
+
     @Published private var verifiedTargets: LiteContourTargets?
     @Published var presentedTargets: LiteContourTargets?
     var availableTargets: LiteContourTargets? {
@@ -355,9 +384,13 @@ final class LiteMeasureVM: ObservableObject {
                 note = "已讀回尚未存入紀錄的拍攝；照片、深度與圈選保留，未重新送出辨識。"
             }
             if !polys.isEmpty { await runEstimate() }
-            if !unreadable, journal?.note == "confirmed", !userEdited {
-                do { try await useNativeResult() }
-                catch { resultApplicationPending = true; note = Self.applySavedHint }
+            if !unreadable, journal?.note == "confirmed" {
+                if savedAnalysisContours.isEmpty {
+                    showEmptyAnalysisResult()
+                } else if !userEdited {
+                    do { try await useNativeResult() }
+                    catch { resultApplicationPending = true; note = Self.applySavedHint }
+                }
             }
             return true
         } catch {
@@ -493,7 +526,9 @@ final class LiteMeasureVM: ObservableObject {
         }
         guard let result = serviceResult else { return }
         note = result.message
-        if result.note == "confirmed", !userEdited {
+        if result.note == "confirmed", savedAnalysisContours.isEmpty {
+            showEmptyAnalysisResult()
+        } else if result.note == "confirmed", !userEdited {
             // Keep the durable receipt. A canvas already open owns its geometry, including unsaved edits.
             guard manualEditor == nil, !statusOnly || !captureBusy else {
                 resultApplicationPending = true
@@ -548,8 +583,11 @@ final class LiteMeasureVM: ObservableObject {
               r.origin == native.origin.absoluteString, r.imageSHA256 == LiteServiceBytes.hash(draft.jpeg),
               r.width == imageW, r.height == imageH, let answer = r.reply?.result else { throw LiteServiceFailure.conflict }
         try r.validate()
-        let candidates = answer.wound_polygons.map { $0.map { $0.map { Int($0.rounded(.down)) } } }
-            .filter { DepthCapture.polygonsFit([$0], width: imageW, height: imageH) }
+        let candidates = savedAnalysisContours
+        guard !candidates.isEmpty else {
+            showEmptyAnalysisResult()
+            return
+        }
         var targets: LiteContourTargets?
         var chosen = candidates
         if candidates.count > 1 {
@@ -588,8 +626,7 @@ final class LiteMeasureVM: ObservableObject {
         verifiedTargets = targets
         resultApplicationPending = false
         polys = chosen; source = next.source; contourOrigin = next.origin; userEdited = false
-        note = chosen.isEmpty ? "未找到可用圈選；照片與深度已保留，可自行圈選。"
-            : "已套用個人服務圈選。請確認邊界後存入紀錄；這次辨識不代表同意研究或已上傳研究資料。"
+        note = "已套用個人服務圈選。請確認邊界後存入紀錄；這次辨識不代表同意研究或已上傳研究資料。"
         await runEstimate()
     }
 
@@ -1231,7 +1268,7 @@ struct LiteMeasureView: View {
                         vm.presentedTargets = targets
                     }.buttonStyle(.borderedProminent).disabled(vm.busy)
                         .accessibilityIdentifier("lite.capture.chooseTarget")
-                } else if vm.resultApplicationPending || vm.hasManualContour || vm.polys.isEmpty {
+                } else if vm.canOfferSavedOutline {
                     Button(copy.text("套用已保存的辨識圈選")) { confirmServiceReplacement = true }
                         .disabled(vm.busy)
                 }
