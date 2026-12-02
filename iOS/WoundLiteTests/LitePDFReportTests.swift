@@ -13,7 +13,7 @@ final class LitePDFReportTests: XCTestCase {
             return try XCTUnwrap(PropertyListSerialization.propertyList(from: Data(contentsOf: url), format: nil) as? [String: String])
         }
         let en = try table("en"), zh = try table("zh-Hant")
-        XCTAssertEqual(Set(en.keys), Set(zh.keys)); XCTAssertEqual(en.count, 136)
+        XCTAssertEqual(Set(en.keys), Set(zh.keys)); XCTAssertEqual(en.count, 137)
         for (key,value) in zh { XCTAssertEqual(key,value) }
         for (key,value) in en {
             XCTAssertFalse(value.isEmpty)
@@ -116,6 +116,46 @@ final class LitePDFReportTests: XCTestCase {
         row.contourOrigin = nil
         let historical = try XCTUnwrap(PDFDocument(data: LitePDFReport.render(record: row, image: image()))?.string)
         XCTAssertTrue(historical.contains("圈選版本未確認"))
+    }
+
+    func testManualCorrectionAndOriginalModelAreBothVisibleInSingleAndTimelinePDFs() throws {
+        var row = record()
+        row.manuallyConfirmed = true
+        row.contourOrigin = .cloud(route: "cloud_escalated(AU)", contract: LiteContourOrigin.studentV1)
+        let group = LiteWoundGroup(id: try XCTUnwrap(row.woundID), name: "Paper target")
+        for (locale, saved, origin) in [
+            (english, "Manually traced", "Cloud ensemble outline (Student v1)"),
+            (LiteReportCopy.originalLocale, "手動圈選後保存", "雲端集成圈選（Student 第 1 版）")
+        ] {
+            let selection = try LiteTimelineSelection(group: group, records: [row], locale: locale)
+            let single = try XCTUnwrap(PDFDocument(data: LitePDFReport.render(record: row, image: image(), locale: locale)))
+            var texts = [normalized(single)]
+            for photos in [true, false] {
+                let file = try LiteTimelinePDF.export(selection, photos: photos) { _ in self.image() }
+                defer { file.remove() }
+                texts.append(normalized(try XCTUnwrap(PDFDocument(url: file.url))))
+            }
+            for text in texts {
+                XCTAssertTrue(text.contains(saved), saved)
+                XCTAssertTrue(text.contains(origin), origin)
+                XCTAssertTrue(text.contains("10.08"))
+            }
+        }
+    }
+
+    func testSavedOutlineAttributionRequiresEvidenceOfManualEditing() {
+        let copy = LiteReportCopy(locale: english)
+        var row = record()
+        row.manuallyConfirmed = true
+        XCTAssertEqual(copy.contourAttribution(row), copy.format("原始圈選：%@", copy.text("手動圈選")))
+        row.contourOrigin = nil
+        XCTAssertEqual(copy.contourAttribution(row), "Manually traced · Original contour: Contour version unconfirmed")
+        for confirmed in [false, nil] as [Bool?] {
+            row.manuallyConfirmed = confirmed
+            XCTAssertEqual(copy.contourAttribution(row), "Original contour: Contour version unconfirmed")
+        }
+        row.source = "cloud"; row.manuallyConfirmed = true
+        XCTAssertFalse(copy.contourAttribution(row).contains("Manually traced"))
     }
 
     func testUnversionedCloudWarningPersistsThroughManualCorrectionAndPDF() throws {

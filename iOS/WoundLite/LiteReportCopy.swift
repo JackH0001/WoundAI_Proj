@@ -14,6 +14,13 @@ struct LiteReportCopy {
     func format(_ source: String, _ arguments: String...) -> String {
         String(format: text(source), locale: locale, arguments: arguments)
     }
+    func contourAttribution(_ record: LiteRecord) -> String {
+        let initial = text(record.contourOrigin?.label ?? "圈選版本未確認")
+        if record.source == "manual", record.manuallyConfirmed == true, record.contourOrigin != .manual {
+            return format("手動圈選後保存 · 原始圈選：%@", initial)
+        }
+        return format("原始圈選：%@", initial)
+    }
     func decimal(_ value: Double) -> String { String(format: "%.2f", locale: Locale(identifier: "en_US_POSIX"), value) }
     func location(_ value: LiteWoundLocation?) -> String {
         guard let value else { return text("位置未填寫") }

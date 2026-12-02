@@ -155,7 +155,7 @@ enum LitePDFReport {
                      ? copy.text("照片保留；圈選座標無法核對，未疊加輪廓。")
                      : copy.text("青色細線標示本筆保存的傷口輪廓。"), size: 11)
             } else { text(copy.text("本機照片已不存在或暫時無法讀取；未從雲端補下載。")) }
-            text(copy.format("原始圈選：%@", copy.text(record.contourOrigin?.label ?? "圈選版本未確認")))
+            text(copy.contourAttribution(record))
             if let notice = record.contourUncertaintyNotice { text(copy.warning(notice), size: 11) }
             for line in areaLines(record, image: image, locale: locale) { text(line) }
             text(copy.text(disclaimer), size: 12)

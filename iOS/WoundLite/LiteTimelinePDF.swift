@@ -222,7 +222,7 @@ enum LiteTimelinePDF {
               }
               let mask = !photos ? copy.text("照片與圈選依選項省略") : polygons == nil
                 ? copy.text("無可核對的圈選，未疊圖") : copy.text("青色細線標示已存傷口輪廓")
-              text(mask + " · " + copy.text(record.contourOrigin?.label ?? "圈選版本未確認"),
+              text(mask + " · " + copy.contourAttribution(record),
                    CGRect(x: 36, y: photos ? 693 : top + 112, width: 523, height: 24), size: 11)
               let quality: String
               switch record.savedArea {

@@ -37,6 +37,7 @@
 "匯出時間軸" = "Export timeline";
 "匯出此傷口時間軸 PDF" = "Export this wound timeline as PDF";
 "原始圈選：%@" = "Original contour: %@";
+"手動圈選後保存 · 原始圈選：%@" = "Manually traced · Original contour: %@";
 "原始雲端圈選版本未確認，範圍與面積可能偏小；請核對輪廓。" = "The original cloud contour version is unconfirmed. Its extent and area may be underestimated; check the outline.";
 "原紀錄有拍攝品質注意事項，請回 App 查看。" = "The original record has capture quality notes. Review them in the app.";
 "另有 %@ 筆；全部照片皆依日期逐頁列出。" = "Additional records: %@. All photos follow in date order.";
