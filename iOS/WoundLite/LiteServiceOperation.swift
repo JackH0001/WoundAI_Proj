@@ -252,7 +252,7 @@ struct LiteServiceRecord: Codable, Equatable, Sendable {
                 return "上次連線時裝置離線。照片已保存，連網後可查詢同一筆，或先在手機圈選。"
             }
             return "個人服務暫時無法確認結果。照片已保存，可稍後查詢同一筆，或在手機圈選傷口。"
-        case "expired": return "雲端結果查詢期限已過；本機資料保留，需核對後再處理。"
+        case "expired": return "這次雲端結果已過查詢期限。可在原照片上手動圈選或修改圈選。"
         case "resultTooComplex": return "雲端無法傳回完整輪廓，這次未計入成功辨識次數。可在這張照片上圈選，或重新拍攝。"
         case "rejected": return "本次影像未通過檢查；未執行辨識，原資料保留。"
         case "reservationExpired": return "預留已逾時，尚未執行辨識。原照片保留；按「重新送出」後將重新檢查額度。"

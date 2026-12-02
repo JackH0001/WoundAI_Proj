@@ -665,8 +665,22 @@ final class LiteServiceOperationTests: XCTestCase {
         let (f,w,m,c)=try await setup()
         await w.plan([ServiceStep(action:"prepare",data:error("lite_operation_expired"),code:410)])
         let r=try await c.resume(f.capture_id) { _ in nil };XCTAssertEqual(r.note,"expired")
-        let bytes=await m.load(f.capture_id);XCTAssertNotNil(bytes)
-        _=try await c.resume(f.capture_id) { _ in nil };let sent=await w.requests();XCTAssertEqual(sent.count,1)
+        XCTAssertEqual(r.next, "none")
+        XCTAssertFalse(r.canResubmit)
+        XCTAssertEqual(LiteCaptureCopy(locale: Locale(identifier: "en_US")).message(r.message),
+                       "The cloud result has expired. You can draw or edit the outline on the original photo.")
+        XCTAssertEqual(LiteCaptureCopy(locale: Locale(identifier: "zh_Hant_TW")).message(r.message),
+                       "這次雲端結果已過查詢期限。可在原照片上手動圈選或修改圈選。")
+        let bytes = await m.load(f.capture_id)
+        XCTAssertNotNil(bytes)
+        let reopened = try client(w, m)
+        let retained = try await reopened.resume(f.capture_id, statusOnly: true, expectedOperation: r.operation) { _ in
+            XCTFail("A terminal result must not read the photo")
+            return nil
+        }
+        XCTAssertEqual(retained, r)
+        let sent = await w.requests()
+        XCTAssertEqual(sent.count, 1)
     }
     func testDiskFailureBeforeDispatchSendsNothing() async throws {
         let (f,w,m,c)=try await setup();await m.fail(2)
