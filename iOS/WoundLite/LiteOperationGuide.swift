@@ -52,7 +52,8 @@ struct LiteHelpTopic: Identifiable {
             "wounds": ["wound limit", "another wound", "end tracking", "five wounds", "tracking"],
             "research": ["research", "study", "stop uploads"],
             "balance": ["remaining uses", "recognition limit", "balance", "how many times", "times left"],
-            "subscription": ["subscribe", "subscription", "monthly fee", "sign in"],
+            "subscription": ["subscribe", "subscription", "monthly fee", "sign in", "登入", "登不進去",
+                             "未啟用", "未生效", "待確認交易", "paid but still free", "pending purchase", "not activated"],
             "billing": ["cancel renewal", "automatic renewal", "auto renewal", "auto-renewal", "stop paying", "billing"],
             "deletion": ["close account", "account deletion"]
         ]
@@ -162,6 +163,7 @@ struct LiteOperationGuide: View {
     @Environment(\.locale) private var locale
     let version: String
     let personal: Bool
+    var nativeSession: LiteNativeSession? = nil
     @State private var question = ""
     @State private var searching: String?
     @State private var suggestion: LiteHelpLookup?
@@ -210,6 +212,12 @@ struct LiteOperationGuide: View {
                 ForEach(topics.filter { topic in !matches.contains(where: { $0.id == topic.id }) && suggestion != .topic(topic.id) }) { topic in link(topic) }
             }
             Section(copy.text("仍需要協助？")) {
+                if personal {
+                    subscriptionHelp
+                    Link(copy.text("Apple 帳單、取消續訂與退款"),
+                         destination: URL(string: "https://support.apple.com/billing")!)
+                        .accessibilityIdentifier("lite.help.billingSupport")
+                }
                 Text(copy.text("外測問題可從 TestFlight 回報 App 版本與畫面提示。資料撤回問題請到「設定 → 資料與撤回 → 聯絡資料處理支援」。請勿傳送照片、身分資料或密碼。"))
                 Text(copy.format("說明對應 WoundAILite %@。搜尋只在本機進行，App 不儲存搜尋紀錄。AI 只建議本版說明，不判讀傷口。", version)).font(.footnote)
             }
@@ -233,12 +241,27 @@ struct LiteOperationGuide: View {
         }
     }
 
+    @ViewBuilder private var subscriptionHelp: some View {
+        let copy = LiteGuideCopy(locale: locale)
+        if let nativeSession {
+            NavigationLink(copy.text("查看登入與 Plus 方案")) {
+                LiteNativePurchaseView(session: nativeSession)
+            }.accessibilityIdentifier("lite.help.openPlus")
+            Text(copy.text("已有訂閱時，請用原服務帳號登入，再選「恢復購買」。若畫面提示交易待確認，請選「核對未完成購買」，避免重複訂閱。"))
+                .font(.footnote).accessibilityIdentifier("lite.help.subscriptionRecovery")
+        } else {
+            Text(copy.text("請回到「設定」查看「個人服務」的提示。若畫面提供「重新準備服務入口」，可在該處重試。"))
+                .font(.footnote).accessibilityIdentifier("lite.help.unavailableService")
+        }
+    }
+
     private func link(_ topic: LiteHelpTopic) -> some View {
         let copy = LiteGuideCopy(locale: locale)
         return NavigationLink {
             List {
                 Section(copy.text("從哪裡進入")) { Text(topic.path).accessibilityIdentifier("lite.help.path") }
                 Section(copy.text("操作步驟")) { Text(topic.steps).accessibilityIdentifier("lite.help.steps") }
+                if topic.id == "subscription" { subscriptionHelp }
                 if topic.id == "billing" {
                     Link(copy.text("Apple 帳單與訂閱支援"), destination: URL(string: "https://support.apple.com/billing")!)
                 }

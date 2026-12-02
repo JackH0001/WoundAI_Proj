@@ -219,7 +219,8 @@ struct LiteSettingsView: View {
                     LabeledContent("App", value: "WoundAILite")
                     LabeledContent(copy.text("版本（建置號）"), value: installedVersion)
                     NavigationLink(copy.text("操作指南")) {
-                        LiteOperationGuide(version: installedVersion, personal: LiteNativeBuild.includesService)
+                        LiteOperationGuide(version: installedVersion, personal: LiteNativeBuild.includesService,
+                                           nativeSession: nativeSession)
                     }.accessibilityIdentifier("lite.help.open")
                         .textSelection(.enabled)
                     LitePrivacyLink()

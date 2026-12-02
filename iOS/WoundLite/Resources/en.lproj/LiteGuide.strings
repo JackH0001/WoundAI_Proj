@@ -60,3 +60,7 @@
 "如何設定或關閉紀錄提醒？" = "How do I set or turn off a record reminder?";
 "設定 → 本機紀錄提醒" = "Settings → Local record reminder";
 "選擇每天的時間並按啟用，首次需允許 iOS 通知。可隨時關閉；提醒只在這部裝置，不需登入、不上傳、不扣額度。這不是換藥或治療時程；系統設定可能延後或隱藏通知。" = "Choose a daily time and enable it; allow iOS notifications the first time. You can turn it off anytime. Reminders stay on this device, need no sign-in and use no uploads or credits. This is not a dressing-change or treatment schedule. System settings may delay or hide notifications.";
+"查看登入與 Plus 方案" = "View sign-in and Plus plan";
+"已有訂閱時，請用原服務帳號登入，再選「恢復購買」。若畫面提示交易待確認，請選「核對未完成購買」，避免重複訂閱。" = "If you already subscribe, sign in to your original service account and select “Restore purchases”. If a transaction is pending, select “Check pending purchase” to avoid subscribing again.";
+"請回到「設定」查看「個人服務」的提示。若畫面提供「重新準備服務入口」，可在該處重試。" = "In Settings, check the message under Personal service. If an option to prepare service access again appears, use it to retry.";
+"Apple 帳單、取消續訂與退款" = "Apple billing, cancellations and refunds";

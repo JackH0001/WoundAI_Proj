@@ -11,7 +11,7 @@ final class LiteGuideCopyTests: XCTestCase {
             return try XCTUnwrap(PropertyListSerialization.propertyList(from: Data(contentsOf: url), format: nil) as? [String: String])
         }
         let a = try table("en"), b = try table("zh-Hant")
-        XCTAssertEqual(a.count, 60); XCTAssertEqual(Set(a.keys), Set(b.keys))
+        XCTAssertEqual(a.count, 64); XCTAssertEqual(Set(a.keys), Set(b.keys))
         for (key, value) in a {
             XCTAssertEqual(b[key], key); XCTAssertFalse(value.isEmpty)
             XCTAssertEqual(key.components(separatedBy: "%@").count, value.components(separatedBy: "%@").count)
@@ -113,6 +113,22 @@ final class LiteGuideCopyTests: XCTestCase {
             XCTAssertTrue(instructions.contains(locale == en ? "Output only one topic ID" : "只輸出一個主題代碼"))
             for result in ["report\nBuy now", "report,billing", "infection", "https://example.org", "deletion"] {
                 XCTAssertEqual(LiteHelpLookup.validated(result, topics: topics), .noMatch)
+            }
+        }
+    }
+
+    func testSignInAndActivationHelpIsSearchableOnlyWithPersonalServices() {
+        for locale in [en, zh] {
+            let topics = LiteHelpTopic.topics(personal: true, locale: locale)
+            let localOnly = LiteHelpTopic.topics(personal: false, locale: locale)
+            for query in ["登入失敗", "Plus 未生效", "paid but still free", "pending purchase"] {
+                XCTAssertEqual(LiteHelpTopic.matches(query, in: topics).first?.id, "subscription", query)
+                XCTAssertFalse(LiteHelpTopic.matches(query, in: localOnly).contains { $0.id == "subscription" }, query)
+            }
+            XCTAssertEqual(LiteHelpTopic.matches("退款 refund", in: topics).first?.id, "billing")
+            let hint = LiteGuideCopy(locale: locale).text("已有訂閱時，請用原服務帳號登入，再選「恢復購買」。若畫面提示交易待確認，請選「核對未完成購買」，避免重複訂閱。")
+            for label in ["恢復購買", "核對未完成購買"] {
+                XCTAssertTrue(hint.localizedCaseInsensitiveContains(LiteServiceCopy.text(label, locale: locale)), label)
             }
         }
     }
