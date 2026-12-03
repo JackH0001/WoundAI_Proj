@@ -175,10 +175,21 @@ actor AttestHTTPDouble: LiteAttestTransport {
         self.wrongAudience = wrongAudience; self.expire = expire; self.delay = delay; businessStatus = status
     }
     func snapshot() -> ([Data], [URLRequest], Int, Int, Data) { (registrations, business, challenges, peak, lastNonce) }
+    private var nextLimit: (path: String, header: Int, body: Int)?
+    func limitNextRequest(to suffix: String, header: Int = 22, body: Int = 3701) {
+        nextLimit = (suffix, header, body)
+    }
     private var interruption: (String, URLError)?
     func interrupt(_ suffix: String, with error: URLError) { interruption = (suffix,error) }
     func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
         let url = request.url!
+        if let limit = nextLimit, url.path.hasSuffix(limit.path) {
+            nextLimit = nil
+            let data = try JSONSerialization.data(withJSONObject: ["error": "lite_service_budget", "retry_after": limit.body])
+            let response = HTTPURLResponse(url: url, statusCode: 429, httpVersion: nil,
+                                           headerFields: ["Retry-After": String(limit.header)])!
+            return (data, response)
+        }
         if let (suffix,error) = interruption, url.path.hasSuffix(suffix) {
             interruption=nil
             throw error
@@ -224,6 +235,95 @@ final class LiteAttestClientTests: XCTestCase {
         var r = URLRequest(url: origin.appendingPathComponent(path)); r.httpMethod = "POST"; r.httpBody = body
         r.setValue("multipart/form-data; boundary=exact", forHTTPHeaderField: "Content-Type"); return r
     }
+    func testPersonalServiceBudgetRequires429ExactCodeAndUsefulWait() {
+        let base = Date(timeIntervalSince1970: 1000)
+        func seconds(_ status: Int, _ body: String, _ retry: String? = nil, serverDate: String? = nil) -> Int? {
+            var headers: [String: String] = [:]
+            headers["Retry-After"] = retry
+            headers["Date"] = serverDate
+            let response = HTTPURLResponse(url: origin, statusCode: status, httpVersion: nil, headerFields: headers)!
+            return LiteServiceBudgetWait(response: response, data: Data(body.utf8), now: base)?.seconds
+        }
+        let exact = #"{"error":"lite_service_budget","retry_after":3701}"#
+        XCTAssertEqual(seconds(429, exact, "90"), 3701)
+        XCTAssertEqual(seconds(429, exact, "7200"), 7200)
+        XCTAssertEqual(seconds(429, exact, "999999"), 86_400)
+        XCTAssertEqual(seconds(429, #"{"error":"lite_service_budget"}"#, "Mon, 01 Jan 2024 02:00:00 GMT",
+                               serverDate: "Mon, 01 Jan 2024 01:00:00 GMT"), 3600)
+        XCTAssertNil(seconds(429, #"{"error":"lite_service_budget","retry_after":true}"#, "invalid"))
+        XCTAssertNil(seconds(429, #"{"error":"lite_service_budget","retry_after":0}"#))
+        XCTAssertNil(seconds(429, #"{"error":"lite_challenge_limit","retry_after":30}"#, "90"))
+        XCTAssertNil(seconds(429, "<html>Busy</html>", "90"))
+        XCTAssertNil(seconds(503, exact, "90"))
+    }
+
+    func testPersonalRegistrationBudgetPreservesKeyAndOriginalPendingProof() async throws {
+        let http = AttestHTTPDouble(), device = AttestDeviceDouble(), vault = AttestMemory()
+        let c = try client(device, vault, http)
+        for path in ["/attest/challenge", "/attest/register"] {
+            await http.limitNextRequest(to: path)
+            do { _ = try await c.registeredInstallation(personalServiceBudget: true); XCTFail(path) }
+            catch let error as LiteServiceBudgetWait { XCTAssertEqual(error.seconds, 3701) }
+        }
+        let before = await vault.load()
+        let resumed = try client(device, vault, http)
+        await http.limitNextRequest(to: "/attest/register")
+        do { _ = try await resumed.recoverUnregisteredIdentity(personalServiceBudget: true) { true }; XCTFail() }
+        catch let error as LiteServiceBudgetWait { XCTAssertEqual(error.seconds, 3701) }
+        let after = await vault.load()
+        XCTAssertEqual(before, after)
+        let result = try await resumed.recoverUnregisteredIdentity(personalServiceBudget: true) { true }
+        guard case .restoredExistingRegistration = result else { return XCTFail("Expected the original registration") }
+        let counts = await device.counts(), transcript = await http.snapshot()
+        XCTAssertEqual(counts.0, 1); XCTAssertEqual(counts.1, 1); XCTAssertEqual(counts.2, 0)
+        let pending = try JSONDecoder().decode(LiteAttestClient.Identity.self, from: XCTUnwrap(before))
+        let proof = try XCTUnwrap(transcript.0.first)
+        let fields = try XCTUnwrap(JSONSerialization.jsonObject(with: proof) as? [String: String])
+        XCTAssertEqual(fields["attestation"], pending.attestation?.base64EncodedString())
+        XCTAssertEqual(fields["challenge_id"], pending.challengeID)
+    }
+
+    func testPersonalBudgetOnReplacementChallengeKeepsRejectedPendingProofAndKey() async throws {
+        let (c, device, vault, http) = try await rejectedPending()
+        let original = await vault.load()
+        await http.limitNextRequest(to: "/attest/challenge", header: 20, body: 20)
+        do { _ = try await c.recoverUnregisteredIdentity(personalServiceBudget: true) { true }; XCTFail() }
+        catch let error as LiteServiceBudgetWait { XCTAssertEqual(error.seconds, 20) }
+        let retained = await vault.load(), counts = await device.counts(), transcript = await http.snapshot()
+        XCTAssertEqual(retained, original)
+        XCTAssertEqual(counts.0, 1); XCTAssertEqual(counts.1, 1); XCTAssertEqual(counts.2, 0)
+        XCTAssertEqual(transcript.0.count, 2); XCTAssertEqual(transcript.0.first, transcript.0.last)
+        XCTAssertTrue(transcript.1.isEmpty)
+    }
+
+    func testPersonalLoginChallengesCarryBudgetWithoutSigningAndOtherRoutesKeepTheirErrors() async throws {
+        let http = AttestHTTPDouble(), device = AttestDeviceDouble()
+        let c = try client(device, AttestMemory(), http)
+        await http.limitNextRequest(to: "/attest/challenge")
+        do { _ = try await c.registeredInstallation(); XCTFail("Default registration keeps its research wait") }
+        catch is ResearchCapacityWait {}
+        let owner = try await c.registeredInstallation()
+        for kind in ["challenge", "confirm"] {
+            await http.limitNextRequest(to: "/attest/challenge", header: 20, body: 20)
+            do {
+                _ = try await c.send(request("/api/v1/lite/account/" + kind), installation: owner, requestID: UUID()) { true }
+                XCTFail(kind)
+            } catch let error as LiteServiceBudgetWait { XCTAssertEqual(error.seconds, 20) }
+        }
+        await http.limitNextRequest(to: "/attest/challenge")
+        do {
+            _ = try await c.send(request("/api/v1/lite/service/prepare"), installation: owner, requestID: UUID()) { true }
+            XCTFail("Expected the existing recognition wait")
+        } catch let error as LiteAttestClient.RecognitionChallengeWait { XCTAssertEqual(error.notBefore.timeIntervalSince1970, 4600) }
+        await http.limitNextRequest(to: "/attest/challenge")
+        do {
+            _ = try await c.send(request("/api/v1/lite/segment"), installation: owner, requestID: UUID()) { true }
+            XCTFail("Expected the existing research wait")
+        } catch is ResearchCapacityWait {}
+        let counts = await device.counts(), transcript = await http.snapshot()
+        XCTAssertEqual(counts.2, 0); XCTAssertTrue(transcript.1.isEmpty)
+    }
+
     func testOnlyFinalSignedConfirmationSuppliesMissingURLOnConnectionLoss() async throws {
         let http=AttestHTTPDouble(), c=try client(AttestDeviceDouble(),AttestMemory(),http)
         let owner=try await c.registeredInstallation()

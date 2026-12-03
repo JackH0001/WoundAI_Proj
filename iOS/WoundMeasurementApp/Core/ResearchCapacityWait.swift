@@ -15,7 +15,8 @@ struct ResearchCapacityWait: Error, LocalizedError {
     }
 
     static func deadline(retryAfter: String?, serverDate: String?, data: Data,
-                         now: Date, minimum: TimeInterval = 60, jitter: TimeInterval = Double.random(in: 0...5)) -> Date {
+                         now: Date, minimum: TimeInterval = 60, jitter: TimeInterval = Double.random(in: 0...5),
+                         maximum: TimeInterval = maximumDelay) -> Date {
         func number(_ text: String?) -> Double? {
             guard let text, let n = Double(text.trimmingCharacters(in: .whitespacesAndNewlines)),
                   n.isFinite, n >= 0 else { return nil }; return n
@@ -26,7 +27,7 @@ struct ResearchCapacityWait: Error, LocalizedError {
             f.timeZone = TimeZone(secondsFromGMT: 0); f.dateFormat = "EEE, dd MMM yyyy HH:mm:ss zzz"
             f.isLenient = false; return f.date(from: text)
         }
-        var delay = minimum.isFinite ? min(maximumDelay, max(0, minimum)) : 60
+        var delay = minimum.isFinite ? min(maximum, max(0, minimum)) : 60
         if let n = number(retryAfter) { delay = max(delay, n) }
         else if let d = date(retryAfter) { delay = max(delay, d.timeIntervalSince(date(serverDate) ?? now)) }
         if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -35,7 +36,7 @@ struct ResearchCapacityWait: Error, LocalizedError {
         // Capacity hints cannot suspend privacy work indefinitely. Quota reset
         // times are parsed separately and never trigger automatic image retries.
         let noise = jitter.isFinite ? min(5, max(0, jitter)) : 0
-        return now.addingTimeInterval(min(maximumDelay, delay + noise))
+        return now.addingTimeInterval(min(maximum, delay + noise))
     }
     static func privacyDeadline(_ deadline: Date, now: Date = Date()) -> Date {
         guard deadline.timeIntervalSince1970.isFinite else { return now.addingTimeInterval(60) }

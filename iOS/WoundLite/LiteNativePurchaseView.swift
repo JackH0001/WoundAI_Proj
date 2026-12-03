@@ -190,7 +190,7 @@ struct LiteNativePurchaseView: View {
                     } else if let hint = store.restoreSignInHint {
                         Text(copy(hint)).accessibilityIdentifier("lite.offer.restoreSignInAgain")
                     } else {
-                        Text(session.registration == .pending && !session.preparingAccount ? copy(session.message) : session.presentationPurchasePreparation(locale: locale))
+                        Text(session.registration == .pending && !session.preparingAccount && !session.showingRegistrationBudget ? copy(session.message) : session.presentationPurchasePreparation(locale: locale))
                             .accessibilityIdentifier("lite.offer.preparationStatus")
                     }
                     if session.registration == .confirmed, let account = try? session.accountView() {

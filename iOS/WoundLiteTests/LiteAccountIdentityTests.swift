@@ -20,6 +20,7 @@ private actor IdentityJournal:LiteServiceJournal {
 @MainActor private final class IdentityService:LiteAccountIdentityService {
     var origin=URL(string:"https://synthetic.invalid")!
     var owner="synthetic-device",challenges=0,confirms=0,logouts=0,fail=false,logoutFail=false,wrongAck=false,expired=false,ended=false
+    var confirmBudget: LiteServiceBudgetWait?
     var afterConfirm:(()async->Void)?,afterChallenge:(()async->Void)?
     var requireCode=false,recovery=false,ownerReview=false,received=[LiteAppleIdentity]()
     var enableRenewal=false,clock=identityNow,renewCalls=0,rotations=0,renewFail=false,renewRecovery=false,renewWrongAccount=false
@@ -37,6 +38,7 @@ private actor IdentityJournal:LiteServiceJournal {
     }
     func confirm(_ c:LiteAccountChallenge,credential:LiteAppleIdentity)async throws->LiteAccountSession {
         confirms+=1;received.append(credential);if fail{throw LiteAccountFailure.unavailable};await afterConfirm?()
+        if let confirmBudget { throw confirmBudget }
         if recovery{throw LiteAccountFailure.grantRecoveryRequired}
         if ownerReview{throw LiteAccountFailure.ownerReviewRequired}
         var r=LiteAccountSession(v:1,state:"signed_in",installation:wrongAck ? "other":c.installation,operation:c.operation,account_sha256:String(repeating:"c",count:64),app_account_token:"10000000-0000-4000-8000-000000000001",expires_at:identityNow+900)
@@ -472,6 +474,23 @@ private actor IdentityJournal:LiteServiceJournal {
     func testWrongOwnerAcknowledgmentNeverActivates()async {
         let(s,_,_,m)=setup();s.wrongAck=true;await m.signIn();let allowed=await m.canUseService();XCTAssertFalse(allowed)
     }
+    func testDailyLimitReceivedAfterAppleChallengeExpiryStartsAtResponseTime() async throws {
+        let (service, apple, journal, _) = setup()
+        let view = LiteAccountIdentityStore(service:service, provider:apple, journal:journal,
+            now:{ Date(timeIntervalSince1970: Double(service.clock)) })
+        service.afterConfirm = { service.clock = identityNow + 302 }
+        let http = try XCTUnwrap(HTTPURLResponse(url:service.origin,statusCode:429,httpVersion:nil,headerFields:["Retry-After":"86400"]))
+        service.confirmBudget = try XCTUnwrap(LiteServiceBudgetWait(response:http,data:Data(#"{"error":"lite_service_budget","retry_after":86400}"#.utf8)))
+        await view.signIn()
+        let rows = try await journal.records(), record = try XCTUnwrap(rows.first)
+        XCTAssertEqual(record.phase,"reauthenticate"); XCTAssertNil(record.credential)
+        XCTAssertEqual(record.confirmationWait?.until,identityNow+302+86400)
+        XCTAssertTrue(view.presentationMessage(view.message,locale:Locale(identifier:"en")).contains("24 hours"))
+        service.clock += 86400
+        await view.retry()
+        XCTAssertEqual(service.confirms,1); XCTAssertEqual(apple.calls,1)
+    }
+
     func testExpiredChallengeNeverPromptsApple()async {
         let(s,p,_,m)=setup();s.expired=true;await m.signIn();XCTAssertEqual(p.calls,0)
     }

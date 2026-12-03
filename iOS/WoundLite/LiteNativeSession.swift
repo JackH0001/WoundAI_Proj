@@ -188,6 +188,19 @@ struct LiteSandboxSignedTransport: LiteAuthenticatedTransport {
     }
     private static let initialPurchasePrompt = "先登入服務帳號，再確認月費並訂閱；登入不會付款或開啟研究上傳。"
     @Published private(set) var purchasePreparationMessage = LiteNativeSession.initialPurchasePrompt
+    private var registrationNotBefore: Date?
+    private var registrationWait: LiteSignInBudgetNotice? {
+        guard let deadline = registrationNotBefore else { return nil }
+        let seconds = Int(ceil(deadline.timeIntervalSince(identity.now())))
+        return seconds > 0 ? LiteSignInBudgetNotice(seconds: seconds, action: .signIn) : nil
+    }
+    var showingRegistrationBudget: Bool { registrationBudgetCopy?.source == message }
+    private var registrationBudgetCopy: LiteServiceCopy.Message?
+    func presentationSignInStatus(_ source: String, locale: Locale) -> String {
+        if let copy = registrationBudgetCopy, copy.source == source { return copy.render(locale: locale) }
+        return identity.presentationMessage(source, locale: locale)
+    }
+
     private var preparationCopy: LiteServiceCopy.Message?
     func presentationPurchasePreparation(locale: Locale) -> String {
         preparationCopy?.render(matching: purchasePreparationMessage, locale: locale)
@@ -269,7 +282,7 @@ struct LiteSandboxSignedTransport: LiteAuthenticatedTransport {
         let session = try LiteNativeSession(origin: client.origin,
             transport: LiteSandboxSignedTransport(client: client, access: access),
             identityProvider: LiteAppleSignInProvider(window: window), purchaseProvider: LiteStoreKitPurchaseProvider(serviceEnvironment: environment),
-            journal: LiteServiceFileJournal(directory: directory), register: { try await client.registeredInstallation() },
+            journal: LiteServiceFileJournal(directory: directory), register: { try await client.registeredInstallation(personalServiceBudget: true) },
             existing: { try await client.existingInstallation() }, resumableEnrollment: client,
             captures: LiteCaptureDraftStore(directory: directory.appendingPathComponent("capture-drafts")), serviceEnvironment: environment, access: access, now: { Date() })
         session.enrollmentKeyID = { try await client.prepareEnrollmentKeyID() }
@@ -353,13 +366,19 @@ struct LiteSandboxSignedTransport: LiteAuthenticatedTransport {
     func registerDevice(resumePending: Bool = false) async {
         guard !registering, registration != .unreadable,
               (registration == .pending) == resumePending else { return }
+        if let wait = registrationWait {
+            registrationBudgetCopy = wait.copy()
+            message = wait.copy().source
+            return
+        }
+        registrationNotBefore = nil; registrationBudgetCopy = nil
         registering = true; defer { registering = false }
         preparedEnrollmentKeyID = nil
         do {
             if resumePending {
                 guard let resumableEnrollment, !identity.busy, !purchases.busy else { return }
                 let generation = identity.generation
-                _ = try await resumableEnrollment.recoverUnregisteredIdentity {
+                _ = try await resumableEnrollment.recoverUnregisteredIdentity(personalServiceBudget: true) {
                     await MainActor.run {
                         self.identity.generation == generation && !self.identity.busy && !self.purchases.busy
                     }
@@ -372,6 +391,18 @@ struct LiteSandboxSignedTransport: LiteAuthenticatedTransport {
             guard try await identity.service.installation() == owner else { throw LiteAccountFailure.conflict }
             registration = .confirmed
             message = "裝置登記已核對；可接續 Apple 服務帳號登入。尚未送出照片或變更研究同意。"
+        } catch let wait as LiteServiceBudgetWait {
+            do {
+                registration = try await resumableEnrollment?.canResumePendingRegistration() == true ? .pending : .required
+            } catch {
+                registration = .unreadable
+                message = "暫時無法讀取原裝置登記。請解鎖後重新核對。"
+                return
+            }
+            registrationNotBefore = identity.now().addingTimeInterval(Double(wait.seconds))
+            let detail = LiteSignInBudgetNotice(seconds: wait.seconds, action: .signIn).copy()
+            registrationBudgetCopy = detail
+            message = detail.source
         } catch {
             if (try? await resumableEnrollment?.canResumePendingRegistration()) == true {
                 showPendingRegistration()
@@ -385,6 +416,7 @@ struct LiteSandboxSignedTransport: LiteAuthenticatedTransport {
 
     private enum SignInPreparation {
         case ready(PurchaseAccount)
+        case registrationWait(LiteSignInBudgetNotice)
         case changed, unreadable, pending, unavailable, unconfirmed
     }
 
@@ -406,6 +438,7 @@ struct LiteSandboxSignedTransport: LiteAuthenticatedTransport {
             guard allowFreshRegistration else { return .unavailable }
             await registerDevice()
         }
+        if registration != .confirmed, let wait = registrationWait { return .registrationWait(wait) }
         if registration == .pending { return .pending }
         guard registration == .confirmed else { return .unavailable }
         guard started == identity.generation, !identity.busy else { return .changed }
@@ -433,6 +466,9 @@ struct LiteSandboxSignedTransport: LiteAuthenticatedTransport {
         case .ready:
             if !Task.isCancelled { returnToCapture?() }
             return "已登入個人服務。"
+        case .registrationWait(let wait):
+            registrationBudgetCopy = wait.copy()
+            return wait.copy().source
         case .changed: return "帳號已變更，請再登入一次。"
         case .unreadable, .pending: return message
         case .unavailable: return "目前無法連上個人服務。請稍後再試。"
@@ -485,6 +521,10 @@ struct LiteSandboxSignedTransport: LiteAuthenticatedTransport {
             } else {
                 purchasePreparationMessage = "服務帳號已確認。請核對月費，再按訂閱並在 Apple 確認；已有訂閱請使用恢復購買。"
             }
+        case .registrationWait(let wait):
+            let detail = wait.copy(restoring: restoring)
+            preparationCopy = detail
+            purchasePreparationMessage = detail.source
         case .changed:
             purchasePreparationMessage = "帳號狀態已變更，請重新核對後再繼續；尚未付款。"
         case .unreadable:
@@ -496,7 +536,11 @@ struct LiteSandboxSignedTransport: LiteAuthenticatedTransport {
         case .unavailable:
             purchasePreparationMessage = "目前無法連上訂閱服務。請稍後再試。"
         case .unconfirmed:
-            if restoring, identity.message == LiteAccountIdentityStore.pendingSignInVerificationHint {
+            if let notice = identity.budgetNotice, notice.copy().source == identity.message {
+                let detail = notice.copy(restoring: restoring)
+                preparationCopy = detail
+                purchasePreparationMessage = detail.source
+            } else if restoring, identity.message == LiteAccountIdentityStore.pendingSignInVerificationHint {
                 purchasePreparationMessage = "Apple 已回覆登入，服務仍無法驗證這部裝置上的 App。請檢查更新，再按「恢復購買」繼續。"
             } else if [LiteAccountIdentityStore.appVerificationHint, LiteAccountIdentityStore.pendingSignInVerificationHint,
                        "目前無法連上訂閱服務。請稍後再試。"].contains(identity.message) {
@@ -627,15 +671,15 @@ struct LiteNativeSessionView: View {
             Section(copy("服務連線")) {
                 if LiteNativeBuild.showsOwnerReview && (returnToCapture == nil || session.registration == .required) {
                     Text(copy("先核對裝置，再登入同一服務帳號。此入口不會自動開啟研究上傳或清除手機紀錄。"))
-                    Text(copy(session.message)).font(.footnote)
+                    Text(session.presentationSignInStatus(session.message, locale: locale)).font(.footnote)
                 } else if session.preparingAccount {
                     ProgressView(copy("正在登入個人服務…"))
                 } else if session.purchaseObservationAccount != nil {
                     Text(copy("已登入個人服務。"))
                 } else if let signInStatus, signInStatus != "已登入個人服務。" {
-                    Text(copy(signInStatus)).accessibilityIdentifier("lite.settings.signInStatus")
+                    Text(session.presentationSignInStatus(signInStatus, locale: locale)).accessibilityIdentifier("lite.settings.signInStatus")
                 } else if session.registration == .pending || session.registration == .unreadable {
-                    Text(copy(session.message)).font(.footnote)
+                    Text(session.presentationSignInStatus(session.message, locale: locale)).font(.footnote)
                 } else if session.registration == .checking {
                     ProgressView()
                 } else if session.registration == .required {

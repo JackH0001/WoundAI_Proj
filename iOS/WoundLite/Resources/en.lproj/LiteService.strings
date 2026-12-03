@@ -240,3 +240,13 @@
 "Apple 已回覆登入，服務仍無法驗證這部裝置上的 App。請檢查更新，再按「恢復購買」繼續。" = "Apple responded to sign-in, but the service couldn’t verify the app on this device. Check for an app update, then tap Restore Purchases to continue.";
 "服務無法驗證這部裝置的 App。請檢查是否有更新，再回到 Plus 方案繼續。" = "The service couldn’t verify the app on this device. Check for an app update, then return to the Plus plan.";
 "服務無法驗證這部裝置的 App，訂閱關聯仍待確認。請檢查是否有更新，再用原服務帳號按「恢復購買」。" = "The service couldn’t verify the app on this device. Your subscription still needs to be linked. Check for an app update, then use Restore Purchases with the original service account.";
+
+"登入服務忙碌，請等 1 秒。" = "The sign-in service is busy. Wait 1 second.";
+"登入服務忙碌，請等 %@ 秒。" = "The sign-in service is busy. Wait %@ seconds.";
+"再按「恢復購買」開始登入。" = "Then tap Restore Purchases to sign in.";
+"再試一次登入。" = "Then try signing in again.";
+"再按「恢復購買」以繼續已開始的登入。" = "Then tap Restore Purchases to continue signing in.";
+"再繼續已開始的登入。" = "Then continue signing in.";
+"原 Apple 授權屆時已到期，請重新登入。" = "Your Apple authorization will have expired. Then sign in again.";
+"登入服務忙碌，請等約 %@ 分鐘。" = "The sign-in service is busy. Wait about %@ minutes.";
+"登入服務忙碌，請等 %@ 小時。" = "The sign-in service is busy. Wait %@ hours.";

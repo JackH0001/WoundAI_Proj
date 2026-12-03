@@ -69,7 +69,7 @@ struct LiteAccountManagementView:View {
                     }
                     Button(copy("核對未完成登入")) {Task{await identity.retry()}}
                     Button(copy("登出服務帳號")) {Task{await identity.signOut()}}
-                    Text(copy(identity.message)).font(.footnote)
+                    Text(identity.presentationMessage(identity.message, locale: locale)).font(.footnote)
                 }.disabled(identity.busy || deletion.busy)
                 if LiteNativeBuild.showsOwnerReview {
                     LiteOwnerReviewExport(identity: identity)

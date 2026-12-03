@@ -80,6 +80,12 @@ private actor SessionWire: LiteAuthenticatedTransport {
     func rejectRecognitionApp() { rejectsRecognitionApp = true }
     var lostPrepare = false, preparedOnStatus = false, renewable = false
     var challengeStatus = 200
+    private var budgetPath: String?
+    private var budgetReason = "lite_service_budget"
+    private var budgetSeconds = 60
+    func budget(_ path: String?, seconds: Int = 60, reason: String = "lite_service_budget") {
+        budgetPath = path; budgetSeconds = seconds; budgetReason = reason
+    }
     private var appDeniedOnAccountPath: String?
     func denyAppOnAccountPath(_ path: String?) { appDeniedOnAccountPath = path }
     var loginAccount = sessionHash
@@ -139,6 +145,9 @@ private actor SessionWire: LiteAuthenticatedTransport {
         let operation = body["operation"] as? String ?? ""
         var result = [String: Any](), code = 200
         switch path {
+        case _ where path == budgetPath:
+            code = 429
+            result = ["error": budgetReason, "retry_after": budgetSeconds]
         case _ where path == appDeniedOnAccountPath:
             code = 401
             result = ["error": "lite_attestation_required"]
@@ -852,6 +861,136 @@ private actor SessionWire: LiteAuthenticatedTransport {
         XCTAssertEqual(apple.calls, 0)
         XCTAssertEqual(kit.buys, 0)
         XCTAssertEqual(kit.restores, 0)
+    }
+
+    func testServiceBudgetBeforeAppleShowsWaitWithoutOpeningStoreKit() async throws {
+        let wire = try SessionWire(), apple = SessionApple(), kit = SessionStoreKit()
+        let session = try runtime(wire, SessionJournal(), apple: apple, storeKit: kit)
+        await wire.budget("account/challenge", seconds: 20)
+        await session.prepareForPurchase(.restore)
+        let zh = session.presentationPurchasePreparation(locale: Locale(identifier: "zh-Hant"))
+        let en = session.presentationPurchasePreparation(locale: Locale(identifier: "en"))
+        XCTAssertTrue(zh.contains("20 秒"), zh); XCTAssertTrue(en.contains("20 seconds"), en)
+        await wire.budget(nil)
+        let settings = await session.signInFromSettings(returnToCapture: {})
+        XCTAssertTrue(settings?.contains("20 秒") == true, settings ?? "empty")
+        let calls = await wire.counts()
+        XCTAssertEqual(calls["account/challenge"], 1); XCTAssertNil(calls["account/confirm"])
+        XCTAssertEqual(apple.calls + kit.buys + kit.restores, 0)
+    }
+
+    func testServiceBudgetAfterApplePreservesConfirmationAcrossRestartAndExplicitRestore() async throws {
+        let wire = try SessionWire(), journal = SessionJournal(), apple = SessionApple(), kit = SessionStoreKit()
+        let first = try runtime(wire, journal, apple: apple, storeKit: kit)
+        await wire.budget("account/confirm")
+        await first.prepareForPurchase(.restore)
+        let en = first.presentationPurchasePreparation(locale: Locale(identifier: "en"))
+        XCTAssertTrue(en.contains("60 seconds") && en.contains("Restore Purchases"), en)
+        let original = await journal.snapshot()
+        XCTAssertEqual(original.count, 1)
+        await wire.budget(nil)
+        let early = try runtime(wire, journal, apple: apple, storeKit: kit, time: sessionTime+59)
+        await early.prepareForPurchase(.restore)
+        let calls = await wire.counts(), afterEarly = await journal.snapshot()
+        XCTAssertEqual(afterEarly, original); XCTAssertEqual(calls["account/confirm"], 1)
+        XCTAssertEqual(kit.buys + kit.restores, 0)
+        let due = try runtime(wire, journal, apple: apple, storeKit: kit, time: sessionTime+60)
+        await due.prepareForPurchase(.restore)
+        let final = await wire.counts()
+        XCTAssertEqual(final["account/challenge"], 1); XCTAssertEqual(final["account/confirm"], 2)
+        XCTAssertEqual(apple.calls, 1); XCTAssertEqual(kit.restores, 1); XCTAssertEqual(kit.buys, 0)
+    }
+
+    func testServiceBudgetOutlastingAppleApprovalRequiresFreshSignIn() async throws {
+        let wire = try SessionWire(), journal = SessionJournal(), apple = SessionApple(), kit = SessionStoreKit()
+        let first = try runtime(wire, journal, apple: apple, storeKit: kit)
+        await wire.budget("account/confirm", seconds: 3601)
+        await first.prepareForPurchase(.restore)
+        let en = first.presentationPurchasePreparation(locale: Locale(identifier: "en"))
+        XCTAssertTrue(en.contains("61 minutes") && en.contains("sign in again"), en)
+        await wire.budget(nil)
+        let reopened = try runtime(wire,journal,apple:apple,storeKit:kit,time:sessionTime+3601)
+        await reopened.identity.retry()
+        let end = await wire.counts()
+        XCTAssertEqual(end["account/confirm"],1); XCTAssertEqual(apple.calls,1)
+        XCTAssertEqual(kit.buys + kit.restores,0)
+    }
+
+    func testThrottledAppleApprovalRevokedDuringWaitAllowsExplicitNewSignIn() async throws {
+        for restoring in [false,true] {
+            let wire = try SessionWire(), journal = SessionJournal(), apple = SessionApple(), kit = SessionStoreKit()
+            let first = try runtime(wire,journal,apple:apple,storeKit:kit)
+            await wire.budget("account/confirm",seconds:20)
+            await first.prepareForPurchase(.restore)
+            await wire.budget(nil)
+            let due = try runtime(wire,journal,apple:apple,storeKit:kit,time:sessionTime+20)
+            apple.allowed=false
+            await due.identity.signIn(resumeConfirmationForRestore:restoring)
+            let rows = await journal.snapshot()
+            let checkpoint = try JSONDecoder().decode(LiteAccountCheckpoint.self,from:XCTUnwrap(rows.values.first))
+            XCTAssertEqual(checkpoint.phase,"reauthenticate"); XCTAssertNil(checkpoint.credential)
+            XCTAssertEqual(due.identity.message.contains("恢復購買"),restoring)
+            apple.allowed=true
+            await due.identity.signIn()
+            let counts=await wire.counts()
+            XCTAssertEqual(counts["account/challenge"],2); XCTAssertEqual(counts["account/confirm"],2)
+            XCTAssertEqual(apple.calls,2); XCTAssertEqual(kit.buys+kit.restores,0)
+        }
+    }
+
+    func testSignedAccountChallengeLimitReachesTheRestoreOfferBeforeAppleOpens() async throws {
+        let http=AttestHTTPDouble(), device=AttestDeviceDouble()
+        let attest=try LiteAttestClient(origin:origin,audience:"lite-test",device:device,
+            persistence:AttestMemory(),transport:http,now:{Date(timeIntervalSince1970:1000)})
+        _ = try await attest.registeredInstallation(personalServiceBudget:true)
+        let apple=SessionApple(), kit=SessionStoreKit()
+        let service=LiteSignedAccountTransport(client:attest,allowService:{true})
+        let session=try LiteNativeSession(origin:origin,transport:service,identityProvider:apple,purchaseProvider:kit,
+            journal:SessionJournal(),register:{try await attest.registeredInstallation(personalServiceBudget:true)},
+            existing:{try await attest.existingInstallation()},resumableEnrollment:attest,
+            now:{Date(timeIntervalSince1970:Double(sessionTime))})
+        await http.limitNextRequest(to:"/attest/challenge",header:20,body:20)
+        await session.prepareForPurchase(.restore)
+        let message=session.presentationPurchasePreparation(locale:Locale(identifier:"en"))
+        XCTAssertTrue(message.contains("20 seconds") && message.contains("Restore Purchases"),message)
+        let (_,business,_,_,_)=await http.snapshot()
+        XCTAssertTrue(business.isEmpty)
+        XCTAssertEqual(kit.buys+kit.restores+apple.calls,0)
+    }
+
+    func testFirstEnrollmentBudgetShowsWaitInSettingsAndOfferBeforeApple() async throws {
+        guard !LiteNativeBuild.showsOwnerReview else { throw XCTSkip("Fresh enrollment is restricted in the owner build") }
+        for path in ["/attest/challenge","/attest/register"] {
+            let http=AttestHTTPDouble()
+            let attest=try LiteAttestClient(origin: origin,audience:"lite-test",device:AttestDeviceDouble(),persistence:AttestMemory(),transport:http,
+                now:{ Date(timeIntervalSince1970: 1000) })
+            let wire=try SessionWire(owner:http.owner), apple=SessionApple(), kit=SessionStoreKit()
+            let session=try LiteNativeSession(origin:origin,transport:wire,identityProvider:apple,purchaseProvider:kit,
+                journal:SessionJournal(),register:{try await attest.registeredInstallation(personalServiceBudget:true)},
+                existing:{try await attest.existingInstallation()},resumableEnrollment:attest,
+                now:{Date(timeIntervalSince1970:Double(sessionTime))})
+            await http.limitNextRequest(to:path,header:20,body:20)
+            let feedback = await session.signInFromSettings(returnToCapture:{XCTFail("No session yet")})
+            let localized = session.presentationSignInStatus(try XCTUnwrap(feedback),locale:Locale(identifier:"en"))
+            XCTAssertTrue(localized.contains("20 seconds"),localized)
+            let pending = path == "/attest/register"
+            XCTAssertEqual(session.registration,pending ? .pending : .required)
+            await session.prepareForPurchase(pending ? .resumeRegistrationAndRestore : .restore)
+            let restored = session.presentationPurchasePreparation(locale:Locale(identifier:"en"))
+            XCTAssertTrue(restored.contains("20 seconds") && restored.contains("Restore Purchases"),restored)
+            let counts=await wire.counts()
+            XCTAssertNil(counts["account/challenge"]); XCTAssertNil(counts["purchase/context"])
+            XCTAssertEqual(kit.restores+kit.buys+apple.calls,0)
+        }
+    }
+
+    func testUnrelated429KeepsExistingSignInFailure() async throws {
+        let wire = try SessionWire(), apple = SessionApple(), kit = SessionStoreKit()
+        let session = try runtime(wire, SessionJournal(), apple: apple, storeKit: kit)
+        await wire.budget("account/challenge", reason: "lite_challenge_limit")
+        await session.prepareForPurchase(.restore)
+        XCTAssertEqual(session.purchasePreparationMessage,"目前無法連上訂閱服務。請稍後再試。")
+        XCTAssertEqual(apple.calls + kit.buys + kit.restores,0)
     }
 
     func testOfferSignInDeviceRejectionBeforeAppleShowsUpdateInBothLanguages() async throws {
