@@ -1,4 +1,6 @@
 /* Service/account presentation. Other screens are tracked separately. */
+"Apple 訂閱有效，待服務確認" = "Active Apple subscription — waiting for service confirmation";
+"服務上次確認的方案：免費" = "Last plan confirmed by the service: Free";
 " 尚未付款。" = "No payment has been made.";
 " 尚未付款，也未開啟 Apple 購買。" = "No payment has been made and Apple purchase has not opened.";
 "%@／月" = "%@/month";

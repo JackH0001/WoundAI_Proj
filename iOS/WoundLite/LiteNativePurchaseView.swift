@@ -241,14 +241,16 @@ struct LiteNativePurchaseView: View {
     @ViewBuilder private func currentPlan(for account: LiteNativeSession.PurchaseAccount, at date: Date) -> some View {
         switch checked == query ? plan : .checking {
         case .available(let balance) where balance.isFresh(at: date):
-            Text(copy(balance.limit == 10 ? "目前方案：Plus" : "目前方案：免費"))
+            let waiting = balance.limit == 2 && store.awaitsAssociation(for: account, at: date)
+            Text(copy(waiting ? "Apple 訂閱有效，待服務確認" : (balance.limit == 10 ? "目前方案：Plus" : "目前方案：免費")))
                 .accessibilityIdentifier("lite.offer.currentPlan")
+            if waiting { Text(copy("服務上次確認的方案：免費")) }
             Text(balance.availabilityMessage(locale: locale))
-            if balance.limit == 2, let offer = store.offer {
+            if balance.limit == 2, !waiting, let offer = store.offer {
                 Button(LiteServiceCopy.format("以 %@／月訂閱", locale: locale, offer.displayPrice)) {
                     Task { @MainActor in
                         // A tap may arrive after the last screen update.
-                        guard query.account == account else { return }
+                        guard query.account == account, !store.awaitsAssociation(for: account, at: Date()) else { return }
                         let current = checked == query ? plan : .checking
                         await current.handlePurchaseTap(displayed: balance, at: Date(), refresh: {
                             recheckForPurchase = account

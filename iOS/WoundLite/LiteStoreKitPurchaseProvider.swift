@@ -13,6 +13,7 @@ enum LiteNativePurchaseEnvironment: String {
 /// Native purchase adapter for the candidate service and the local StoreKit lab.
 @MainActor final class LiteStoreKitPurchaseProvider: LitePurchaseProvider {
     private var transactions:[String:Transaction]=[:]
+    private var finishedEntitlements: [String: Date] = [:]
     private var quotedProduct: (offer: LiteMonthlyOffer, item: Product)?
     private let environment: AppStore.Environment
     init(serviceEnvironment: LiteNativePurchaseEnvironment = .sandbox) { environment = serviceEnvironment.storeKit }
@@ -98,11 +99,24 @@ enum LiteNativePurchaseEnvironment: String {
     }
     func knownPurchases() async throws -> [LitePurchaseEvent] {
         var out:[String:LitePurchaseEvent]=[:]
+        var deadlines: [String: Date] = [:]
         for await result in Transaction.currentEntitlements {
-            if let parsed = try existingEvent(result) { out[parsed.transaction] = parsed }
+            if let parsed = try existingEvent(result) {
+                out[parsed.transaction] = parsed
+                if case .verified(let transaction) = result, transaction.revocationDate == nil {
+                    deadlines[parsed.transaction] = transaction.expirationDate
+                }
+            }
         }
-        for e in try await unfinished() { out[e.transaction]=e }
+        for e in try await unfinished() {
+            out[e.transaction]=e
+            deadlines.removeValue(forKey: e.transaction)
+        }
+        finishedEntitlements = deadlines
         return out.values.sorted{$0.transaction<$1.transaction}
+    }
+    func finishedEntitlementDeadline(for event: LitePurchaseEvent) -> Date? {
+        finishedEntitlements[event.transaction]
     }
     func updates() -> AsyncStream<LitePurchaseUpdate> {
         AsyncStream { continuation in
@@ -110,7 +124,14 @@ enum LiteNativePurchaseEnvironment: String {
                 for await r in Transaction.updates {
                     guard !Task.isCancelled,let self else{break}
                     do {
-                        if let parsed = try self.existingEvent(r) { continuation.yield(.event(parsed)) }
+                        if let parsed = try self.existingEvent(r) {
+                            if case .verified(let transaction) = r, transaction.revocationDate != nil {
+                                self.finishedEntitlements.removeValue(forKey: parsed.transaction)
+                                continuation.yield(.revoked(parsed))
+                            } else {
+                                continuation.yield(.event(parsed))
+                            }
+                        }
                     }
                     catch { continuation.yield(.invalid) }
                 }

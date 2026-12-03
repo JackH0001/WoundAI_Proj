@@ -175,8 +175,14 @@ actor AttestHTTPDouble: LiteAttestTransport {
         self.wrongAudience = wrongAudience; self.expire = expire; self.delay = delay; businessStatus = status
     }
     func snapshot() -> ([Data], [URLRequest], Int, Int, Data) { (registrations, business, challenges, peak, lastNonce) }
+    private var interruption: (String, URLError)?
+    func interrupt(_ suffix: String, with error: URLError) { interruption = (suffix,error) }
     func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
         let url = request.url!
+        if let (suffix,error) = interruption, url.path.hasSuffix(suffix) {
+            interruption=nil
+            throw error
+        }
         var json: [String: Any] = [:], status = 200
         if url.path.hasSuffix("/attest/challenge") {
             let body = try JSONSerialization.jsonObject(with: request.httpBody!) as! [String: String]
@@ -218,6 +224,28 @@ final class LiteAttestClientTests: XCTestCase {
         var r = URLRequest(url: origin.appendingPathComponent(path)); r.httpMethod = "POST"; r.httpBody = body
         r.setValue("multipart/form-data; boundary=exact", forHTTPHeaderField: "Content-Type"); return r
     }
+    func testOnlyFinalSignedConfirmationSuppliesMissingURLOnConnectionLoss() async throws {
+        let http=AttestHTTPDouble(), c=try client(AttestDeviceDouble(),AttestMemory(),http)
+        let owner=try await c.registeredInstallation()
+        let confirm=request("/api/v1/lite/purchase/confirm"), other=request("/api/v1/lite/account/status")
+        let existing=origin.appendingPathComponent("reported")
+        for (r,stage,supplied,expected) in [(confirm,"/purchase/confirm",nil as URL?,confirm.url),
+                (confirm,"/attest/challenge",nil,nil),(other,"/account/status",nil,nil),
+                (confirm,"/purchase/confirm",existing,existing)] {
+            var info:[String:Any]=["fixture-detail":"kept"]
+            if let supplied {info[NSURLErrorFailingURLErrorKey]=supplied}
+            await http.interrupt(stage,with:URLError(.networkConnectionLost,userInfo:info))
+            do {
+                _=try await c.send(r,installation:owner,requestID:UUID(),allowSending:{true})
+                XCTFail("the transport interrupted this request")
+            } catch let e as URLError {
+                XCTAssertEqual(e.code,.networkConnectionLost)
+                XCTAssertEqual(e.failingURL,expected)
+                XCTAssertEqual(e.userInfo["fixture-detail"] as? String,"kept")
+            }
+        }
+    }
+
     func testDeletionPostsUsePrivacyChallengesButOrdinaryAccountPostsDoNot() async throws {
         let device=AttestDeviceDouble(), vault=AttestMemory(), http=AttestHTTPDouble()
         let c=try client(device,vault,http), owner=try await c.registeredInstallation()

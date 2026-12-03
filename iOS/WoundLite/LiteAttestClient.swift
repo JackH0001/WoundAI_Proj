@@ -357,7 +357,16 @@ actor LiteAttestClient {
         request.setValue(requestID.uuidString.lowercased(), forHTTPHeaderField: "X-Lite-Request-ID")
         request.setValue(String(body.count), forHTTPHeaderField: "Content-Length")
         // No automatic media retry: a timeout may follow a committed write.
-        let result = try await transport.send(request)
+        let result: (Data, HTTPURLResponse)
+        do {
+            result = try await transport.send(request)
+        } catch let error as URLError where method == "POST" && url.path == "/api/v1/lite/purchase/confirm" &&
+            error.failingURL == nil && [.timedOut, .networkConnectionLost, .notConnectedToInternet].contains(error.code) {
+            // Distinguish an interrupted confirmation from a failed attestation challenge.
+            var info = error.userInfo
+            info[NSURLErrorFailingURLErrorKey] = url
+            throw URLError(error.code, userInfo: info)
+        }
         guard result.1.url == request.url else { throw LiteAttestFailure.invalidResponse }
         return result
     }
