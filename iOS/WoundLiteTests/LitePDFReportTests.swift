@@ -304,6 +304,33 @@ final class LitePDFReportTests: XCTestCase {
         XCTAssertTrue(rejected.contains("青色細線標示已存傷口輪廓"))
         XCTAssertFalse(rejected.contains("10.08"))
     }
+
+    func testTimelineExportRetainsBothObservationsAtTheSameInstant() throws {
+        let base = record()
+        let group = LiteWoundGroup(id: try XCTUnwrap(base.woundID), name: "Synthetic target")
+        let observations = [(1, 3.0), (2, 7.0), (2, 2.0), (3, 5.0), (4, 10.0)]
+        let records = observations.enumerated().map { index, observation in
+            var row = base
+            row.id = "r\(index)"
+            row.dateISO = String(format: "2026-10-%02dT10:00:00Z", observation.0)
+            row.surfaceCm2 = observation.1
+            row.projectedCm2 = observation.1 * 0.95
+            return row
+        }
+        let selection = try LiteTimelineSelection(group: group, records: records, locale: english)
+        let photo = image()
+        let file = try LiteTimelinePDF.export(selection, photos: false) { _ in photo }
+        defer { file.remove() }
+        let document = try XCTUnwrap(PDFDocument(url: file.url))
+        let text = normalized(document)
+        for value in ["3.00", "7.00", "2.00", "5.00", "10.00"] {
+            XCTAssertTrue(text.contains(value), value)
+        }
+        let attachment = XCTAttachment(data: try Data(contentsOf: file.url), uniformTypeIdentifier: "com.adobe.pdf")
+        attachment.name = "same-capture-time-trend.pdf"
+        attachment.lifetime = .keepAlways
+        add(attachment)
+    }
     func testInvalidDepthNumbersAndInsufficientCoverageAreNotPublished() {
         var r = record(); r.measurementContext?.coverage = 0.1
         XCTAssertFalse(LitePDFReport.areaLines(r, image: image()).joined().contains("10.08"))

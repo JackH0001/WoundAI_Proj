@@ -22,6 +22,10 @@ extension LiteRecord {
 }
 
 enum LiteGrouping {
+    fileprivate static func datedRecords(_ records: [LiteRecord]) -> [(record: LiteRecord, date: Date)] {
+        records.compactMap { record in LiteRecord.captureDate(record.dateISO).map { (record, $0) } }
+    }
+
     /// Historical rows can still be opened individually when their group binding is inconsistent.
     static func canCombine(_ rows: [LiteRecord], account: String?) -> Bool {
         rows.allSatisfy { $0.woundAccount == account } && Set(rows.map(\.id)).count == rows.count
@@ -69,13 +73,13 @@ enum LiteGrouping {
               record.surfaceCm2.isFinite, record.surfaceCm2 >= 0 else { return nil }
         let rows = records.filter { $0.woundID == id }
         guard canCombine(rows, account: record.woundAccount) else { return nil }
-        let earlier = rows.compactMap { candidate -> (LiteRecord, Date)? in
-            guard let candidateDate = LiteRecord.captureDate(candidate.dateISO),
-                  candidate.areaSeries == series,
-                  candidateDate < date else { return nil }
-            return (candidate, candidateDate)
-        }.max { $0.1 < $1.1 }?.0
-        guard let earlier, let basis = record.contourOrigin, basis.supportsComparison,
+        let dated = datedRecords(rows)
+        guard !dated.contains(where: { $0.date == date && $0.record.id != record.id }),
+              let baselineDate = dated.lazy.filter({ $0.date < date && $0.record.areaSeries == series })
+                .map(\.date).max() else { return nil }
+        let candidates = dated.filter { $0.date == baselineDate }
+        guard candidates.count == 1, let earlier = candidates.first?.record,
+              let basis = record.contourOrigin, basis.supportsComparison,
               earlier.contourOrigin == basis else { return nil }
         let previous = earlier.surfaceCm2
         guard previous.isFinite, previous > 0 else { return nil }
@@ -115,6 +119,7 @@ enum LiteWoundTrend {
         let date: Date
         let area: Double
         let lineGroup: String?
+        let sharesCaptureTime: Bool
     }
 
     static func points(woundID: String, records: [LiteRecord], series: LiteAreaSeries? = nil,
@@ -122,12 +127,11 @@ enum LiteWoundTrend {
         guard !woundID.isEmpty else { return [] }
         let rows = records.filter { $0.woundID == woundID }
         guard LiteGrouping.canCombine(rows, account: rows.first?.woundAccount) else { return [] }
-        let ordered = rows.compactMap { record -> (LiteRecord, Date)? in
-            guard let date = LiteRecord.captureDate(record.dateISO) else { return nil }
-            return (record, date)
-        }.sorted {
-            $0.1 == $1.1 ? $0.0.id < $1.0.id : $0.1 < $1.1
+        let ordered = LiteGrouping.datedRecords(rows).sorted {
+            $0.date == $1.date ? $0.record.id < $1.record.id : $0.date < $1.date
         }
+        // Count all observations before applying series and photo filters.
+        let countsByDate = ordered.reduce(into: [Date: Int]()) { $0[$1.date, default: 0] += 1 }
         guard let chosen = series ?? ordered.last(where: { $0.0.areaSeries != nil && include($0.0) })?.0.areaSeries
         else { return [] }
         var group: String?
@@ -138,13 +142,15 @@ enum LiteWoundTrend {
                 return nil
             }
             let basis = record.contourOrigin
-            if basis?.supportsComparison != true {
+            let sharesCaptureTime = countsByDate[date, default: 0] > 1
+            if sharesCaptureTime || basis?.supportsComparison != true {
                 group = nil
             } else if basis != previous || group == nil {
                 group = record.id
             }
             previous = basis
-            return Point(id: record.id, date: date, area: record.surfaceCm2, lineGroup: group)
+            return Point(id: record.id, date: date, area: record.surfaceCm2, lineGroup: group,
+                         sharesCaptureTime: sharesCaptureTime)
         }
     }
 }

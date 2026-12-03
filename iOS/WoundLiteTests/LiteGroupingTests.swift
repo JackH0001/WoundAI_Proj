@@ -180,4 +180,40 @@ final class LiteGroupingTests: XCTestCase {
         XCTAssertTrue(LiteWoundTrend.points(woundID: "missing", records: [a]).isEmpty)
     }
 
+    func testEqualCaptureInstantsCannotChooseAPercentageBaselineOrTarget() {
+        let before = record("before", day: 1, area: 10, wound: "w")
+        let first = record("a", day: 2, area: 4, wound: "w")
+        var second = record("b", day: 2, area: 8, wound: "w")
+        second.dateISO = "2026-10-02T18:00:00+08:00"
+        let after = record("after", day: 3, area: 6, wound: "w")
+        let next = record("next", day: 4, area: 9, wound: "w")
+        let other = record("other", day: 3, area: 50, wound: "another-wound")
+        for rows in [[before, first, second, after, next, other],
+                     [next, after, other, second, first, before]] {
+            for ambiguous in [first, second, after] {
+                XCTAssertNil(LiteGrouping.changePercent(ambiguous, in: rows), ambiguous.id)
+            }
+            XCTAssertEqual(LiteGrouping.changePercent(next, in: rows), 50)
+        }
+    }
+
+    func testTrendShowsTiedObservationsAsPointsAndStartsANewLineAfterThem() {
+        let a = record("a", day: 1, area: 5, wound: "w")
+        let b = record("b", day: 2, area: 6, wound: "w")
+        let c = record("c", day: 2, area: 3, wound: "w")
+        let d = record("d", day: 3, area: 4, wound: "w")
+        let e = record("e", day: 4, area: 7, wound: "w")
+        let rows = [e,c,a,d,b]
+        let points = LiteWoundTrend.points(woundID: "w", records: rows)
+        XCTAssertEqual(points.map(\.id), ["a","b","c","d","e"])
+        XCTAssertEqual(points.map(\.area), [5,6,3,4,7])
+        XCTAssertEqual(points.map(\.sharesCaptureTime), [false,true,true,false,false])
+        XCTAssertEqual(points.map(\.lineGroup), ["a",nil,nil,"d","d"])
+        // PDF eligibility may exclude one of the two records if its photo is missing.
+        let exported = LiteWoundTrend.points(woundID: "w", records: rows, series: .legacy,
+                                              include: { $0.id != "b" })
+        XCTAssertEqual(exported.map(\.lineGroup), ["a",nil,"d","d"])
+        XCTAssertTrue(exported[1].sharesCaptureTime)
+    }
+
 }

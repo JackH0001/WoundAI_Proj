@@ -704,7 +704,7 @@ struct LiteRevisionActionCard: View {
     }
 }
 
-/// 單一已指定傷口的表面積折線；水平軸為紀錄順序，不代表等距日期。
+/// 單一傷口的表面積趨勢，依實際拍攝時間排列。
 struct LiteTrendChart: View {
     @Environment(\.locale) private var locale
     private var copy: LiteHistoryCopy { LiteHistoryCopy(locale: locale) }
@@ -724,7 +724,8 @@ struct LiteTrendChart: View {
                 Text(copy.text("本版與舊版紀錄分開比較，原有數值保留。")).font(.caption).foregroundStyle(.secondary)
             }
             if let latest = points.last {
-                Text(copy.format("最近一次：%@ cm²", copy.decimal(latest.area)))
+                Text(latest.sharesCaptureTime ? copy.text("最近的拍攝時間有多筆紀錄。")
+                     : copy.format("最近一次：%@ cm²", copy.decimal(latest.area)))
                     .font(.headline)
                 Chart(points) { point in
                     if let group = point.lineGroup {
@@ -751,11 +752,11 @@ struct LiteTrendChart: View {
                 .chartYAxisLabel("cm²")
                 .frame(height: 190)
                 if points.contains(where: { $0.lineGroup == nil }) || Set(points.compactMap(\.lineGroup)).count > 1 {
-                    Text(copy.text("圈選方式或版本不同時會分段顯示。版本未確認的紀錄只顯示單點。"))
+                    Text(copy.text("只連接時間可區分、圈選方式與版本相符的紀錄。"))
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 if points.count == 1 {
-                    Text(copy.text("目前只有一筆紀錄；新增同一傷口的紀錄後即可比較變化。"))
+                    Text(copy.text("此系列目前只有一筆可繪製的面積紀錄。"))
                         .font(.caption).foregroundStyle(.secondary)
                 }
             } else {

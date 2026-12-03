@@ -67,12 +67,13 @@
 "比較的面積紀錄" = "Area records to compare";
 "本版與舊版紀錄分開比較，原有數值保留。" = "Current and older records are compared separately. Original values are retained.";
 "最近一次：%@ cm²" = "Latest: %@ cm²";
+"最近的拍攝時間有多筆紀錄。" = "Several observations share the latest capture time.";
 "拍攝時間" = "Capture time";
 "表面積" = "Surface area";
 "可比較的連續紀錄" = "Comparable consecutive records";
 "%@ 平方公分" = "%@ square centimeters";
-"圈選方式或版本不同時會分段顯示。版本未確認的紀錄只顯示單點。" = "Different outline methods or versions are shown in separate segments. Records with an unverified version appear as individual points only.";
-"目前只有一筆紀錄；新增同一傷口的紀錄後即可比較變化。" = "There is only one record. Add another record of this wound to compare changes.";
+"只連接時間可區分、圈選方式與版本相符的紀錄。" = "Lines connect observations with distinct capture times and matching outline methods and versions.";
+"此系列目前只有一筆可繪製的面積紀錄。" = "Only one observation in this series has an area to plot.";
 "這處傷口尚無可繪製的有效量測紀錄。" = "This wound has no valid measurements to chart yet.";
 "前次" = "Previous";
 "最近一次" = "Latest";
