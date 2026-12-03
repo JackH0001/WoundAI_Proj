@@ -416,6 +416,21 @@ private actor PurchaseJournal:LiteServiceJournal {
         XCTAssertEqual(provider.finishes, 1)
     }
 
+    func testSubscribeFindingAFinishedEntitlementOffersRestoreInsteadOfNewPayment() async {
+        let (service, provider, _, store) = setup()
+        provider.restored = [event()]
+        service.fail = true
+        await store.purchaseDisplayedTestOffer()
+        XCTAssertTrue(store.message.contains("再按「恢復購買」"), store.message)
+        XCTAssertEqual(provider.purchases + provider.restoreCalls + provider.finishes, 0)
+        XCTAssertEqual(service.calls, 1)
+        service.fail = false
+        await store.restore()
+        XCTAssertEqual(service.calls, 2)
+        XCTAssertEqual(provider.finishes, 1)
+        XCTAssertEqual(provider.purchases, 0)
+    }
+
     func testSecondTapWhileStoreKitIsStartingCannotOpenAnotherPurchase() async {
         let (service, provider, _, store) = setup()
         await store.loadOffer()
@@ -499,6 +514,7 @@ private actor PurchaseJournal:LiteServiceJournal {
     }
     func testLostServerReplyRetainsSameContextOnRestart()async {
         let(s,p,j,m)=setup();s.fail=true;await m.purchaseDisplayedTestOffer();XCTAssertEqual(p.finishes,0)
+        XCTAssertTrue(m.message.contains("核對未完成購買"), m.message)
         s.fail=false;let restarted=LiteNativePurchaseStore(service:s,provider:p,journal:j,accountGeneration:{s.generation})
         await restarted.reconcile();XCTAssertEqual(s.contexts,1);XCTAssertEqual(p.purchases,1);XCTAssertEqual(p.finishes,1)
     }
@@ -586,6 +602,42 @@ private actor PurchaseJournal:LiteServiceJournal {
         XCTAssertEqual(provider.restoreCalls, 0)
         XCTAssertEqual(service.calls, 0)
         XCTAssertTrue(store.message.contains("尚未向 Apple 查詢既有訂閱"), store.message)
+    }
+
+    func testFinishedEntitlementLinkFailureOffersRestoreAgainOnTheSameAccount() async throws {
+        let (service, provider, journal, store) = setup()
+        let account = LiteNativeSession.PurchaseAccount(generation: service.generation, token: service.token)
+        // On a second installation a previously finished, active subscription
+        // is visible in entitlements but absent from Apple's unfinished queue.
+        provider.restored = [event()]
+        service.fail = true
+        await store.restore(for: account, currentAccount: { account })
+
+        let hint = try XCTUnwrap(store.message(for: account))
+        XCTAssertEqual(LiteServiceCopy.text(hint, locale: Locale(identifier: "zh_Hant_TW")),
+                       "訂閱與服務帳號的關聯尚待確認。請稍後再按「恢復購買」。")
+        XCTAssertEqual(LiteServiceCopy.text(hint, locale: Locale(identifier: "en_US")),
+                       "The service hasn’t confirmed your existing subscription yet. Tap Restore Purchases again later.")
+        XCTAssertNil(store.message(for: .init(generation: service.generation + 1, token: service.token)))
+        XCTAssertEqual(provider.restoreCalls, 1)
+        XCTAssertEqual(provider.finishes + provider.purchases + store.confirmedUpdates, 0)
+
+        service.fail = false
+        await store.reconcile()
+        XCTAssertEqual(provider.unfinishedReads, 1)
+        XCTAssertEqual(service.calls, 1)
+        await store.restore(for: account, currentAccount: { account })
+
+        let linked = try await journal.values().map { try JSONDecoder().decode(LitePurchaseCheckpoint.self, from: $0) }
+            .filter { $0.event != nil }
+        XCTAssertEqual(linked.count, 1)
+        XCTAssertTrue(try XCTUnwrap(linked.first).finished)
+        XCTAssertEqual(linked.first?.acknowledgment?.transaction_id, event().transaction)
+        XCTAssertTrue(store.message(for: account)?.contains("關聯已確認") == true)
+        XCTAssertEqual(service.calls, 2)
+        XCTAssertEqual(provider.restoreCalls, 2)
+        XCTAssertEqual(provider.finishes, 1)
+        XCTAssertEqual(provider.purchases, 0)
     }
 
     func testExplicitCheckWithNoUnfinishedTransactionsReportsAResult() async {
@@ -943,7 +995,9 @@ import StoreKitTest
 
         let service = PurchaseService()
         let original = purchaseStore(service, journal: PurchaseJournal())
+        await original.observePurchases(accountToken: service.token)
         await original.purchaseDisplayedTestOffer()
+        original.stopObserving()
         XCTAssertEqual(service.calls, 1, original.message)
         let purchaseIDs = session.allTransactions().map(\.identifier)
         XCTAssertEqual(purchaseIDs.count, 1)
@@ -957,6 +1011,14 @@ import StoreKitTest
         let transaction = try XCTUnwrap(before.first)
         XCTAssertEqual(transaction.token, service.token)
 
+        service.fail = true
+        await reopened.restore()
+        XCTAssertTrue(reopened.message.contains("再按「恢復購買」"), reopened.message)
+        let unfinishedDuringOutage = try await reopened.provider.unfinished()
+        XCTAssertTrue(unfinishedDuringOutage.isEmpty)
+        XCTAssertEqual(reopened.confirmedUpdates, 0)
+        XCTAssertEqual(session.allTransactions().map(\.identifier), purchaseIDs)
+        service.fail = false
         await reopened.restore()
 
         let unfinishedAfter = try await reopened.provider.unfinished()
@@ -965,7 +1027,7 @@ import StoreKitTest
         XCTAssertEqual(after.count, 1)
         XCTAssertTrue(try XCTUnwrap(after.first).sameTransaction(as: transaction))
         XCTAssertEqual(session.allTransactions().map(\.identifier), purchaseIDs)
-        XCTAssertEqual(service.calls, 2, reopened.message)
+        XCTAssertEqual(service.calls, 3, reopened.message)
         let finished = try await freshJournal.values().map {
             try JSONDecoder().decode(LitePurchaseCheckpoint.self, from: $0)
         }.filter { $0.finished }

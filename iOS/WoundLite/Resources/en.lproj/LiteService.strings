@@ -157,6 +157,7 @@
 "購買與服務帳號關聯已確認；可用次數依伺服器核對，不會重設今日已用額度。" = "The purchase-to-account link is confirmed. Available allowance is verified by the server; today's used allowance is not reset.";
 "購買與目前服務帳號不符，未移轉訂閱或增加額度；請保留原紀錄並核對帳號。" = "The purchase does not match the current service account. No subscription was transferred or allowance added. Keep the original records and check the account.";
 "購買關聯尚未確認，原紀錄與交易保留。請按「核對未完成購買」，不要重複購買。" = "The purchase link is not confirmed. The original records and transaction are retained. Tap “Check pending purchase”; do not purchase again.";
+"訂閱與服務帳號的關聯尚待確認。請稍後再按「恢復購買」。" = "The service hasn’t confirmed your existing subscription yet. Tap Restore Purchases again later.";
 "身分核對已逾時，請再次按核對身分。原刪帳要求不變，不會恢復一般服務。" = "The identity check expired. Tap to verify identity again. The original deletion request is unchanged and regular services will not resume.";
 "返回" = "Back";
 "這次身分核對已逾時。請按「核對身分並繼續原刪帳要求」重新核對；仍會沿用同一筆刪帳要求。" = "This identity check expired. Tap “Verify identity and continue the original deletion request” to check again. The same deletion request will be used.";

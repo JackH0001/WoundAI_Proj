@@ -297,19 +297,23 @@ enum LitePurchaseUpdate: Sendable { case event(LitePurchaseEvent), invalid }
         feedback = .account(.init(generation: generation, token: record.context.app_account_token),
                             "購買與服務帳號關聯已確認；可用次數依伺服器核對，不會重設今日已用額度。")
     }
-    private func failed(_ e:Error) {
+    private func failed(_ e:Error, recoveryMessage: String = "購買關聯尚未確認，原紀錄與交易保留。請按「核對未完成購買」，不要重複購買。") {
         if (e as? LitePurchaseFailure) == .accountChanged {
             message = "服務帳號已變更。請登入原帳號後核對訂閱狀態。"
             return
         }
         message = (e as? LitePurchaseFailure) == .accountMismatch ?
-            "購買與目前服務帳號不符，未移轉訂閱或增加額度；請保留原紀錄並核對帳號。" :
-            "購買關聯尚未確認，原紀錄與交易保留。請按「核對未完成購買」，不要重複購買。"
+            "購買與目前服務帳號不符，未移轉訂閱或增加額度；請保留原紀錄並核對帳號。" : recoveryMessage
     }
-    private func reconcileKnown(_ events: [LitePurchaseEvent], using context: LitePurchaseContext, generation: Int) async throws {
-        // Validate the whole StoreKit batch before mutating its first transaction.
-        for event in events { try event.validate(context) }
-        for event in events { try await process(event, using: context, generation: generation) }
+    private func reconcileKnown(_ events: [LitePurchaseEvent], using context: LitePurchaseContext, generation: Int) async {
+        do {
+            // Validate the whole StoreKit batch before mutating its first transaction.
+            for event in events { try event.validate(context) }
+            for event in events { try await process(event, using: context, generation: generation) }
+        } catch {
+            // An active entitlement may already be finished on another installation.
+            if !Task.isCancelled { failed(error, recoveryMessage: "訂閱與服務帳號的關聯尚待確認。請稍後再按「恢復購買」。") }
+        }
     }
     func observePurchases(accountToken: String?) async {
         guard !Task.isCancelled else { return }
@@ -364,12 +368,12 @@ enum LitePurchaseUpdate: Sendable { case event(LitePurchaseEvent), invalid }
             message = "服務帳號尚未核對，尚未向 Apple 發起購買。請確認連線並登入原服務帳號後再試。"
             return
         }
+        if !known.isEmpty {
+            activity = .checkingTransactions
+            await reconcileKnown(known, using: c, generation: generation)
+            return
+        }
         do {
-            if !known.isEmpty {
-                activity = .checkingTransactions
-                try await reconcileKnown(known, using: c, generation: generation)
-                return
-            }
             let outcome = try await provider.purchase(offer: displayed, token: UUID(uuidString:c.app_account_token)!) {
                 try self.checkAccount(generation)
                 guard c.isCurrent(at: self.now()) else { throw LitePurchaseFailure.contextExpired }
@@ -461,9 +465,7 @@ enum LitePurchaseUpdate: Sendable { case event(LitePurchaseEvent), invalid }
             message = "目前沒有找到可恢復的訂閱。若已訂閱，請在「管理 Apple 訂閱」確認購買帳號後再試。"
             return
         }
-        do {
-            try await reconcileKnown(events, using: c, generation: generation)
-        } catch { failed(error) }
+        await reconcileKnown(events, using: c, generation: generation)
     }
     func reconcile(reportEmpty: Bool = true, accountToken: String? = nil) async {
         guard !busy else { return }
