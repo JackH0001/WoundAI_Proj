@@ -1267,7 +1267,7 @@ struct LiteMeasureView: View {
             Button(copy.text("重試保存這次拍攝")) { Task { await vm.retryDraftSave(); await vm.reloadDrafts(in: store) } }
                 .disabled(vm.busy)
         } else if vm.draft != nil {
-            Text(copy.text("請只送出紙上標靶或人造模型的照片。個人雲端辨識會傳送這張照片並核對您的額度。您也可以在手機上自行圈選。研究上傳須另行同意。"))
+            Text(copy.personalAnalysisNotice)
                 .font(.footnote).foregroundStyle(.secondary)
             if vm.draftNeedsReload || vm.serviceUnreadable {
                 Button(copy.text("重新讀取這次拍攝")) {

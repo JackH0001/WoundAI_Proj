@@ -13,6 +13,12 @@ struct LiteCaptureCopy {
         }
         return history.text(source)
     }
+    var personalAnalysisNotice: String {
+        if LiteResearchCopy.limitedCaptureNotice != nil {
+            return text("請只使用紙上標靶或人造模型。您可在手機上圈選。若選擇個人雲端辨識，僅送出這張照片並核對額度，深度圖留在手機。本版不會將新拍的照片或深度圖送往研究服務。")
+        }
+        return text("請只送出紙上標靶或人造模型的照片。個人雲端辨識會傳送這張照片並核對您的額度。您也可以在手機上自行圈選。研究上傳須另行同意。")
+    }
     func captureHint(inCamera: Bool) -> String {
         if LiteNativeBuild.includesService {
             return text("本次測試只拍攝紙上標靶或人造模型。請正對目標，距離 25–40 公分，等對焦框變綠再拍。")

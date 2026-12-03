@@ -38,7 +38,7 @@ import SwiftUI
         XCTAssertNotNil(a["無法核對這筆服務紀錄。請先重讀本機服務紀錄。"])
         XCTAssertEqual(a["都不符合，改用手動圈選"], "None of these fit. Draw an outline")
         XCTAssertEqual(b["都不符合，改用手動圈選"], "都不符合，改用手動圈選")
-        XCTAssertEqual(a.count, 175); XCTAssertEqual(Set(a.keys), Set(b.keys))
+        XCTAssertEqual(a.count, 176); XCTAssertEqual(Set(a.keys), Set(b.keys))
         for (key, value) in a {
             XCTAssertEqual(b[key],key); XCTAssertFalse(value.isEmpty)
             XCTAssertEqual(key.components(separatedBy: "%@").count,value.components(separatedBy: "%@").count)
@@ -56,6 +56,21 @@ import SwiftUI
         for copy in [en, zh] {
             XCTAssertTrue(copy.message(retry).contains(copy.text("存入紀錄")))
         }
+    }
+    func testPersonalAnalysisNoticeMatchesInstalledResearchScopeInBothLanguages() {
+        #if WOUND_LITE_STORE_DISTRIBUTION
+        if Bundle.main.object(forInfoDictionaryKey: "LiteResearchCaptureEnabled") as? String != "YES" {
+            XCTAssertTrue(en.personalAnalysisNotice.contains("only this photo is sent"))
+            XCTAssertTrue(en.personalAnalysisNotice.contains("The depth map stays on your device."))
+            XCTAssertTrue(en.personalAnalysisNotice.contains("does not send new photos or depth maps to the research service"))
+            XCTAssertTrue(zh.personalAnalysisNotice.contains("僅送出這張照片"))
+            XCTAssertTrue(zh.personalAnalysisNotice.contains("深度圖留在手機"))
+            XCTAssertTrue(zh.personalAnalysisNotice.contains("不會將新拍的照片或深度圖送往研究服務"))
+            return
+        }
+        #endif
+        XCTAssertEqual(en.personalAnalysisNotice, "Send only photos of paper targets or artificial models. Personal cloud analysis sends this photo and checks your allowance. You can also trace the outline on your device. Research upload requires separate consent.")
+        XCTAssertEqual(zh.personalAnalysisNotice, "請只送出紙上標靶或人造模型的照片。個人雲端辨識會傳送這張照片並核對您的額度。您也可以在手機上自行圈選。研究上傳須另行同意。")
     }
     func testCaptureGuidanceMatchesBuildForBothLanguages() {
         for insideCamera in [false, true] {

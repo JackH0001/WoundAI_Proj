@@ -1,6 +1,7 @@
 "拍攝測試目標" = "Photograph test target";
 "本次測試只拍攝紙上標靶或人造模型。請正對目標，距離 25–40 公分，等對焦框變綠再拍。" = "For this beta, photograph only a paper target or an artificial model. Face the target straight on from 25–40 cm away and wait for the focus frame to turn green.";
 "請只送出紙上標靶或人造模型的照片。個人雲端辨識會傳送這張照片並核對您的額度。您也可以在手機上自行圈選。研究上傳須另行同意。" = "Send only photos of paper targets or artificial models. Personal cloud analysis sends this photo and checks your allowance. You can also trace the outline on your device. Research upload requires separate consent.";
+"請只使用紙上標靶或人造模型。您可在手機上圈選。若選擇個人雲端辨識，僅送出這張照片並核對額度，深度圖留在手機。本版不會將新拍的照片或深度圖送往研究服務。" = "Use only paper targets or artificial models. You can trace the outline on your device. If you choose personal cloud analysis, only this photo is sent and your allowance is checked. The depth map stays on your device. This version does not send new photos or depth maps to the research service.";
 /* Capture presentation only. No persisted values or decisions are translated. */
 "拍攝傷口" = "Photograph wound";
 "重新拍攝" = "Retake photo";
