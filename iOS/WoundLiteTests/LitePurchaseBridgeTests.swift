@@ -322,6 +322,57 @@ private actor PurchaseJournal:LiteServiceJournal {
         XCTAssertEqual(provider.pending.count, 1)
     }
 
+    func testPlanPagePendingPurchaseCheckCompletesOnlyTheDisplayedAccountsTransaction() async throws {
+        let (service, provider, journal, store) = setup()
+        let account = LiteNativeSession.PurchaseAccount(generation: service.generation, token: purchaseToken)
+        let foreign = event("20000000-0000-4000-8000-000000000001", transaction: "124")
+        let current = event()
+        provider.pending = [foreign, current]
+        await store.reconcile(for: account)
+        XCTAssertEqual(service.contexts, 1)
+        XCTAssertEqual(service.calls, 1)
+        XCTAssertEqual(provider.finishes, 1)
+        XCTAssertEqual(provider.pending, [foreign])
+        XCTAssertTrue(store.message(for: account)?.contains("關聯已確認") == true, store.message)
+        let rows = try await journal.values().map { try JSONDecoder().decode(LitePurchaseCheckpoint.self, from: $0) }
+        XCTAssertEqual(rows.compactMap(\.event), [current])
+        XCTAssertEqual(rows.compactMap(\.acknowledgment).map(\.transaction_id), [current.transaction])
+
+        await store.reconcile(for: account)
+        XCTAssertEqual(store.message(for: account), "目前服務帳號沒有待完成的交易。若已訂閱，請按「恢復購買」。")
+        XCTAssertNil(store.message(for: .init(generation: account.generation, token: foreign.token)))
+        XCTAssertEqual(provider.pending, [foreign])
+        XCTAssertEqual(service.contexts, 1)
+        XCTAssertEqual(service.calls, 1)
+        XCTAssertEqual(provider.purchases + provider.restoreCalls, 0)
+    }
+
+    func testPlanPagePendingPurchaseCheckStopsWhenTheDisplayedAccountChanges() async {
+        let (service, provider, _, store) = setup()
+        let previous = LiteNativeSession.PurchaseAccount(generation: service.generation, token: purchaseToken)
+        provider.pending = [event()]
+        provider.duringUnfinished = { service.generation += 1 }
+        await store.reconcile(for: previous)
+        provider.duringUnfinished = nil
+        await store.reconcile(for: previous)
+        XCTAssertEqual(provider.unfinishedReads, 1)
+        XCTAssertEqual(service.contexts, 0)
+        XCTAssertEqual(service.calls, 0)
+        XCTAssertEqual(provider.finishes, 0)
+        XCTAssertEqual(provider.pending.count, 1)
+    }
+
+    func testUnscopedPendingCheckStillReportsAnUnmatchedPurchaseWithoutFinishingIt() async {
+        let (service, provider, _, store) = setup()
+        let foreign = event("20000000-0000-4000-8000-000000000001", transaction: "124")
+        provider.pending = [foreign, event()]
+        await store.reconcile()
+        XCTAssertTrue(store.message.contains("購買與目前服務帳號不符"))
+        XCTAssertEqual(service.calls, 0)
+        XCTAssertEqual(provider.finishes, 0)
+        XCTAssertEqual(provider.pending.count, 2)
+    }
+
     func testAutomaticCatchUpIgnoresAnotherAccountsTransactionBeforeAValidOne() async {
         let (service, provider, journal, store) = setup()
         let foreign = event("20000000-0000-4000-8000-000000000001", transaction: "124")

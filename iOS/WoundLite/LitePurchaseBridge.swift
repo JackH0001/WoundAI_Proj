@@ -751,11 +751,11 @@ extension LitePurchaseProvider {
     }
     func reconcile(reportEmpty: Bool = true, accountToken: String? = nil,
                    for account: LiteNativeSession.PurchaseAccount? = nil) async {
-        guard !busy else { return }
+        let generation = accountGeneration()
+        guard !busy, account == nil || account?.generation == generation else { return }
         if reportEmpty { clearRestoreSignInHint() }
         activity = reportEmpty ? .checkingTransactions : .observingTransactions
         defer { activity = nil }
-        let generation = accountGeneration()
         var requested = account ?? accountToken.map { .init(generation: generation, token: $0) }
         if requested == nil, case .wait(let owner, _) = feedback, owner?.generation == generation {
             requested = owner
@@ -763,8 +763,16 @@ extension LitePurchaseProvider {
         if await waiting(for: requested) { return }
         var eventAccount: LiteNativeSession.PurchaseAccount?
         do {
-            let events = try await provider.unfinished()
-            if events.isEmpty && reportEmpty { message = "Apple 目前沒有待完成的交易。要查找既有訂閱，請按「恢復購買」。" }
+            let unfinished = try await provider.unfinished()
+            guard account == nil || accountGeneration() == generation else { return }
+            let events = account.map { current in unfinished.filter { $0.token == current.token } } ?? unfinished
+            if events.isEmpty && reportEmpty {
+                if let account {
+                    feedback = .account(account, "目前服務帳號沒有待完成的交易。若已訂閱，請按「恢復購買」。")
+                } else {
+                    message = "Apple 目前沒有待完成的交易。要查找既有訂閱，請按「恢復購買」。"
+                }
+            }
             for event in events {
                 try Task.checkCancellation()
                 if let accountToken {
@@ -776,7 +784,7 @@ extension LitePurchaseProvider {
             }
         }
         catch {
-            if !Task.isCancelled {
+            if !Task.isCancelled, account == nil || accountGeneration() == generation {
                 failed(error, account: eventAccount)
             }
         }

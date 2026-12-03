@@ -257,3 +257,4 @@
 "再用原服務帳號按「恢復購買」。" = "Tap Restore Purchases again using the original service account.";
 "再按「核對未完成購買」接續原交易。" = "Tap Check pending purchase to continue with the original transaction.";
 "訂閱服務忙碌，請等 %@ 小時。" = "The subscription service is busy. Wait %@ hours.";
+"目前服務帳號沒有待完成的交易。若已訂閱，請按「恢復購買」。" = "No pending purchases for this service account. If you already subscribe, tap Restore Purchases.";
