@@ -378,7 +378,7 @@ final class LiteMeasureVM: ObservableObject {
                 note = "照片、深度與圈選已讀回；辨識回執無法核對，已停止雲端續傳。可繼續自行圈選並存入手機，原回執保留。"
             } else if let journal, journal.next == "none", journal.note == "review" {
                 note = "這筆辨識已停止續傳。可在原照片上圈選傷口，再存入紀錄。"
-            } else if let journal, journal.next == "none", journal.note != "confirmed" {
+            } else if let journal, journal.lastRequestFailedAppVerification == true || (journal.next == "none" && journal.note != "confirmed") {
                 note = journal.message
             } else {
                 note = "已讀回尚未存入紀錄的拍攝；照片、深度與圈選保留，未重新送出辨識。"
@@ -515,7 +515,8 @@ final class LiteMeasureVM: ObservableObject {
                 guard saved != nil || serviceResult == nil else { throw LiteServiceFailure.conflict }
                 serviceResult = saved
                 if saved?.note != "confirmed" {
-                    if let saved, saved.next == "none" { note = saved.message }
+                    if error is LiteAppVerificationFailure { note = LiteAppVerificationFailure.message }
+                    else if let saved, saved.next == "none" || saved.lastRequestFailedAppVerification == true { note = saved.message }
                     else { note = Self.serviceUnavailableHint }
                     return
                 }
@@ -569,7 +570,7 @@ final class LiteMeasureVM: ObservableObject {
     /// creates a first job or a successor, and honors the durable retry deadline.
     func resumePendingRecognition() async {
         guard let native, !busy, manualEditor == nil, recognitionAwaitingTap != gen, let result = serviceResult, !serviceUnreadable,
-              result.next == "status",
+              result.next == "status", result.lastRequestFailedAppVerification != true,
               result.retryAt <= native.identity.now().timeIntervalSince1970 else { return }
         await recognizeNative(queryOperation: result.operation)
     }

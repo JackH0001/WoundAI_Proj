@@ -93,6 +93,9 @@ struct LiteSignedAccountTransport:LiteAuthenticatedTransport {
         let(data,response)=try await transport.send(r,installation:owner)
         guard try await installation()==owner,data.count<=20000,
               response.url==r.url else {throw LiteAccountFailure.unavailable}
+        if kind == "status", LiteAppVerificationFailure.matches(response, body: data) {
+            throw LiteAppVerificationFailure.rejected
+        }
         if kind=="confirm",response.statusCode==202 {
             struct Review:Decodable {let error:String,keep_local:Bool,operation:String,explicit_sign_in_required:Bool,retry_saved_code:Bool}
             if let r=try? JSONDecoder().decode(Review.self,from:data),r.error=="lite_owner_review_pending",
@@ -543,31 +546,44 @@ struct LiteOwnerReviewReference: Encodable, Equatable {
         guard generation==started else{throw LiteAccountFailure.conflict}
         message="服務連線已更新；原紀錄、研究同意與今日已用次數不變。"
     }
-    func canUseService()async ->Bool {
-        guard !blocked,!busy else{return false}
+    enum ServiceAdmission { case allowed, denied, appVerificationRejected }
+
+    func canUseService() async -> Bool {
+        await serviceAdmission() == .allowed
+    }
+
+    func serviceAdmission() async -> ServiceAdmission {
+        guard !blocked,!busy else{return .denied}
         busy=true;defer{busy=false};let started=generation
         do {
             let owner=try await service.installation();var(old,r)=try await read(owner)
-            guard try await !hasDeletionIntent(owner) else{return false}
-            guard let record=r,["active","renew"].contains(record.phase),let credential=record.credential else{return false}
-            guard try await provider.authorized(user:credential.user) else{await signOut();return false}
-            guard !blocked,generation==started else{return false}
+            guard try await !hasDeletionIntent(owner) else{return .denied}
+            guard let record=r,["active","renew"].contains(record.phase),let credential=record.credential else{return .denied}
+            guard try await provider.authorized(user:credential.user) else{await signOut();return .denied}
+            guard !blocked,generation==started else{return .denied}
             if record.phase=="renew",let saved=old {try await renew(owner,saved,record);(old,r)=try await read(owner)}
-            guard var current=r,current.phase=="active",let session=current.session else{return false}
+            guard var current=r,current.phase=="active",let session=current.session else{return .denied}
             let time=Int(now().timeIntervalSince1970)
             if let n=session.renewal_generation,time>=session.expires_at-60,time<(session.family_expires_at ?? 0),let saved=old {
                 current.phase="renew";current.renewalGeneration=n
                 current.renewalOperation=UUID().uuidString.replacingOccurrences(of:"-",with:"").lowercased()
                 let pending=try await save(owner,saved,current) // persist before dispatch; retries reuse this operation
-                guard !blocked,generation==started else{return false}
+                guard !blocked,generation==started else{return .denied}
                 try await renew(owner,pending,current);(old,r)=try await read(owner)
             }
             guard let final=r,final.phase=="active",let confirmed=final.session,
-                  confirmed.expires_at>Int(now().timeIntervalSince1970) else{return false}
-            guard try await service.status(final.challenge)==confirmed else{return false}
+                  confirmed.expires_at>Int(now().timeIntervalSince1970) else{return .denied}
+            let admission: ServiceAdmission
+            do {
+                guard try await service.status(final.challenge) == confirmed else { return .denied }
+                admission = .allowed
+            } catch LiteAppVerificationFailure.rejected {
+                admission = .appVerificationRejected
+            }
             let saved=try await journal.load(key(owner));let currentOwner=try await service.installation()
             let deletionPending=try await hasDeletionIntent(owner)
-            return !blocked && generation==started && currentOwner==owner && saved==old && !deletionPending
-        } catch {return false}
+            guard !blocked, generation == started, currentOwner == owner, saved == old, !deletionPending else { return .denied }
+            return admission
+        } catch {return .denied}
     }
 }

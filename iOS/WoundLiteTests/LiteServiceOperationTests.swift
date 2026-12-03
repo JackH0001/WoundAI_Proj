@@ -799,11 +799,86 @@ final class LiteServiceOperationTests: XCTestCase {
             let r=try await c.resume(f.capture_id) { _ in image };XCTAssertEqual(r.note,"review")
         }
     }
-    func testAuthenticationRejectionKeepsOperationForStatusInsteadOfNewIdentity() async throws {
-        let (f,w,_,c)=try await setup()
-        await w.plan([ServiceStep(action:"prepare",data:error("lite_attestation_required"),code:401)])
-        let r=try await c.resume(f.capture_id) { _ in nil }
-        XCTAssertEqual(r.note,"unavailable");XCTAssertEqual(r.next,"status");XCTAssertEqual(r.operation,f.capture_id)
+    func testAppVerificationRejectionPersistsOnOriginalWorkUntilTheNextReply() async throws {
+        for rejectedAction in ["prepare", "run", "status"] {
+            let (f, wire, journal, service) = try await setup()
+            let ready = ServiceStep(action: "prepare", data: try f.bytes(f.prepare))
+            let reject = ServiceStep(action: rejectedAction, data: error("lite_attestation_required"), code: 401)
+            let image = f.image
+            let response: LiteServiceRecord
+            if rejectedAction == "status" {
+                await wire.plan([ready, ServiceStep(action: "run", data: Data(), networkError: .timedOut)])
+                _ = try await service.resume(f.capture_id) { _ in image }
+                await wire.plan([reject])
+                response = try await client(wire, journal, 1005).resume(f.capture_id, statusOnly: true) { _ in
+                    XCTFail("A status lookup must not load media"); return nil
+                }
+            } else {
+                await wire.plan(rejectedAction == "run" ? [ready, reject] : [reject])
+                response = try await service.resume(f.capture_id) { _ in image }
+            }
+            let message = "服務無法驗證這部裝置的 App。請確認是否有可用更新，再回到這張照片繼續。"
+            let messageEN = "The service couldn’t verify the app on this device. Check for an app update, then return to this photo to continue."
+            XCTAssertEqual(response.message, message, rejectedAction)
+            XCTAssertEqual(LiteCaptureCopy(locale: Locale(identifier: "en")).message(response.message), messageEN)
+            XCTAssertEqual(response.note, "unavailable") // Remains readable to earlier app builds.
+            XCTAssertEqual(response.next, "status")
+            XCTAssertEqual(response.operation, f.capture_id)
+            XCTAssertEqual(response.imageSHA256, f.image_sha256)
+            let resumed = try client(wire, journal, response.retryAt)
+            let stored = try await resumed.stored(f.capture_id)
+            XCTAssertEqual(stored, response)
+            let done = ServiceStep(action: "status", data: try f.bytes(f.completed))
+            // A rejected prepare did not create a reservation. The same operation must be queried first.
+            if rejectedAction == "prepare" {
+                await wire.plan([ServiceStep(action: "status", data: error("lite_operation_unknown"), code: 404)])
+                let unknown = try await resumed.resume(f.capture_id, statusOnly: true) { _ in nil }
+                XCTAssertEqual(unknown.next, "prepare"); XCTAssertNotEqual(unknown.message, message)
+                await wire.plan(try doneSteps(f))
+            } else {
+                await wire.plan([done])
+            }
+            let finished = try await resumed.resume(f.capture_id) { _ in image }
+            XCTAssertEqual(finished.note, "confirmed"); XCTAssertNotEqual(finished.message, message)
+            XCTAssertEqual(finished.operation, f.capture_id)
+            let requests = await wire.requests()
+            XCTAssertEqual(requests.filter { $0.url?.lastPathComponent == "run" }.count, 1)
+        }
+    }
+
+    func testDeviceRejectionKeepsLegacyUnavailableStateAndClearsOnDifferentError() async throws {
+        let (f, wire, journal, service) = try await setup()
+        await wire.plan([ServiceStep(action: "prepare", data: error("lite_attestation_required"), code: 401)])
+        let blocked = try await service.resume(f.capture_id) { _ in nil }
+        let stored = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(blocked)) as? [String: Any])
+        XCTAssertEqual(stored["note"] as? String, "unavailable")
+        XCTAssertEqual(stored["lastRequestFailedAppVerification"] as? Bool, true)
+        var legacy = stored
+        legacy.removeValue(forKey: "lastRequestFailedAppVerification")
+        let old = try JSONDecoder().decode(LiteServiceRecord.self, from: JSONSerialization.data(withJSONObject: legacy))
+        try old.validate(); XCTAssertNil(old.lastRequestFailedAppVerification)
+        XCTAssertFalse(old.message.contains("可用更新"))
+
+        await wire.plan([ServiceStep(action: "status", data: error("lite_account_session_required"), code: 401)])
+        let result = try await client(wire, journal, blocked.retryAt).resume(f.capture_id, statusOnly: true) { _ in nil }
+        XCTAssertNil(result.lastRequestFailedAppVerification)
+        XCTAssertEqual(result.note, "unavailable"); XCTAssertEqual(result.operation, blocked.operation)
+    }
+
+    func testOtherAuthenticationFailuresDoNotSuggestAnAppUpdate() async throws {
+        for (code, body) in [(401, error("lite_account_session_required")),
+                             (401, Data()),
+                             (401, Data(#"{"error":"lite_attestation_required","error":"other"}"#.utf8)),
+                             (401, Data(#"{"error":"lite_attestation_required","reason":"other"}"#.utf8)),
+                             (403, error("lite_attestation_required")),
+                             (503, error("lite_attestation_required"))] {
+            let (f, wire, _, service) = try await setup()
+            await wire.plan([ServiceStep(action: "prepare", data: body, code: code)])
+            let result = try await service.resume(f.capture_id) { _ in nil }
+            XCTAssertEqual(result.note, "unavailable")
+            XCTAssertFalse(result.message.contains("可用更新"))
+            XCTAssertEqual(result.next, "status")
+        }
     }
     func testExpiredResultStopsAndPreservesLocalJournal() async throws {
         let (f,w,m,c)=try await setup()

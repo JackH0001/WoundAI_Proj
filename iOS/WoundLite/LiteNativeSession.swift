@@ -17,8 +17,12 @@ struct LiteSandboxPermit: Equatable, Sendable {
         guard let identity else { throw LiteAccountFailure.unavailable }
         let generation = identity.generation
         // Fresh remote admission (and renewal if needed) for EACH request.
-        guard await identity.canUseService(),
-              let session = await identity.dispatchSession(for: owner),
+        switch await identity.serviceAdmission() {
+        case .allowed: break
+        case .denied: throw LiteAccountFailure.conflict
+        case .appVerificationRejected: throw LiteAppVerificationFailure.rejected
+        }
+        guard let session = await identity.dispatchSession(for: owner),
               identity.generation == generation else { throw LiteAccountFailure.conflict }
         return LiteSandboxPermit(generation: generation, session: session)
     }

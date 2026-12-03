@@ -7,6 +7,18 @@ import Darwin
 // account enrollment, automatic background task or public UI is changed here.
 enum LiteServiceFailure: Error { case invalidState, conflict, busy, missingImage, invalidResponse }
 
+/// The service rejected an app assertion. It does not identify which verification check failed.
+enum LiteAppVerificationFailure: Error {
+    case rejected
+    static let message = "服務無法驗證這部裝置的 App。請確認是否有可用更新，再回到這張照片繼續。"
+
+    static func matches(_ response: HTTPURLResponse, body: Data) -> Bool {
+        guard response.statusCode == 401, body.count <= 32_768,
+              let text = String(data: body, encoding: .utf8) else { return false }
+        return LiteServiceBytes.isSingleFieldJSON(text, key: "error", value: "lite_attestation_required")
+    }
+}
+
 /// Account-aware transports return the subject that authorized this exact response.
 protocol LiteAccountBoundServiceTransport: LiteAuthenticatedTransport {
     func verifyRecognitionAccount(_ expected: String, installation: String) async throws
@@ -18,6 +30,14 @@ enum LiteServiceBytes {
     static func hash(_ data: Data) -> String { SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined() }
     static func hex(_ text: String, _ count: Int = 64) -> Bool {
         LiteAttestClient.matches(text, "[0-9a-f]{\(count)}")
+    }
+    /// These two service replies each specify a single literal string. Reject duplicate or extra fields.
+    static func isSingleFieldJSON(_ text: String, key: String, value: String) -> Bool {
+        let scanner = Scanner(string: text)
+        scanner.caseSensitive = true
+        scanner.charactersToBeSkipped = CharacterSet(charactersIn: " \t\r\n")
+        let tokens = ["{", "\"\(key)\"", ":", "\"\(value)\"", "}"]
+        return tokens.allSatisfy { scanner.scanString($0) != nil } && scanner.isAtEnd
     }
     static func imageSize(_ jpeg: Data) throws -> (Int, Int) {
         guard (1...8*1024*1024).contains(jpeg.count),
@@ -168,6 +188,8 @@ struct LiteServiceRecord: Codable, Equatable, Sendable {
     var next = "prepare"
     var note = "local"
     var lastRequestWasOffline: Bool?
+    // Optional detail on the existing "unavailable" state keeps old and new journals readable.
+    var lastRequestFailedAppVerification: Bool?
     var attemptLimitReached: Bool?
     enum SuccessQuotaState: String, Codable { case pending, used }
     var successQuotaState: SuccessQuotaState?
@@ -228,6 +250,9 @@ struct LiteServiceRecord: Codable, Equatable, Sendable {
                 throw LiteServiceFailure.invalidState
             }
         }
+        if lastRequestFailedAppVerification == true {
+            guard note == "unavailable", next == "status", lastRequestWasOffline != true else { throw LiteServiceFailure.invalidState }
+        }
         if note == "resultTooComplex" {
             guard next == "none", reply?.state != "completed" else { throw LiteServiceFailure.invalidState }
         }
@@ -248,6 +273,9 @@ struct LiteServiceRecord: Codable, Equatable, Sendable {
         case "pending", "checking": return "正在核對原辨識工作；尚未確認完成，不會另建一筆重複辨識。"
         case "recovering": return "原工作已核對並保留；正在恢復跨日辨識，不需重新拍攝。"
         case "unavailable":
+            if lastRequestFailedAppVerification == true {
+                return LiteAppVerificationFailure.message
+            }
             if lastRequestWasOffline == true {
                 return "上次連線時裝置離線。照片已保存，連網後可查詢同一筆，或先在手機圈選。"
             }
@@ -406,12 +434,7 @@ actor LiteServiceClient {
         // A bare routing 404 can also come from a JSON intermediary.
         // Keep application errors and any account, operation or receipt fields on the review path.
         if response.statusCode == 404, mime == "application/json" {
-            // Decoding to a dictionary would hide repeated keys, including conflicting details.
-            let scanner = Scanner(string: text)
-            scanner.caseSensitive = true
-            scanner.charactersToBeSkipped = CharacterSet(charactersIn: " \t\r\n")
-            let routeNotFound = ["{", #""detail""#, ":", #""Not Found""#, "}"]
-            return routeNotFound.allSatisfy { scanner.scanString($0) != nil } && scanner.isAtEnd
+            return LiteServiceBytes.isSingleFieldJSON(text, key: "detail", value: "Not Found")
         }
         guard mime == nil || mime == "text/html" || mime == "text/plain" else { return false }
         let message = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -457,6 +480,7 @@ actor LiteServiceClient {
             }
             // Durable uncertainty marker BEFORE any media/security network work.
             r.lastRequestWasOffline = nil
+            r.lastRequestFailedAppVerification = nil
             r.next="status";r.note="checking";try await save(&r,previous:&previous)
             let data: Data, http: HTTPURLResponse, account: String?
             do {
@@ -479,6 +503,7 @@ actor LiteServiceClient {
                 try await save(&r, previous: &previous)
                 return r
             } catch {
+                if error is LiteAppVerificationFailure { r.lastRequestFailedAppVerification = true }
                 if (error as? URLError)?.code == .notConnectedToInternet { r.lastRequestWasOffline = true }
                 r.note="unavailable";r.retryAt=now().timeIntervalSince1970+5
                 try await save(&r,previous:&previous); return r
@@ -524,6 +549,7 @@ actor LiteServiceClient {
                 let wait=Double(http.value(forHTTPHeaderField:"Retry-After") ?? "") ?? 5
                 r.retryAt=now().timeIntervalSince1970+min(3600,max(1,wait.isFinite ? wait : 5))
                 r.note=http.statusCode == 429 ? (error?["error"] as? String == "lite_usage_limit" ? "quota":"capacity") : "unavailable"
+                if LiteAppVerificationFailure.matches(http, body: data) { r.lastRequestFailedAppVerification = true }
                 r.attemptLimitReached = r.note == "quota" && error?["reason"] as? String == "attempt_quota" ? true : nil
                 if r.note == "quota", error?["reason"] as? String == "success_quota",
                    let state = error?["success_quota_state"] as? String {

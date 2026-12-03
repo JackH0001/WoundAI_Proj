@@ -38,7 +38,7 @@ import SwiftUI
         XCTAssertNotNil(a["無法核對這筆服務紀錄。請先重讀本機服務紀錄。"])
         XCTAssertEqual(a["都不符合，改用手動圈選"], "None of these fit. Draw an outline")
         XCTAssertEqual(b["都不符合，改用手動圈選"], "都不符合，改用手動圈選")
-        XCTAssertEqual(a.count, 174); XCTAssertEqual(Set(a.keys), Set(b.keys))
+        XCTAssertEqual(a.count, 175); XCTAssertEqual(Set(a.keys), Set(b.keys))
         for (key, value) in a {
             XCTAssertEqual(b[key],key); XCTAssertFalse(value.isEmpty)
             XCTAssertEqual(key.components(separatedBy: "%@").count,value.components(separatedBy: "%@").count)

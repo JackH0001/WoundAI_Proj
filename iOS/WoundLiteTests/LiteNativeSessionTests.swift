@@ -74,6 +74,10 @@ private actor SessionWire: LiteAuthenticatedTransport {
     var complexResultOnStatus = false
     func reportComplexResultOnStatus() { complexResultOnStatus = true }
     var statusUnavailable = false, woundResponseCode = 200
+    private var statusDenial: String?
+    func rejectAccountStatus(_ code: String) { statusDenial = code }
+    private var rejectsRecognitionApp = false
+    func rejectRecognitionApp() { rejectsRecognitionApp = true }
     var lostPrepare = false, preparedOnStatus = false, renewable = false
     var challengeStatus = 200
     var loginAccount = sessionHash
@@ -148,8 +152,13 @@ private actor SessionWire: LiteAuthenticatedTransport {
             }
             result = session!
         case "account/status":
-            guard !ended, !closed, !statusUnavailable, let current = session else { throw LiteAccountFailure.unavailable }
-            result = current
+            if let denial = statusDenial {
+                code = 401
+                result = ["error": denial]
+            } else {
+                guard !ended, !closed, !statusUnavailable, let current = session else { throw LiteAccountFailure.unavailable }
+                result = current
+            }
         case "account/logout": ended = true; result = ["v": 1, "state": "signed_out", "installation": owner, "operation": operation]
         case "service/wounds":
             code = woundResponseCode
@@ -188,6 +197,8 @@ private actor SessionWire: LiteAuthenticatedTransport {
             result = ["v": 1, "state": "associated", "account_sha256": sessionHash, "app_account_token": sessionToken,
                 "transaction_id": "123", "original_transaction_id": "100", "product_id": "com.woundai.lite.plus.monthly",
                 "environment": "Sandbox", "association_sha256": sessionHash]
+        case "service/prepare" where rejectsRecognitionApp:
+            code = 401; result = ["error": "lite_attestation_required"]
         case "service/prepare":
             if lostPrepare { lostPrepare = false; throw URLError(.timedOut) }
             result = golden["prepare"] as! [String: Any]
@@ -309,6 +320,57 @@ private actor SessionWire: LiteAuthenticatedTransport {
         request.httpBody = try JSONSerialization.data(withJSONObject: ["anon_id":"synthetic-native-service",
             "account_sha256":sessionHash, "action":"status"])
         return try await session.woundTransport.send(request, installation: "synthetic-native-service")
+    }
+
+    func testAccountStatusAppRejectionStopsBeforeRecognitionAndKeepsThePhoto() async throws {
+        let path = captureFiles()
+        defer { try? FileManager.default.removeItem(at: path) }
+        let wire = try SessionWire(), journal = SessionJournal(), apple = SessionApple(), kit = SessionStoreKit()
+        let files = LiteCaptureDraftStore(directory: path)
+        let draft = try await captureFixture(wire, in: files)
+        let session = try runtime(wire, journal, apple: apple, storeKit: kit, captures: files)
+        let store = LiteStore(fileURL: path.appendingPathComponent("index.json"))
+        let vm = LiteMeasureVM(native: session)
+        await session.identity.signIn()
+        await vm.restoreDraft(draft.id, in: store)
+        await wire.rejectAccountStatus("lite_attestation_required")
+        let prior = await wire.counts()
+        await vm.recognizeNative(fromButton: true)
+        let counts = await wire.counts()
+        XCTAssertEqual(counts["account/status"], (prior["account/status"] ?? 0) + 1)
+        XCTAssertNil(counts["service/prepare"])
+        XCTAssertNil(counts["service/run"])
+        XCTAssertEqual(vm.note, "服務無法驗證這部裝置的 App。請確認是否有可用更新，再回到這張照片繼續。")
+        XCTAssertFalse(vm.showRecognitionAccount)
+        XCTAssertTrue(vm.canEditOutline)
+        XCTAssertEqual(vm.draft, draft)
+        XCTAssertEqual(apple.calls, 1)
+        XCTAssertEqual(kit.buys + kit.restores, 0)
+    }
+
+    func testUnrelatedAccountStatusRejectionDoesNotOfferAnAppUpdate() async throws {
+        let path = captureFiles()
+        defer { try? FileManager.default.removeItem(at: path) }
+        let wire = try SessionWire(), journal = SessionJournal(), files = LiteCaptureDraftStore(directory: path)
+        let draft = try await captureFixture(wire, in: files)
+        let session = try runtime(wire, journal, captures: files)
+        let store = LiteStore(fileURL: path.appendingPathComponent("index.json"))
+        let vm = LiteMeasureVM(native: session)
+        await session.identity.signIn()
+        await vm.restoreDraft(draft.id, in: store)
+        await wire.rejectAccountStatus("lite_sign_in_required")
+        await vm.recognizeNative(fromButton: true)
+        XCTAssertEqual(vm.serviceResult?.note, "unavailable")
+        XCTAssertFalse(try XCTUnwrap(vm.note).contains("可用更新"))
+
+        let expired = LiteMeasureVM(native: try runtime(wire, journal, time: sessionTime + 901, captures: files))
+        await expired.restoreDraft(draft.id, in: store)
+        let prior = await wire.counts()
+        await expired.recognizeNative(fromButton: true)
+        XCTAssertTrue(expired.showRecognitionAccount)
+        XCTAssertEqual(expired.draft, draft)
+        let counts = await wire.counts()
+        XCTAssertEqual(counts, prior)
     }
 
     func testEachProtectedRequestChecksRemoteStatusOnceWithoutCachingAcrossRequests() async throws {
@@ -1868,6 +1930,68 @@ extension LiteNativeSessionTests {
         let done = await wire.counts()
         XCTAssertEqual(done["service/prepare"], 1)
         XCTAssertEqual(done["service/run"], 1)
+    }
+
+    func testExpiredReservationPreservesItsReceiptIfAppVerificationBlocksExplicitResubmission() async throws {
+        let path = captureFiles()
+        defer { try? FileManager.default.removeItem(at: path) }
+        let wire = try SessionWire(), journal = SessionJournal()
+        let files = LiteCaptureDraftStore(directory: path)
+        let draft = try await captureFixture(wire, in: files)
+        let session = try runtime(wire, journal, captures: files)
+        await session.identity.signIn()
+        let url = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "lite_service_resubmit", withExtension: "json"))
+        struct Fixture: Decodable { let cancelled: LiteServiceReply }
+        let cancel = try JSONDecoder().decode(Fixture.self, from: Data(contentsOf: url)).cancelled
+        var row = try await session.service.enqueue(captureID: cancel.operation, jpeg: draft.jpeg)
+        let entries = await journal.snapshot()
+        let entry = try XCTUnwrap(entries.first { (try? JSONDecoder().decode(LiteServiceRecord.self, from: $0.value)) == row })
+        row.reply = cancel; row.day = cancel.day; row.requestDigest = cancel.receipt?.request_digest
+        row.accountSHA256 = sessionHash; row.next = "none"; row.note = "reservationExpired"; row.revision += 1
+        try row.validate()
+        try await journal.replace(entry.key, expected: entry.value, with: JSONEncoder().encode(row))
+        let store = LiteStore(fileURL: path.appendingPathComponent("index.json"))
+        let vm = LiteMeasureVM(native: session)
+        await vm.restoreDraft(draft.id, in: store)
+        XCTAssertEqual(vm.serviceResult, row)
+        await wire.rejectAccountStatus("lite_attestation_required")
+        await vm.recognizeNative(resubmit: true, fromButton: true)
+        XCTAssertEqual(vm.note, LiteAppVerificationFailure.message)
+        XCTAssertFalse(vm.showRecognitionAccount)
+        let retained = try await session.service.stored(cancel.operation)
+        XCTAssertEqual(retained, row); XCTAssertTrue(retained.canResubmit)
+        let counts = await wire.counts()
+        for path in ["service/resubmit", "service/prepare", "service/run", "service/status"] { XCTAssertNil(counts[path]) }
+    }
+
+    func testRejectedAppStaysOnOriginalCaptureWithUpdateHintAfterRestart() async throws {
+        let path = captureFiles()
+        defer { try? FileManager.default.removeItem(at: path) }
+        let wire = try SessionWire(), journal = SessionJournal()
+        let files = LiteCaptureDraftStore(directory: path)
+        let draft = try await captureFixture(wire, in: files)
+        let store = LiteStore(fileURL: path.appendingPathComponent("index.json"))
+        let session = try runtime(wire, journal, captures: files)
+        await session.identity.signIn()
+        await wire.rejectRecognitionApp()
+        let original = LiteMeasureVM(native: session)
+        await original.restoreDraft(draft.id, in: store)
+        await original.recognizeNative(fromButton: true)
+        let hint = "服務無法驗證這部裝置的 App。請確認是否有可用更新，再回到這張照片繼續。"
+        XCTAssertEqual(original.note, hint)
+        XCTAssertFalse(original.showRecognitionAccount)
+        let reopened = LiteMeasureVM(native: try runtime(wire, journal, time: sessionTime + 10, captures: files))
+        await reopened.restoreDraft(draft.id, in: store)
+        XCTAssertEqual(reopened.draft?.jpeg, draft.jpeg)
+        XCTAssertEqual(reopened.note, hint)
+        XCTAssertEqual(reopened.recognitionButtonTitle, "查詢這次辨識結果")
+        XCTAssertTrue(reopened.canEditOutline)
+        await reopened.resumePendingRecognition()
+        XCTAssertFalse(reopened.showRecognitionAccount)
+        let counts = await wire.counts()
+        XCTAssertEqual(counts["service/prepare"], 1)
+        XCTAssertNil(counts["service/run"])
+        XCTAssertNil(counts["service/status"])
     }
 
     func testDismissWithoutSigningInThenOutlineTheSameDraftOffline() async throws {
