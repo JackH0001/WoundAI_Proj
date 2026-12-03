@@ -115,6 +115,7 @@ struct LiteSignedPurchaseTransport: LiteAuthenticatedTransport {
               response.url?.port == origin.port, response.url?.path == request.url?.path,
               response.url?.query == nil, response.url?.fragment == nil, response.url?.user == nil,
               response.url?.password == nil else { throw LitePurchaseFailure.unavailable }
+        if LiteAppVerificationFailure.matches(response, body: data) { throw LiteAppVerificationFailure.rejected }
         if response.statusCode == 503, response.mimeType == "application/json",
            let problem = try? JSONDecoder().decode(ServiceOutage.self, from: data),
            problem.error == "lite_purchase_unconfirmed", problem.keep_local {
@@ -178,6 +179,8 @@ extension LitePurchaseProvider {
 
 /// Server acknowledgment is persisted before StoreKit finish. No local paid flag.
 @MainActor final class LiteNativePurchaseStore: ObservableObject {
+    static let appUpdateMessage = "服務無法驗證這部裝置的 App。請檢查是否有更新，再回到 Plus 方案繼續。"
+    private static let transactionUpdateMessage = "服務無法驗證這部裝置的 App，訂閱關聯仍待確認。請檢查是否有更新，再用原服務帳號按「恢復購買」。"
     private enum Feedback {
         case general(String)
         case account(LiteNativeSession.PurchaseAccount, String)
@@ -323,7 +326,21 @@ extension LitePurchaseProvider {
         feedback = .account(account,
                             "購買與服務帳號關聯已確認；可用次數依伺服器核對，不會重設今日已用額度。")
     }
-    private func failed(_ e:Error, recoveryMessage: String = "購買關聯尚未確認，原紀錄與交易保留。請按「核對未完成購買」，不要重複購買。") {
+    private func deviceRejected(for account: LiteNativeSession.PurchaseAccount?, hasTransaction: Bool) {
+        let text = hasTransaction ? Self.transactionUpdateMessage : Self.appUpdateMessage
+        if let account {
+            guard accountGeneration() == account.generation else { return }
+            feedback = .account(account, text)
+        } else {
+            message = text
+        }
+    }
+    private func failed(_ e:Error, recoveryMessage: String = "購買關聯尚未確認，原紀錄與交易保留。請按「核對未完成購買」，不要重複購買。",
+                        account: LiteNativeSession.PurchaseAccount? = nil) {
+        if e is LiteAppVerificationFailure {
+            deviceRejected(for: account, hasTransaction: true)
+            return
+        }
         if (e as? LitePurchaseFailure) == .accountChanged {
             message = "服務帳號已變更。請登入原帳號後核對訂閱狀態。"
             return
@@ -347,14 +364,14 @@ extension LitePurchaseProvider {
             for event in events {
                 do {
                     try await process(event, using: context, generation: generation)
-                } catch LitePurchaseFailure.associationServiceUnavailable {
+                } catch let error where (error as? LitePurchaseFailure) == .associationServiceUnavailable || error is LiteAppVerificationFailure {
                     if !Task.isCancelled, accountGeneration() == generation, revocationRevision == snapshotRevision,
                        context.isCurrent(at: now()),
                        let deadline = provider.finishedEntitlementDeadline(for: event), now() < deadline {
                         pendingAssociation = PendingAssociation(account: account, transaction: event.transaction,
                                                                 original: event.original, deadline: deadline)
                     }
-                    throw LitePurchaseFailure.associationServiceUnavailable
+                    throw error
                 } catch LitePurchaseFailure.accountMismatch {
                     if pendingAssociation?.account == account, pendingAssociation?.original == event.original {
                         pendingAssociation = nil
@@ -364,7 +381,7 @@ extension LitePurchaseProvider {
             }
         } catch {
             // An active entitlement may already be finished on another installation.
-            if !Task.isCancelled { failed(error, recoveryMessage: "訂閱與服務帳號的關聯尚待確認。請稍後再按「恢復購買」。") }
+            if !Task.isCancelled { failed(error, recoveryMessage: "訂閱與服務帳號的關聯尚待確認。請稍後再按「恢復購買」。", account: account) }
         }
     }
     func observePurchases(accountToken: String?) async {
@@ -414,6 +431,7 @@ extension LitePurchaseProvider {
         let c: LitePurchaseContext
         do { c = try await context(for: account, generation: generation) }
         catch LitePurchaseFailure.accountChanged { failed(LitePurchaseFailure.accountChanged); return }
+        catch LiteAppVerificationFailure.rejected { deviceRejected(for: account, hasTransaction: false); return }
         catch LitePurchaseFailure.contextServiceUnavailable {
             message = "訂閱服務暫時無法使用。這次未開啟 Apple 付款，請稍後回到方案頁查看。"
             return
@@ -444,7 +462,7 @@ extension LitePurchaseProvider {
         } catch LitePurchaseFailure.offerChanged {
             offer = nil
             message = "商店或商品資料已變更。請重新讀取價格後再決定是否訂閱。"
-        } catch { failed(error) }
+        } catch { failed(error, account: .init(generation: generation, token: c.app_account_token)) }
     }
     func restore(for account: LiteNativeSession.PurchaseAccount? = nil,
                  currentAccount: (() async -> LiteNativeSession.PurchaseAccount?)? = nil) async {
@@ -471,6 +489,7 @@ extension LitePurchaseProvider {
         let c: LitePurchaseContext
         do { c = try await context(for: account, generation: generation) }
         catch LitePurchaseFailure.accountChanged { failed(LitePurchaseFailure.accountChanged); return }
+        catch LiteAppVerificationFailure.rejected { deviceRejected(for: account, hasTransaction: false); return }
         catch LitePurchaseFailure.contextServiceUnavailable {
             message = "訂閱服務暫時無法使用。這次尚未向 Apple 查詢，請稍後再按「恢復購買」。"
             return
@@ -529,6 +548,7 @@ extension LitePurchaseProvider {
         activity = reportEmpty ? .checkingTransactions : .observingTransactions
         defer { activity = nil }
         let generation = accountGeneration()
+        var eventAccount: LiteNativeSession.PurchaseAccount?
         do {
             let events = try await provider.unfinished()
             if events.isEmpty && reportEmpty { message = "Apple 目前沒有待完成的交易。要查找既有訂閱，請按「恢復購買」。" }
@@ -538,10 +558,15 @@ extension LitePurchaseProvider {
                     guard listeningToken == accountToken else { return }
                     guard event.token == accountToken else { continue }
                 }
+                eventAccount = .init(generation: generation, token: event.token)
                 try await process(event, generation: generation)
             }
         }
-        catch { if !Task.isCancelled { failed(error) } }
+        catch {
+            if !Task.isCancelled {
+                failed(error, account: eventAccount)
+            }
+        }
     }
     func startObserving(accountToken: String) {
         let generation = accountGeneration()
@@ -568,7 +593,9 @@ extension LitePurchaseProvider {
                         try await process(event, generation: generation)
                     case .invalid:throw LitePurchaseFailure.invalid
                     }
-                } catch { if !Task.isCancelled { self?.failed(error) } }
+                } catch {
+                    if !Task.isCancelled { self?.failed(error, account: .init(generation: generation, token: accountToken)) }
+                }
             }
         }
     }

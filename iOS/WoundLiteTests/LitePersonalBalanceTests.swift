@@ -4,6 +4,8 @@ import XCTest
 private actor BalanceTransport: LiteAuthenticatedTransport {
     var owner = String(repeating: "1", count: 32)
     let data: Data
+    var status = 200
+    func respond(status: Int) { self.status = status }
     var requests: [URLRequest] = []
     var loseOwner: Bool
     init(_ data: Data, loseOwner: Bool = false) { self.data = data; self.loseOwner = loseOwner }
@@ -11,7 +13,7 @@ private actor BalanceTransport: LiteAuthenticatedTransport {
     func send(_ request: URLRequest, installation: String) throws -> (Data, HTTPURLResponse) {
         requests.append(request)
         if loseOwner { owner = String(repeating: "3",count:32) }
-        return (data, HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+        return (data, HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil, headerFields: nil)!)
     }
 }
 
@@ -126,6 +128,22 @@ private actor BalanceTransport: LiteAuthenticatedTransport {
         XCTAssertEqual(value.pending,1)
         XCTAssertTrue(value.isFresh(at:date))
         XCTAssertFalse(value.isFresh(at:date.addingTimeInterval(300)))
+    }
+    func testPlanReadShowsAppUpdateOnlyForExactDeviceResponseFromSameInstallation() async throws {
+        for (body, losesOwner, expected) in [
+            (#"{"error":"lite_attestation_required"}"#, false, LiteOfferPlanStatus.appVerificationRequired),
+            (#"{"error":"lite_attestation_required"}"#, true, .unavailable),
+            (#"{"error":"expired_session"}"#, false, .unavailable)
+        ] {
+            let transport = BalanceTransport(Data(body.utf8), loseOwner: losesOwner)
+            await transport.respond(status: 401)
+            var received: [LiteOfferPlanStatus] = []
+            await LiteOfferPlanStatus.observe(fetch: {
+                try await LitePersonalBalance.fetch(context: self.context, transport: transport, now: { self.date })
+            }, waitUntil: { _ in XCTFail("Unverified plan must not enable purchases") },
+               publish: { received.append($0) })
+            XCTAssertEqual(received, [.checking, expected])
+        }
     }
     func testForeignAccountOldDayOrResearchQuotaCannotAppearAsPersonalBalance() throws {
         for changes: [String:Any] in [["account_sha256":String(repeating:"4",count:64)],["limit":5],

@@ -40,6 +40,7 @@ private actor PurchaseJournal:LiteServiceJournal {
     var beforeConfirm: (() async -> Void)?
     var afterConfirm:(()->Void)?
     var confirmationError: LitePurchaseFailure?
+    var appRejectedAtConfirmation = false
     var generation = 0
     var issuedAt = purchaseNow
     var account = String(repeating:"a",count:64)
@@ -55,6 +56,7 @@ private actor PurchaseJournal:LiteServiceJournal {
     func confirm(_ c:LitePurchaseContext,event:LitePurchaseEvent) async throws ->LitePurchaseAcknowledgment {
         calls+=1
         await beforeConfirm?()
+        if appRejectedAtConfirmation { throw LiteAppVerificationFailure.rejected }
         if let confirmationError { throw confirmationError }
         if fail { throw LitePurchaseFailure.unavailable }
         afterConfirm?()
@@ -1107,6 +1109,43 @@ import StoreKitTest
             now: { Date(timeIntervalSince1970: Double(purchaseNow)) })
     }
 
+    func testStoreKitRestoreFinishesSameTransactionAfterAppVerificationRecovers() async throws {
+        let config = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "WoundLiteCommerce", withExtension: "storekit"))
+        let session = try freshCommerceTestSession(url: config)
+        defer { session.clearTransactions() }
+        let service = PurchaseService(), journal = PurchaseJournal()
+        let account = LiteNativeSession.PurchaseAccount(generation: service.generation, token: service.token)
+        service.appRejectedAtConfirmation = true
+        let original = purchaseStore(service, journal: journal)
+        await original.observePurchases(accountToken: service.token)
+        await original.loadOffer()
+        let offer = try XCTUnwrap(original.offer)
+        await original.purchase(accepting: offer, for: account)
+        original.stopObserving()
+        let before = try await original.provider.unfinished()
+        let transaction = try XCTUnwrap(before.first)
+        XCTAssertEqual(before.count, 1)
+        XCTAssertTrue(original.message.contains("訂閱關聯仍待確認"), original.message)
+        let appleIDs = session.allTransactions().map(\.identifier)
+        XCTAssertEqual(appleIDs.count, 1)
+        let waiting = try await journal.values().map { try JSONDecoder().decode(LitePurchaseCheckpoint.self, from: $0) }
+        let saved = try XCTUnwrap(waiting.first { $0.event?.sameTransaction(as: transaction) == true })
+        XCTAssertNil(saved.acknowledgment)
+        XCTAssertFalse(saved.finished)
+
+        service.appRejectedAtConfirmation = false
+        let reopened = purchaseStore(service, journal: journal)
+        await reopened.restore(for: account, currentAccount: { account })
+        let after = try await reopened.provider.unfinished()
+        XCTAssertTrue(after.isEmpty)
+        XCTAssertEqual(session.allTransactions().map(\.identifier), appleIDs)
+        let completed = try await journal.values().map { try JSONDecoder().decode(LitePurchaseCheckpoint.self, from: $0) }
+        let receipt = try XCTUnwrap(completed.first { $0.finished })
+        XCTAssertEqual(receipt.context.operation, saved.context.operation)
+        XCTAssertEqual(receipt.acknowledgment?.transaction_id, transaction.transaction)
+        XCTAssertEqual(receipt.acknowledgment?.account_sha256, service.account)
+    }
+
     func testFinishedPurchaseRestoresToSameAccountWithFreshProviderAndEmptyJournal() async throws {
         let config = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "WoundLiteCommerce", withExtension: "storekit"))
         let session = try freshCommerceTestSession(url: config)
@@ -1304,7 +1343,108 @@ private actor PurchaseWire:LiteAuthenticatedTransport {
         return(payload,HTTPURLResponse(url:alternate ?? request.url!,statusCode:status,httpVersion:nil,headerFields:["Content-Type": "application/json"])!)
     }
 }
+/// Supplies valid contexts and acknowledgments on the same HTTP routes used by the app.
+private actor DeviceVerificationPurchaseWire: LiteAuthenticatedTransport {
+    let service: PurchaseService
+    var refused: String?
+    var confirmedOperations: [String] = []
+    init(_ service: PurchaseService) { self.service = service }
+    func deny(_ route: String?) { refused = route }
+    func installation() async -> String { await service.owner }
+    func send(_ request: URLRequest, installation: String) async throws -> (Data, HTTPURLResponse) {
+        let url = try XCTUnwrap(request.url), route = url.lastPathComponent
+        let body = try JSONDecoder().decode([String:String].self, from: XCTUnwrap(request.httpBody))
+        let operation = try XCTUnwrap(body["operation"])
+        if route == "confirm" { confirmedOperations.append(operation) }
+        let http = try XCTUnwrap(HTTPURLResponse(url: url, statusCode: route == refused ? 401 : 200,
+                                                httpVersion: nil, headerFields: ["Content-Type":"application/json"]))
+        if route == refused { return (Data(#"{"error":"lite_attestation_required"}"#.utf8), http) }
+        let context = try await service.context(operation: operation)
+        if route == "context" { return (try JSONEncoder().encode(context), http) }
+        XCTAssertEqual(route, "confirm")
+        let ack = try await service.confirm(context, event: event(signed: XCTUnwrap(body["signed_transaction"])))
+        return (try JSONEncoder().encode(ack), http)
+    }
+}
 @MainActor final class LitePurchaseHTTPTests:XCTestCase {
+    private let appUpdate = "服務無法驗證這部裝置的 App。請檢查是否有更新，再回到 Plus 方案繼續。"
+    private let transactionUpdate = "服務無法驗證這部裝置的 App，訂閱關聯仍待確認。請檢查是否有更新，再用原服務帳號按「恢復購買」。"
+
+    func testContextDeviceRejectionLeavesPaymentAndRestoreUntouched() async throws {
+        let service = PurchaseService(), wire = DeviceVerificationPurchaseWire(service)
+        await wire.deny("context")
+        let http = try LitePurchaseHTTPService(origin: service.origin, environment: "Sandbox", transport: wire)
+        let provider = PurchaseProvider(), journal = PurchaseJournal()
+        let store = LiteNativePurchaseStore(service: http, provider: provider, journal: journal, accountGeneration: { 7 })
+        let account = LiteNativeSession.PurchaseAccount(generation: 7, token: purchaseToken)
+        await store.loadOffer()
+        let offer = try XCTUnwrap(store.offer)
+        await store.purchase(accepting: offer, for: account)
+        XCTAssertEqual(store.message(for: account), appUpdate)
+        await store.restore(for: account, currentAccount: { account })
+        XCTAssertEqual(store.message(for: account), appUpdate)
+        XCTAssertEqual(provider.purchases, 0)
+        XCTAssertEqual(provider.restoreCalls, 0)
+        let rows = await journal.values()
+        XCTAssertTrue(rows.isEmpty)
+    }
+
+    func testDeviceRejectionAfterPaymentKeepsOriginalTransactionAcrossRestart() async throws {
+        let service = PurchaseService(), wire = DeviceVerificationPurchaseWire(service)
+        await wire.deny("confirm")
+        let http = try LitePurchaseHTTPService(origin: service.origin, environment: "Sandbox", transport: wire)
+        let provider = PurchaseProvider(), journal = PurchaseJournal()
+        let account = LiteNativeSession.PurchaseAccount(generation: 7, token: purchaseToken)
+        func reopen() -> LiteNativePurchaseStore {
+            LiteNativePurchaseStore(service: http, provider: provider, journal: journal, accountGeneration: { 7 },
+                                    now: { Date(timeIntervalSince1970: Double(purchaseNow)) })
+        }
+        let store = reopen()
+        await store.loadOffer()
+        let offer = try XCTUnwrap(store.offer)
+        await store.purchase(accepting: offer, for: account)
+        XCTAssertEqual(store.message(for: account), transactionUpdate)
+        XCTAssertNil(store.message(for: .init(generation: 8, token: "other")))
+        XCTAssertEqual(provider.purchases, 1)
+        XCTAssertEqual(provider.finishes, 0)
+        let rows = try await journal.values().map { try JSONDecoder().decode(LitePurchaseCheckpoint.self, from: $0) }
+        let pending = try XCTUnwrap(rows.first { $0.event != nil })
+        XCTAssertNil(pending.acknowledgment)
+        XCTAssertFalse(pending.finished)
+        await wire.deny(nil)
+        provider.restored = provider.pending
+        let restarted = reopen()
+        await restarted.restore(for: account, currentAccount: { account })
+        XCTAssertEqual(provider.purchases, 1)
+        XCTAssertEqual(provider.restoreCalls, 1)
+        XCTAssertEqual(provider.finishes, 1)
+        let confirms = await wire.confirmedOperations
+        XCTAssertEqual(confirms, [pending.context.operation, pending.context.operation])
+        XCTAssertTrue(restarted.message.contains("關聯已確認"))
+    }
+
+    func testExistingFinishedEntitlementRejectedAtConfirmKeepsRestoreAsNextAction() async throws {
+        let service = PurchaseService(), wire = DeviceVerificationPurchaseWire(service)
+        await wire.deny("confirm")
+        let http = try LitePurchaseHTTPService(origin: service.origin, environment: "Sandbox", transport: wire)
+        let account = LiteNativeSession.PurchaseAccount(generation: 7, token: purchaseToken)
+        let provider = PurchaseProvider(), journal = PurchaseJournal(), date = Date(timeIntervalSince1970: Double(purchaseNow))
+        provider.restored = [event()]
+        provider.finishedExpiry = date.addingTimeInterval(60)
+        let store = LiteNativePurchaseStore(service: http, provider: provider, journal: journal,
+                                            accountGeneration: { 7 }, now: { date })
+        await store.restore(for: account, currentAccount: { account })
+        XCTAssertEqual(store.message(for: account), transactionUpdate)
+        XCTAssertTrue(store.awaitsAssociation(for: account, at: date))
+        XCTAssertFalse(store.awaitsAssociation(for: .init(generation: 8, token: "other"), at: date))
+        XCTAssertEqual(provider.purchases, 0)
+        XCTAssertEqual(provider.finishes, 0)
+        await wire.deny(nil)
+        await store.restore(for: account, currentAccount: { account })
+        XCTAssertEqual(provider.purchases, 0)
+        XCTAssertEqual(provider.restoreCalls, 2)
+        XCTAssertFalse(store.awaitsAssociation(for: account, at: date))
+    }
     private let unavailableBody = Data(#"{"error":"lite_purchase_unconfirmed","keep_local":true}"#.utf8)
     private let purchaseOutage = "訂閱服務暫時無法使用。這次未開啟 Apple 付款，請稍後回到方案頁查看。"
     private let restoreOutage = "訂閱服務暫時無法使用。這次尚未向 Apple 查詢，請稍後再按「恢復購買」。"
@@ -1379,6 +1519,9 @@ private actor PurchaseWire:LiteAuthenticatedTransport {
         let offer = try XCTUnwrap(store.offer)
         let wrongOrigin = URL(string: "https://other.invalid/api/v1/lite/purchase/context")
         let responses: [(Int, Data, URL?)] = [
+            (401, Data(#"{"error":"lite_attestation_required"}"#.utf8), wrongOrigin),
+            (403, Data(#"{"error":"lite_attestation_required"}"#.utf8), nil),
+            (401, Data(#"{"error":"lite_attestation_required","extra":"field"}"#.utf8), nil),
             (401, unavailableBody, nil), (403, unavailableBody, nil), (409, unavailableBody, nil),
             (503, Data(#"{"error":"other","keep_local":true}"#.utf8), nil),
             (503, Data(#"{"error":"lite_purchase_unconfirmed","keep_local":false}"#.utf8), nil),

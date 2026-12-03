@@ -55,8 +55,10 @@ struct LitePersonalBalance: Decodable, Equatable {
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try JSONEncoder().encode(["anon_id":context.installation, "account_sha256":context.account])
         let (data, response) = try await transport.send(request, installation: context.installation)
-        guard response.url == url, response.statusCode == 200, data.count <= 2048,
+        guard response.url == url, data.count <= 2048,
               try await transport.installation() == context.installation else { throw LiteAccountFailure.unavailable }
+        if LiteAppVerificationFailure.matches(response, body: data) { throw LiteAppVerificationFailure.rejected }
+        guard response.statusCode == 200 else { throw LiteAccountFailure.unavailable }
         let value = try JSONDecoder().decode(Self.self, from: data)
         try value.validate(account: context.account, at: now())
         return value

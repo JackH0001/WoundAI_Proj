@@ -440,6 +440,25 @@ private actor IdentityJournal:LiteServiceJournal {
         XCTAssertEqual(first.phase,"confirm");let allowed=await m.canUseService();XCTAssertFalse(allowed)
         await m.retry();XCTAssertEqual(s.confirms,2);XCTAssertEqual(p.calls,1)
     }
+    func testExplicitRestoreDoesNotResendConfirmationIfItExpiresDuringCredentialCheck() async throws {
+        let (service, apple, journal, _) = setup()
+        let identity = LiteAccountIdentityStore(service: service, provider: apple, journal: journal,
+            now: { Date(timeIntervalSince1970: Double(service.clock)) })
+        service.fail = true
+        await identity.signIn()
+        let pending = try await journal.records().first
+        service.fail = false
+        apple.onAuthorized = { service.clock = identityNow + 300 }
+        await identity.signIn(resumeConfirmationForRestore: true)
+        let retained = try await journal.records().first
+        XCTAssertEqual(pending?.phase, "confirm")
+        XCTAssertEqual(retained?.challenge.operation, pending?.challenge.operation)
+        XCTAssertEqual(retained?.phase, "confirm")
+        XCTAssertEqual(service.challenges, 1)
+        XCTAssertEqual(service.confirms, 1)
+        XCTAssertEqual(apple.calls, 1)
+    }
+
     func testPendingConfirmationBlocksNewSignIn()async {
         let(s,p,_,m)=setup();s.fail=true;await m.signIn();await m.signIn();XCTAssertEqual(p.calls,1);XCTAssertEqual(s.challenges,1)
     }

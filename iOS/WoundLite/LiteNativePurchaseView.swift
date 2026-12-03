@@ -45,7 +45,7 @@ struct LitePurchaseObservation: View {
 }
 
 enum LiteOfferPlanStatus: Equatable {
-    case checking, available(LitePersonalBalance), unavailable, expired
+    case checking, available(LitePersonalBalance), unavailable, appVerificationRequired, expired
 
     /// The purchase tap may arrive just after the displayed plan expires. Refreshing
     /// only changes what is displayed. A separate tap accepts the refreshed offer.
@@ -74,6 +74,9 @@ enum LiteOfferPlanStatus: Equatable {
                 try Task.checkCancellation()
                 publish(.available(balance))
                 try await waitUntil(balance.expiresAt)
+            } catch LiteAppVerificationFailure.rejected {
+                if !Task.isCancelled { publish(.appVerificationRequired) }
+                return
             } catch {
                 if !Task.isCancelled { publish(.unavailable) }
                 return
@@ -267,6 +270,9 @@ struct LiteNativePurchaseView: View {
             }
         case .checking, .available:
             ProgressView(copy("正在讀取目前方案…"))
+        case .appVerificationRequired:
+            Text(copy(LiteNativePurchaseStore.appUpdateMessage))
+            Button(copy("重新查詢方案")) { retry += 1 }.disabled(busy)
         case .unavailable, .expired:
             Text(copy(plan == .expired ? "更新方案即可查看最新額度。" : "暫時無法確認目前方案。"))
             Button(copy("重新查詢方案")) { retry += 1 }.disabled(busy)

@@ -235,3 +235,8 @@
 "請重新登入原服務帳號，再按「恢復購買」。" = "Sign in to your original service account, then tap Restore Purchases again.";
 "目前無法確認 App 的商店來源。您仍可使用本機紀錄。" = "The app’s store source could not be verified. You can still use your local records.";
 "個人服務尚未開放。您仍可使用本機紀錄。" = "Personal services are not available yet. You can still use your local records.";
+"服務無法驗證這部裝置上的 App。請檢查是否有可用更新，再試一次。" = "The service couldn’t verify the app on this device. Check for an app update, then try again.";
+"Apple 已回覆登入，服務仍無法驗證這部裝置上的 App。請檢查更新，再核對未完成登入。" = "Apple responded to sign-in, but the service couldn’t verify the app on this device. Check for an app update, then check your pending sign-in.";
+"Apple 已回覆登入，服務仍無法驗證這部裝置上的 App。請檢查更新，再按「恢復購買」繼續。" = "Apple responded to sign-in, but the service couldn’t verify the app on this device. Check for an app update, then tap Restore Purchases to continue.";
+"服務無法驗證這部裝置的 App。請檢查是否有更新，再回到 Plus 方案繼續。" = "The service couldn’t verify the app on this device. Check for an app update, then return to the Plus plan.";
+"服務無法驗證這部裝置的 App，訂閱關聯仍待確認。請檢查是否有更新，再用原服務帳號按「恢復購買」。" = "The service couldn’t verify the app on this device. Your subscription still needs to be linked. Check for an app update, then use Restore Purchases with the original service account.";

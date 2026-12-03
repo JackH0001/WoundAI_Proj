@@ -80,6 +80,8 @@ private actor SessionWire: LiteAuthenticatedTransport {
     func rejectRecognitionApp() { rejectsRecognitionApp = true }
     var lostPrepare = false, preparedOnStatus = false, renewable = false
     var challengeStatus = 200
+    private var appDeniedOnAccountPath: String?
+    func denyAppOnAccountPath(_ path: String?) { appDeniedOnAccountPath = path }
     var loginAccount = sessionHash
     func setLoginAccount(_ hash: String) { loginAccount = hash }
     var afterContext: (@Sendable () async -> Void)?
@@ -137,6 +139,9 @@ private actor SessionWire: LiteAuthenticatedTransport {
         let operation = body["operation"] as? String ?? ""
         var result = [String: Any](), code = 200
         switch path {
+        case _ where path == appDeniedOnAccountPath:
+            code = 401
+            result = ["error": "lite_attestation_required"]
         case "account/challenge":
             code = challengeStatus
             ended = false
@@ -847,6 +852,85 @@ private actor SessionWire: LiteAuthenticatedTransport {
         XCTAssertEqual(apple.calls, 0)
         XCTAssertEqual(kit.buys, 0)
         XCTAssertEqual(kit.restores, 0)
+    }
+
+    func testOfferSignInDeviceRejectionBeforeAppleShowsUpdateInBothLanguages() async throws {
+        let wire = try SessionWire(), apple = SessionApple(), kit = SessionStoreKit()
+        let session = try runtime(wire, SessionJournal(), apple: apple, storeKit: kit)
+        await wire.denyAppOnAccountPath("account/challenge")
+        await session.prepareForPurchase(.restore)
+        XCTAssertEqual(session.presentationPurchasePreparation(locale: Locale(identifier: "zh-Hant")),
+                       "服務無法驗證這部裝置上的 App。請檢查是否有可用更新，再試一次。")
+        XCTAssertEqual(session.presentationPurchasePreparation(locale: Locale(identifier: "en")),
+                       "The service couldn’t verify the app on this device. Check for an app update, then try again.")
+        let counts = await wire.counts()
+        XCTAssertEqual(counts["account/challenge"], 1)
+        XCTAssertNil(counts["account/confirm"])
+        XCTAssertEqual(apple.calls, 0)
+        XCTAssertEqual(kit.buys + kit.restores, 0)
+    }
+
+    func testExplicitRestoreContinuesPendingSignInAfterDeviceVerificationRecovers() async throws {
+        let wire = try SessionWire(), journal = SessionJournal(), apple = SessionApple(), kit = SessionStoreKit()
+        let session = try runtime(wire, journal, apple: apple, storeKit: kit)
+        await wire.denyAppOnAccountPath("account/confirm")
+        await session.prepareForPurchase(.restore)
+        XCTAssertEqual(session.presentationPurchasePreparation(locale: Locale(identifier: "zh-Hant")),
+                       "Apple 已回覆登入，服務仍無法驗證這部裝置上的 App。請檢查更新，再按「恢復購買」繼續。")
+        XCTAssertEqual(session.presentationPurchasePreparation(locale: Locale(identifier: "en")),
+                       "Apple responded to sign-in, but the service couldn’t verify the app on this device. Check for an app update, then tap Restore Purchases to continue.")
+        let original = await wire.counts()
+        XCTAssertEqual(apple.calls, 1)
+        XCTAssertEqual(kit.restores + kit.buys, 0)
+        await wire.denyAppOnAccountPath(nil)
+        let restarted = try runtime(wire, journal, apple: apple, storeKit: kit)
+        await restarted.prepareForPurchase(.restore)
+        let recovered = await wire.counts()
+        XCTAssertEqual(recovered["account/challenge"], original["account/challenge"])
+        XCTAssertEqual(recovered["account/confirm"], 2)
+        XCTAssertEqual(apple.calls, 1)
+        XCTAssertEqual(kit.restores, 1)
+        XCTAssertEqual(kit.finishes, 1)
+        XCTAssertEqual(kit.buys, 0)
+    }
+
+    func testPendingRestoreRequiresOriginalAppleAuthorization() async throws {
+        let wire = try SessionWire(), apple = SessionApple(), kit = SessionStoreKit()
+        let session = try runtime(wire, SessionJournal(), apple: apple, storeKit: kit)
+        await wire.denyAppOnAccountPath("account/confirm")
+        await session.prepareForPurchase(.restore)
+        await wire.denyAppOnAccountPath(nil)
+        apple.allowed = false
+        await session.prepareForPurchase(.restore)
+        let counts = await wire.counts()
+        XCTAssertEqual(counts["account/challenge"], 1)
+        XCTAssertEqual(counts["account/confirm"], 1)
+        XCTAssertNil(counts["purchase/context"])
+        XCTAssertEqual(apple.calls, 1)
+        XCTAssertEqual(kit.restores + kit.buys + kit.finishes, 0)
+    }
+
+    func testOfferPlanRecheckPreservesDeviceRejectionOnStatusAndRenewal() async throws {
+        for path in ["account/status", "account/renew"] {
+            let wire = try SessionWire(), journal = SessionJournal(), apple = SessionApple(), kit = SessionStoreKit()
+            await wire.useRenewableSession()
+            let signedIn = try runtime(wire, journal, apple: apple, storeKit: kit)
+            await signedIn.identity.signIn()
+            let clock = path == "account/renew" ? sessionTime + 850 : sessionTime
+            let session = try runtime(wire, journal, apple: apple, storeKit: kit, time: clock)
+            await wire.denyAppOnAccountPath(path)
+            do {
+                _ = try await session.personalBalance()
+                XCTFail("A rejected device cannot obtain plan access")
+            } catch LiteAppVerificationFailure.rejected {
+                let counts = await wire.counts()
+                XCTAssertEqual(counts[path], 1)
+                XCTAssertNil(counts["service/balance"])
+                XCTAssertNil(counts["purchase/context"])
+                XCTAssertEqual(apple.calls, 1)
+                XCTAssertEqual(kit.buys + kit.restores, 0)
+            }
+        }
     }
 
     func testExplicitRestoreFromSignedOutChecksOriginalAccountAndNeverBuys() async throws {

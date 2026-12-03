@@ -93,7 +93,7 @@ struct LiteSignedAccountTransport:LiteAuthenticatedTransport {
         let(data,response)=try await transport.send(r,installation:owner)
         guard try await installation()==owner,data.count<=20000,
               response.url==r.url else {throw LiteAccountFailure.unavailable}
-        if kind == "status", LiteAppVerificationFailure.matches(response, body: data) {
+        if ["challenge", "confirm", "renew", "status"].contains(kind), LiteAppVerificationFailure.matches(response, body: data) {
             throw LiteAppVerificationFailure.rejected
         }
         if kind=="confirm",response.statusCode==202 {
@@ -234,6 +234,8 @@ struct LiteOwnerReviewReference: Encodable, Equatable {
 
 /// Candidate only: injection and a protected journal required; not a production tab.
 @MainActor final class LiteAccountIdentityStore:ObservableObject,LiteDeletionIdentity {
+    static let appVerificationHint = "服務無法驗證這部裝置上的 App。請檢查是否有可用更新，再試一次。"
+    static let pendingSignInVerificationHint = "Apple 已回覆登入，服務仍無法驗證這部裝置上的 App。請檢查更新，再核對未完成登入。"
     @Published private(set) var message="服務帳號登入與研究同意分開處理。"
     @Published private(set) var busy=false
     let service:any LiteAccountIdentityService,provider:any LiteAppleIdentityProvider,journal:any LiteServiceJournal
@@ -333,7 +335,11 @@ struct LiteOwnerReviewReference: Encodable, Equatable {
     }
     func activeServiceContext() async throws -> LiteDeletionContext {
         let start = generation
-        guard await canUseService() else{throw LiteAccountFailure.unavailable}
+        switch await serviceAdmission() {
+        case .allowed: break
+        case .denied: throw LiteAccountFailure.unavailable
+        case .appVerificationRejected: throw LiteAppVerificationFailure.rejected
+        }
         let owner=try await service.installation();let(_,r)=try await read(owner)
         guard generation == start, let r,r.phase=="active",let account=r.session?.account_sha256 else{throw LiteAccountFailure.invalid}
         return LiteDeletionContext(origin:service.origin.absoluteString,installation:owner,account:account)
@@ -419,6 +425,12 @@ struct LiteOwnerReviewReference: Encodable, Equatable {
         let started=generation
         let session:LiteAccountSession
         do {session=try await service.confirm(record.challenge,credential:credential)}
+        catch LiteAppVerificationFailure.rejected {
+            guard generation == started, try await !hasDeletionIntent(owner),
+                  try await journal.load(key(owner)) == old, generation == started else { throw LiteAccountFailure.conflict }
+            message = Self.pendingSignInVerificationHint
+            return
+        }
         catch LiteAccountFailure.ownerReviewRequired {
             guard generation==started,try await !hasDeletionIntent(owner) else{throw LiteAccountFailure.conflict}
             var next=record;next.phase="owner_review";next.credential=nil;next.session=nil
@@ -444,17 +456,33 @@ struct LiteOwnerReviewReference: Encodable, Equatable {
         guard generation==started else{throw LiteAccountFailure.conflict};blocked=false
         message="服務帳號已確認；原紀錄、研究同意及今日已用次數不變。"
     }
-    func signIn()async {
+    func signIn(resumeConfirmationForRestore: Bool = false) async {
         guard !busy else{return};busy=true;defer{busy=false}
         generation+=1;let started=generation;blocked=true
         do {
             let owner=try await service.installation();let(old,previous)=try await read(owner)
             guard try await !hasDeletionIntent(owner),previous?.phase != "deleting" else{message="刪帳要求處理中；請核對原刪帳進度，不能重新開啟登入。";return}
             guard generation==started else{throw LiteAccountFailure.conflict}
+            if resumeConfirmationForRestore, let old, let previous, previous.phase == "confirm",
+               previous.challenge.expires_at > Int(now().timeIntervalSince1970), let credential = previous.credential {
+                let authorized = try await provider.authorized(user: credential.user)
+                guard try await service.installation() == owner, try await journal.load(key(owner)) == old,
+                      try await !hasDeletionIntent(owner), generation == started else { throw LiteAccountFailure.conflict }
+                guard !Task.isCancelled else { return }
+                guard authorized, previous.challenge.expires_at > Int(now().timeIntervalSince1970) else {
+                    message = "請重新登入原服務帳號，再按「恢復購買」。"
+                    return
+                }
+                try await confirm(owner, old, previous)
+                return
+            }
             guard (previous?.phase != "confirm" || (previous?.challenge.expires_at ?? 0)<=Int(now().timeIntervalSince1970)),previous?.phase != "logout",previous?.phase != "renew" else{message="上次登入或登出尚未確認，請先按重試；不用重新購買。";return}
             let c: LiteAccountChallenge
             do {
                 c = try await service.challenge(operation: UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased())
+            } catch LiteAppVerificationFailure.rejected {
+                if generation == started { message = Self.appVerificationHint }
+                return
             } catch where (error as? LiteAccountFailure) == .unavailable || error is URLError {
                 message = "目前無法連上訂閱服務。請稍後再試。"
                 return
@@ -470,7 +498,10 @@ struct LiteOwnerReviewReference: Encodable, Equatable {
             guard generation==started else{throw LiteAccountFailure.conflict}
             r.credential=credential;r.phase="confirm";saved=try await save(owner,saved,r)
             try await confirm(owner,saved,r)
-        } catch {message=(error as? LiteAccountFailure) == .cancelled ? "已取消登入；原紀錄與研究同意不變。":"登入尚未確認，請保留原紀錄並重試；未移轉帳號或增加額度。"}
+        } catch {
+            guard generation == started else { return }
+            message=(error as? LiteAccountFailure) == .cancelled ? "已取消登入；原紀錄與研究同意不變。":"登入尚未確認，請保留原紀錄並重試；未移轉帳號或增加額度。"
+        }
     }
     func retry()async {
         guard !busy else{return};busy=true;defer{busy=false}
@@ -497,7 +528,7 @@ struct LiteOwnerReviewReference: Encodable, Equatable {
             else{message="目前沒有待確認的登入操作。"}
         } catch {
             guard generation == started else { return }
-            message="帳號核對尚未完成，請稍後重試；本機紀錄仍保留。"
+            message = error is LiteAppVerificationFailure ? Self.appVerificationHint : "帳號核對尚未完成，請稍後重試；本機紀錄仍保留。"
         }
     }
     private func finishLogout(_ owner:String,_ old:Data,_ r:LiteAccountCheckpoint)async throws {
@@ -527,6 +558,11 @@ struct LiteOwnerReviewReference: Encodable, Equatable {
         let started=generation
         let session:LiteAccountSession
         do{session=try await service.renew(record.challenge,operation:operation,generation:n)}
+        catch LiteAppVerificationFailure.rejected {
+            guard try await service.installation() == owner, try await journal.load(key(owner)) == old,
+                  try await !hasDeletionIntent(owner), generation == started else { throw LiteAccountFailure.conflict }
+            throw LiteAppVerificationFailure.rejected
+        }
         catch LiteAccountFailure.grantRecoveryRequired {
             guard generation==started else{throw LiteAccountFailure.conflict}
             var next=record;next.phase="reauthenticate";next.credential=nil;next.session=nil
@@ -584,6 +620,8 @@ struct LiteOwnerReviewReference: Encodable, Equatable {
             let deletionPending=try await hasDeletionIntent(owner)
             guard !blocked, generation == started, currentOwner == owner, saved == old, !deletionPending else { return .denied }
             return admission
+        } catch LiteAppVerificationFailure.rejected {
+            return !blocked && generation == started ? .appVerificationRejected : .denied
         } catch {return .denied}
     }
 }

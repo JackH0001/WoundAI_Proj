@@ -391,7 +391,7 @@ struct LiteSandboxSignedTransport: LiteAuthenticatedTransport {
     // Both entry points use the same installation and identity checks. A pending
     // registration is resumed only through its dedicated, user-initiated action.
     private func authenticateForTap(resumePending: Bool = false, allowFreshRegistration: Bool = true,
-                                    willSignIn: () -> Void) async -> SignInPreparation {
+                                    restoring: Bool = false, willSignIn: () -> Void) async -> SignInPreparation {
         let started = identity.generation
         await checkExistingRegistration()
         guard !Task.isCancelled, started == identity.generation, !identity.busy else { return .changed }
@@ -414,7 +414,7 @@ struct LiteSandboxSignedTransport: LiteAuthenticatedTransport {
             guard !Task.isCancelled, started == identity.generation, !identity.busy else { return .changed }
             willSignIn()
             expectedGeneration = started + 1
-            await identity.signIn()
+            await identity.signIn(resumeConfirmationForRestore: restoring)
         }
         let access = await identity.localPurchaseAccess()
         guard identity.generation == expectedGeneration else { return .changed }
@@ -473,7 +473,7 @@ struct LiteSandboxSignedTransport: LiteAuthenticatedTransport {
         let restoring = action == .restore || action == .resumeRegistrationAndRestore
         let resuming = action == .resumeRegistrationAndSignIn || action == .resumeRegistrationAndRestore
         purchasePreparationMessage = "正在確認裝置登記…"
-        let result = await authenticateForTap(resumePending: resuming) {
+        let result = await authenticateForTap(resumePending: resuming, restoring: restoring) {
             purchasePreparationMessage = "請完成 Apple 登入，以確認服務帳號。"
         }
         switch result {
@@ -496,7 +496,10 @@ struct LiteSandboxSignedTransport: LiteAuthenticatedTransport {
         case .unavailable:
             purchasePreparationMessage = "目前無法連上訂閱服務。請稍後再試。"
         case .unconfirmed:
-            if identity.message == "目前無法連上訂閱服務。請稍後再試。" {
+            if restoring, identity.message == LiteAccountIdentityStore.pendingSignInVerificationHint {
+                purchasePreparationMessage = "Apple 已回覆登入，服務仍無法驗證這部裝置上的 App。請檢查更新，再按「恢復購買」繼續。"
+            } else if [LiteAccountIdentityStore.appVerificationHint, LiteAccountIdentityStore.pendingSignInVerificationHint,
+                       "目前無法連上訂閱服務。請稍後再試。"].contains(identity.message) {
                 purchasePreparationMessage = identity.message
             } else {
                 let detail = LiteServiceCopy.Message(pieces: [.init(identity.message), .init(" 尚未付款，也未開啟 Apple 購買。")])
