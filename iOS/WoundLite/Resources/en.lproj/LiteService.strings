@@ -250,3 +250,10 @@
 "原 Apple 授權屆時已到期，請重新登入。" = "Your Apple authorization will have expired. Then sign in again.";
 "登入服務忙碌，請等約 %@ 分鐘。" = "The sign-in service is busy. Wait about %@ minutes.";
 "登入服務忙碌，請等 %@ 小時。" = "The sign-in service is busy. Wait %@ hours.";
+"訂閱服務忙碌，請等 1 秒。" = "The subscription service is busy. Wait 1 second.";
+"訂閱服務忙碌，請等 %@ 秒。" = "The subscription service is busy. Wait %@ seconds.";
+"訂閱服務忙碌，請等約 %@ 分鐘。" = "The subscription service is busy. Wait about %@ minutes.";
+"再按「訂閱」確認月費。" = "Tap Subscribe again to confirm the monthly price.";
+"再用原服務帳號按「恢復購買」。" = "Tap Restore Purchases again using the original service account.";
+"再按「核對未完成購買」接續原交易。" = "Tap Check pending purchase to continue with the original transaction.";
+"訂閱服務忙碌，請等 %@ 小時。" = "The subscription service is busy. Wait %@ hours.";

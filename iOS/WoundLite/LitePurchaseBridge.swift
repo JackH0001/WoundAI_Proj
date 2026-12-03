@@ -116,6 +116,7 @@ struct LiteSignedPurchaseTransport: LiteAuthenticatedTransport {
               response.url?.query == nil, response.url?.fragment == nil, response.url?.user == nil,
               response.url?.password == nil else { throw LitePurchaseFailure.unavailable }
         if LiteAppVerificationFailure.matches(response, body: data) { throw LiteAppVerificationFailure.rejected }
+        if let wait = LiteServiceBudgetWait(response: response, data: data) { throw wait }
         if response.statusCode == 503, response.mimeType == "application/json",
            let problem = try? JSONDecoder().decode(ServiceOutage.self, from: data),
            problem.error == "lite_purchase_unconfirmed", problem.keep_local {
@@ -190,13 +191,43 @@ extension LitePurchaseProvider {
     private enum Feedback {
         case general(String)
         case account(LiteNativeSession.PurchaseAccount, String)
+        case wait(LiteNativeSession.PurchaseAccount?, BudgetHold)
         case restoreSignInAgain
+    }
+    /// One scoped retry deadline. It carries no entitlement, purchase acknowledgment or grant.
+    private struct BudgetHold: Codable {
+        enum Action: String, Codable { case buy, restore, unfinished }
+        let action: Action
+        let received: Date
+        let seconds: Int
+        var deadline: Date { received.addingTimeInterval(Double(seconds)) }
+
+        func text(at date: Date, locale: Locale) -> String {
+            let left = Int(ceil(max(0, min(deadline.timeIntervalSince(date), Double(seconds)))))
+            var parts: [LiteServiceCopy.Piece] = []
+            if left == 1 {
+                parts.append(.init("訂閱服務忙碌，請等 1 秒。"))
+            } else if left >= 7_200 && left % 3_600 == 0 {
+                parts.append(.init("訂閱服務忙碌，請等 %@ 小時。", [String(left / 3_600)]))
+            } else if left >= 120 {
+                parts.append(.init("訂閱服務忙碌，請等約 %@ 分鐘。", [String((left + 59) / 60)]))
+            } else if left > 0 {
+                parts.append(.init("訂閱服務忙碌，請等 %@ 秒。", [String(left)]))
+            }
+            switch action {
+            case .buy: parts.append(.init("再按「訂閱」確認月費。"))
+            case .restore: parts.append(.init("再用原服務帳號按「恢復購買」。"))
+            case .unfinished: parts.append(.init("再按「核對未完成購買」接續原交易。"))
+            }
+            return LiteServiceCopy.Message(pieces: parts).render(locale: locale)
+        }
     }
     @Published private var feedback = Feedback.general("")
     private(set) var message: String {
         get {
             switch feedback {
             case .general(let text), .account(_, let text): return text
+            case .wait(_, let hold): return hold.text(at: now(), locale: Locale(identifier: "zh-Hant"))
             case .restoreSignInAgain: return "請重新登入原服務帳號，再按「恢復購買」。"
             }
         }
@@ -204,7 +235,18 @@ extension LitePurchaseProvider {
     }
     func message(for account: LiteNativeSession.PurchaseAccount) -> String? {
         if case .account(let owner, _) = feedback, owner != account { return nil }
+        if case .wait(let owner?, _) = feedback, owner != account { return nil }
         return message.isEmpty ? nil : message
+    }
+    func presentedMessage(for account: LiteNativeSession.PurchaseAccount, at date: Date, locale: Locale) -> String? {
+        guard let source = message(for: account) else { return nil }
+        if case .wait(_, let hold) = feedback { return hold.text(at: date, locale: locale) }
+        return LiteServiceCopy.text(source, locale: locale)
+    }
+    func budgetDeadline(for account: LiteNativeSession.PurchaseAccount) -> Date? {
+        guard case .wait(let owner, let hold) = feedback, owner == nil || owner == account,
+              hold.deadline > now() else { return nil }
+        return hold.deadline
     }
     var restoreSignInHint: String? {
         if case .restoreSignInAgain = feedback { return message }
@@ -277,6 +319,51 @@ extension LitePurchaseProvider {
         }
         return (data, record)
     }
+    private func budgetKey(installation: String, token: String) -> String {
+        id(["purchase-budget", service.origin.absoluteString, installation, token].joined(separator: "\0"))
+    }
+
+    private func remember(_ wait: LiteServiceBudgetWait, for account: LiteNativeSession.PurchaseAccount?, action: BudgetHold.Action) async {
+        let hold = BudgetHold(action: action, received: now(), seconds: wait.seconds)
+        guard let account else { feedback = .wait(nil, hold); return }
+        guard accountGeneration() == account.generation else { return }
+        feedback = .wait(account, hold)
+        do {
+            let installation = try await service.installation()
+            try checkAccount(account.generation)
+            let key = budgetKey(installation: installation, token: account.token)
+            let old = try await journal.load(key)
+            if let old, let prior = try? JSONDecoder().decode(BudgetHold.self, from: old),
+               (1...86_400).contains(prior.seconds), prior.deadline > hold.deadline,
+               prior.deadline.timeIntervalSince(now()) <= 86_400 {
+                if accountGeneration() == account.generation { feedback = .wait(account, prior) }
+                return
+            }
+            try await journal.replace(key, expected: old, with: JSONEncoder().encode(hold))
+        } catch {
+            // Keep the in-memory deadline. The service still enforces its own limit.
+        }
+    }
+
+    private func waiting(for account: LiteNativeSession.PurchaseAccount?) async -> Bool {
+        if case .wait(let owner, let held) = feedback, (owner == nil || owner == account),
+           held.deadline > now() { return true }
+        guard let account else { return false }
+        do {
+            let installation = try await service.installation()
+            let key = budgetKey(installation: installation, token: account.token)
+            guard let raw = try await journal.load(key),
+                  accountGeneration() == account.generation else { return false }
+            let saved = try JSONDecoder().decode(BudgetHold.self, from: raw)
+            guard (1...86_400).contains(saved.seconds), saved.deadline > now(),
+                  saved.deadline.timeIntervalSince(now()) <= 86_400 else { return false }
+            feedback = .wait(account, saved)
+            return true
+        } catch {
+            // A display-only hold cannot replace the normal service and StoreKit checks.
+            return false
+        }
+    }
     private func save(_ key:String,_ old:Data?,_ record:LitePurchaseCheckpoint) async throws -> Data {
         try record.validate();let data=try JSONEncoder().encode(record)
         try await journal.replace(key,expected:old,with:data);return data
@@ -294,6 +381,17 @@ extension LitePurchaseProvider {
         return c
     }
     private func process(_ event:LitePurchaseEvent,using supplied:LitePurchaseContext?=nil, generation: Int) async throws {
+        let account = LiteNativeSession.PurchaseAccount(generation: generation, token: event.token)
+        if await waiting(for: account) { return }
+        do {
+            try await processTransaction(event, using: supplied, generation: generation)
+        } catch let wait as LiteServiceBudgetWait {
+            let finished = provider.finishedEntitlementDeadline(for: event).map { now() < $0 } == true
+            await remember(wait, for: account, action: finished ? .restore : .unfinished)
+            throw wait
+        }
+    }
+    private func processTransaction(_ event:LitePurchaseEvent,using supplied:LitePurchaseContext?, generation: Int) async throws {
         try checkAccount(generation)
         let owner=try await service.installation()
         // A saved acknowledgment is scoped to the original service account.
@@ -358,6 +456,7 @@ extension LitePurchaseProvider {
     }
     private func failed(_ e:Error, recoveryMessage: String = "購買關聯尚未確認，原紀錄與交易保留。請按「核對未完成購買」，不要重複購買。",
                         account: LiteNativeSession.PurchaseAccount? = nil) {
+        if e is LiteServiceBudgetWait { return }
         if e is LiteAppVerificationFailure {
             deviceRejected(for: account, hasTransaction: true)
             return
@@ -386,7 +485,7 @@ extension LitePurchaseProvider {
             for event in events {
                 do {
                     try await process(event, using: context, generation: generation)
-                } catch let error where (error as? LitePurchaseFailure) == .associationServiceUnavailable || error is LiteAppVerificationFailure {
+                } catch let error where (error as? LitePurchaseFailure) == .associationServiceUnavailable || error is LiteAppVerificationFailure || error is LiteServiceBudgetWait {
                     if !Task.isCancelled, accountGeneration() == generation, revocationRevision == snapshotRevision,
                        context.isCurrent(at: now()),
                        let deadline = provider.finishedEntitlementDeadline(for: event), now() < deadline {
@@ -494,6 +593,7 @@ extension LitePurchaseProvider {
         let generation = account?.generation ?? accountGeneration()
         activity = .purchasing
         defer { activity = nil }
+        if await waiting(for: account) { return }
         do {
             try checkAccount(generation)
             let current = try await provider.monthlyOffer()
@@ -521,6 +621,14 @@ extension LitePurchaseProvider {
         let c: LitePurchaseContext
         do { c = try await context(for: account, generation: generation) }
         catch LitePurchaseFailure.accountChanged { failed(LitePurchaseFailure.accountChanged); return }
+        catch let wait as LiteServiceBudgetWait {
+            let existing = known.first { $0.token == account?.token }
+            let action: BudgetHold.Action = existing.map {
+                provider.finishedEntitlementDeadline(for: $0).map { now() < $0 } == true ? .restore : .unfinished
+            } ?? .buy
+            await remember(wait, for: account, action: action)
+            return
+        }
         catch LiteAppVerificationFailure.rejected { deviceRejected(for: account, hasTransaction: false); return }
         catch LitePurchaseFailure.contextServiceUnavailable {
             message = "訂閱服務暫時無法使用。這次未開啟 Apple 付款，請稍後回到方案頁查看。"
@@ -557,9 +665,10 @@ extension LitePurchaseProvider {
     func restore(for account: LiteNativeSession.PurchaseAccount? = nil,
                  currentAccount: (() async -> LiteNativeSession.PurchaseAccount?)? = nil) async {
         guard !busy else { return }
-        message = ""
         activity = .restoring
         defer { activity = nil }
+        if await waiting(for: account) { return }
+        message = ""
         await restoreTransactions(for: account)
         guard !Task.isCancelled, let account else { return }
         let result = message
@@ -571,6 +680,7 @@ extension LitePurchaseProvider {
                 return
             }
         }
+        if case .wait = feedback { return }
         feedback = .account(account, result)
     }
 
@@ -578,6 +688,10 @@ extension LitePurchaseProvider {
         let generation = account?.generation ?? accountGeneration()
         let c: LitePurchaseContext
         do { c = try await context(for: account, generation: generation) }
+        catch let wait as LiteServiceBudgetWait {
+            await remember(wait, for: account, action: .restore)
+            return
+        }
         catch LitePurchaseFailure.accountChanged { failed(LitePurchaseFailure.accountChanged); return }
         catch LiteAppVerificationFailure.rejected { deviceRejected(for: account, hasTransaction: false); return }
         catch LitePurchaseFailure.contextServiceUnavailable {
@@ -635,12 +749,18 @@ extension LitePurchaseProvider {
         }
         await reconcileKnown(events, using: c, generation: generation, snapshotRevision: snapshotRevision)
     }
-    func reconcile(reportEmpty: Bool = true, accountToken: String? = nil) async {
+    func reconcile(reportEmpty: Bool = true, accountToken: String? = nil,
+                   for account: LiteNativeSession.PurchaseAccount? = nil) async {
         guard !busy else { return }
         if reportEmpty { clearRestoreSignInHint() }
         activity = reportEmpty ? .checkingTransactions : .observingTransactions
         defer { activity = nil }
         let generation = accountGeneration()
+        var requested = account ?? accountToken.map { .init(generation: generation, token: $0) }
+        if requested == nil, case .wait(let owner, _) = feedback, owner?.generation == generation {
+            requested = owner
+        }
+        if await waiting(for: requested) { return }
         var eventAccount: LiteNativeSession.PurchaseAccount?
         do {
             let events = try await provider.unfinished()

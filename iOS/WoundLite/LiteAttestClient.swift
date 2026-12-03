@@ -39,7 +39,7 @@ enum LiteAttestFailure: Error, Equatable {
     }
 }
 
-/// The personal service may exhaust its minute or daily admission budget before Apple sign-in.
+/// The personal service may exhaust its minute or daily admission budget during registration, sign-in, or purchase.
 struct LiteServiceBudgetWait: Error {
     let seconds: Int
 
@@ -368,7 +368,10 @@ actor LiteAttestClient {
         let capacity: CapacityHandling
         if method == "POST" && LiteSignedServiceTransport.recognizes(url) {
             capacity = .recognition
-        } else if method == "POST" && ["/api/v1/lite/account/challenge", "/api/v1/lite/account/confirm"].contains(url.path) {
+        } else if method == "POST" && [
+            "/api/v1/lite/account/challenge", "/api/v1/lite/account/confirm",
+            "/api/v1/lite/purchase/context", "/api/v1/lite/purchase/confirm"
+        ].contains(url.path) {
             capacity = .personalAccount
         } else {
             capacity = .standard

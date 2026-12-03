@@ -165,8 +165,14 @@ struct LiteNativePurchaseView: View {
                     }
                     if let progress = store.activity?.progress {
                         ProgressView(copy(progress)).accessibilityIdentifier("lite.offer.transactionProgress")
-                    } else if !session.preparingAccount, let message = store.message(for: account) {
-                        Text(copy(message)).font(.footnote).accessibilityIdentifier("nativePurchaseStatus")
+                    } else if !session.preparingAccount, let end = store.budgetDeadline(for: account) {
+                        TimelineView(.explicit([Date(), end])) { clock in
+                            if let message = store.presentedMessage(for: account, at: clock.date, locale: locale) {
+                                Text(message).font(.footnote).accessibilityIdentifier("nativePurchaseStatus")
+                            }
+                        }
+                    } else if !session.preparingAccount, let message = store.presentedMessage(for: account, at: Date(), locale: locale) {
+                        Text(message).font(.footnote).accessibilityIdentifier("nativePurchaseStatus")
                     }
                 } else {
                     if LiteNativeBuild.showsOwnerReview && session.registration == .required {
@@ -219,8 +225,8 @@ struct LiteNativePurchaseView: View {
                         else { await session.prepareForPurchase(resumePending ? .resumeRegistrationAndRestore : .restore) }
                     }
                 }.disabled(busy).accessibilityIdentifier("lite.offer.restore")
-                if session.purchaseObservationAccount != nil {
-                    Button(copy("核對未完成購買")) { Task { await store.reconcile() } }.disabled(busy)
+                if let account {
+                    Button(copy("核對未完成購買")) { Task { await store.reconcile(for: account) } }.disabled(busy)
                 }
                 LiteAppleSubscriptionLink()
             }

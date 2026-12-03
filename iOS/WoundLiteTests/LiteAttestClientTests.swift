@@ -175,9 +175,9 @@ actor AttestHTTPDouble: LiteAttestTransport {
         self.wrongAudience = wrongAudience; self.expire = expire; self.delay = delay; businessStatus = status
     }
     func snapshot() -> ([Data], [URLRequest], Int, Int, Data) { (registrations, business, challenges, peak, lastNonce) }
-    private var nextLimit: (path: String, header: Int, body: Int)?
-    func limitNextRequest(to suffix: String, header: Int = 22, body: Int = 3701) {
-        nextLimit = (suffix, header, body)
+    private var nextLimit: (path: String, header: Int, body: Int, code: String)?
+    func limitNextRequest(to suffix: String, header: Int = 22, body: Int = 3701, code: String = "lite_service_budget") {
+        nextLimit = (suffix, header, body, code)
     }
     private var interruption: (String, URLError)?
     func interrupt(_ suffix: String, with error: URLError) { interruption = (suffix,error) }
@@ -185,7 +185,7 @@ actor AttestHTTPDouble: LiteAttestTransport {
         let url = request.url!
         if let limit = nextLimit, url.path.hasSuffix(limit.path) {
             nextLimit = nil
-            let data = try JSONSerialization.data(withJSONObject: ["error": "lite_service_budget", "retry_after": limit.body])
+            let data = try JSONSerialization.data(withJSONObject: ["error": limit.code, "retry_after": limit.body])
             let response = HTTPURLResponse(url: url, statusCode: 429, httpVersion: nil,
                                            headerFields: ["Retry-After": String(limit.header)])!
             return (data, response)
@@ -322,6 +322,64 @@ final class LiteAttestClientTests: XCTestCase {
         } catch is ResearchCapacityWait {}
         let counts = await device.counts(), transcript = await http.snapshot()
         XCTAssertEqual(counts.2, 0); XCTAssertTrue(transcript.1.isEmpty)
+    }
+
+    func testPurchaseChallengeServiceBudgetStopsBeforeSigningOrPostingContextAndConfirmation() async throws {
+        let http = AttestHTTPDouble(), device = AttestDeviceDouble()
+        let c = try client(device, AttestMemory(), http)
+        let owner = try await c.registeredInstallation()
+        let purchase = LiteSignedPurchaseTransport(client: c, allowService: { true })
+        let operation = String(repeating: "b", count: 32)
+        var requests: [URLRequest] = []
+        for action in ["context", "confirm"] {
+            var fields = ["anon_id": owner, "operation": operation]
+            if action == "confirm" { fields["signed_transaction"] = "synthetic-event" }
+            let body = try JSONEncoder().encode(fields)
+            var r = request("/api/v1/lite/purchase/" + action, body: body)
+            r.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            requests.append(r)
+            await http.limitNextRequest(to: "/attest/challenge", header: 20, body: 20)
+            do {
+                _ = try await purchase.send(r, installation: owner)
+                XCTFail("Unexpected successful " + action)
+            } catch {
+                XCTAssertEqual((error as? LiteServiceBudgetWait)?.seconds, 20, action)
+            }
+        }
+        let initial = await http.snapshot(), stopped = await device.counts()
+        XCTAssertTrue(initial.1.isEmpty)
+        XCTAssertEqual(stopped.2, 0)
+        for r in requests {
+            let (_, reply) = try await purchase.send(r, installation: owner)
+            XCTAssertEqual(reply.statusCode, 200)
+        }
+        let final = await http.snapshot(), resumed = await device.counts()
+        XCTAssertEqual(final.1.map(\.url), requests.map(\.url))
+        XCTAssertEqual(final.1.map(\.httpBody), requests.map(\.httpBody))
+        XCTAssertEqual(resumed.2, 2)
+    }
+
+    func testOtherPurchaseChallengeLimitsAndRoutesKeepGenericErrors() async throws {
+        let http = AttestHTTPDouble(), device = AttestDeviceDouble()
+        let c = try client(device, AttestMemory(), http)
+        let owner = try await c.registeredInstallation()
+        for (method, path, code) in [
+            ("POST", "/api/v1/lite/purchase/context", "lite_challenge_limit"),
+            ("POST", "/api/v1/lite/purchase/confirm", "lite_challenge_limit"),
+            ("GET", "/api/v1/lite/purchase/context", "lite_service_budget"),
+            ("POST", "/api/v1/lite/purchase/confirmation", "lite_service_budget"),
+            ("POST", "/api/v1/lite/account/status", "lite_service_budget"),
+            ("POST", "/api/v1/lite/research/capture", "lite_service_budget"),
+        ] {
+            var r = request(path)
+            r.httpMethod = method
+            await http.limitNextRequest(to: "/attest/challenge", header: 20, body: 20, code: code)
+            do { _ = try await c.send(r, installation: owner, requestID: UUID()) { true }; XCTFail(path) }
+            catch { XCTAssertTrue(error is ResearchCapacityWait, method + " " + path) }
+        }
+        let calls = await http.snapshot(), counts = await device.counts()
+        XCTAssertTrue(calls.1.isEmpty)
+        XCTAssertEqual(counts.2, 0)
     }
 
     func testOnlyFinalSignedConfirmationSuppliesMissingURLOnConnectionLoss() async throws {
