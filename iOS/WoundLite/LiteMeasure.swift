@@ -751,10 +751,12 @@ final class LiteMeasureVM: ObservableObject {
         }
     }
 
-    func beginManualEditing() {
+    func beginManualEditing(insteadOf offered: LiteContourTargets? = nil) {
         guard manualEditor == nil, canEditOutline, let image else { return }
+        if let offered, availableTargets != offered { return }
+        let initial = offered != nil && !hasManualContour ? [] : polys
         manualSaveProblem = nil
-        manualEditor = ManualEditor(image: image, polygons: polys, generation: gen, draftID: draft?.id, revision: draft?.revision)
+        manualEditor = ManualEditor(image: image, polygons: initial, generation: gen, draftID: draft?.id, revision: draft?.revision)
     }
 
     private func matchesManualEditor(_ editor: ManualEditor) -> Bool {
@@ -1004,6 +1006,7 @@ struct LiteMeasureView: View {
     }
     @Environment(\.scenePhase) private var scenePhase
     @State private var confirmServiceReplacement = false
+    @State private var manualAfterTargetPicker: LiteContourTargets?
     @State private var discardCaptureID: String?
     @State private var elapsedQuotaRetryAt: TimeInterval?
     @State private var showCamera = false
@@ -1112,11 +1115,18 @@ struct LiteMeasureView: View {
                 measureVisible = true
                 if vm.image == nil { selectLastWound() }
             }
-            .sheet(item: $vm.presentedTargets) { targets in
+            .sheet(item: $vm.presentedTargets, onDismiss: {
+                guard let offered = manualAfterTargetPicker else { return }
+                manualAfterTargetPicker = nil
+                vm.beginManualEditing(insteadOf: offered)
+            }) { targets in
                 if let image = vm.image, targets == vm.availableTargets {
                     LiteContourTargetPicker(image: image, targets: targets,
                                             original: vm.hasManualContour ? [] : vm.polys,
-                                            busy: vm.busy) { index in
+                                            busy: vm.busy, drawManually: {
+                        manualAfterTargetPicker = targets
+                        vm.presentedTargets = nil
+                    }) { index in
                         await vm.confirmNativeTarget(index, from: targets)
                     }
                 }
@@ -1605,11 +1615,13 @@ private struct LiteContourTargetPicker: View {
     let image: UIImage
     let targets: LiteContourTargets
     let busy: Bool
+    let drawManually: () -> Void
     let apply: (Int) async -> Void
     @State private var selected: Int?
     init(image: UIImage, targets: LiteContourTargets, original: [[[Int]]], busy: Bool,
-         apply: @escaping (Int) async -> Void) {
-        self.image = image; self.targets = targets; self.busy = busy; self.apply = apply
+         drawManually: @escaping () -> Void, apply: @escaping (Int) async -> Void) {
+        self.image = image; self.targets = targets; self.busy = busy
+        self.drawManually = drawManually; self.apply = apply
         _selected = State(initialValue: original.count == 1 ? targets.polygons.firstIndex(of: original[0]) : nil)
     }
 
@@ -1674,6 +1686,9 @@ private struct LiteContourTargetPicker: View {
                         if let selected { Task { await apply(selected) } }
                     }.buttonStyle(.borderedProminent).disabled(selected == nil || busy)
                         .accessibilityIdentifier("lite.capture.confirmTarget")
+                    Button(copy.text("都不符合，改用手動圈選"), action: drawManually)
+                        .buttonStyle(.bordered)
+                        .accessibilityIdentifier("lite.capture.drawInstead")
                 }.padding()
             }
             .disabled(busy)

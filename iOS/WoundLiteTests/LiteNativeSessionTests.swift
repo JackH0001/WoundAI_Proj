@@ -1574,6 +1574,58 @@ extension LiteNativeSessionTests {
         let counts = await wire.counts(); XCTAssertEqual(counts["service/run"], 1)
     }
 
+    func testDrawingInsteadOfSuggestedTargetsKeepsThePhotoAndOperation() async throws {
+        let path = captureFiles(); defer { try? FileManager.default.removeItem(at: path) }
+        let shapes = [[[4,4],[4,26],[26,26]], [[30,30],[30,54],[54,54]]]
+        let files = LiteCaptureDraftStore(directory: path), wire = try SessionWire(contours: shapes)
+        let session = try runtime(wire, SessionJournal(), captures: files)
+        await session.identity.signIn()
+        let store = LiteStore(fileURL: path.appendingPathComponent("index.json"))
+        let draft = try await captureFixture(wire, in: files)
+        let vm = LiteMeasureVM(native: session)
+        await vm.restoreDraft(draft.id, in: store)
+        await vm.recognizeNative()
+        let first = try XCTUnwrap(vm.availableTargets), receipt = try XCTUnwrap(vm.serviceResult)
+        let requests = await wire.counts()
+        XCTAssertEqual(requests["service/run"], 1)
+        await vm.confirmNativeTarget(0, from: first)
+        let offered = try XCTUnwrap(vm.availableTargets), chosen = try await files.load(draft.id)
+        XCTAssertEqual(chosen.polygons, [shapes[0]])
+
+        vm.beginManualEditing(insteadOf: first)
+        XCTAssertNil(vm.manualEditor, "A stale presentation cannot open the canvas")
+        vm.beginManualEditing(insteadOf: offered)
+        XCTAssertTrue(try XCTUnwrap(vm.manualEditor).polygons.isEmpty)
+        vm.manualEditor = nil
+        let afterCancel = try await files.load(draft.id)
+        XCTAssertEqual(afterCancel, chosen)
+
+        vm.beginManualEditing(insteadOf: offered)
+        let editor = try XCTUnwrap(vm.manualEditor)
+        let drawing = [[[9,9],[12,50],[58,51],[53,10]]]
+        let saved = await vm.applyManual(drawing, correctionIoU: 0, editor: editor)
+        XCTAssertTrue(saved)
+        vm.manualEditor = nil
+        let edited = try await files.load(draft.id)
+        XCTAssertEqual(edited.jpeg, draft.jpeg); XCTAssertEqual(edited.encodedDepth, draft.encodedDepth)
+        XCTAssertTrue(edited.manuallyEdited); XCTAssertEqual(edited.polygons, drawing)
+        let reopened = LiteMeasureVM(native: session)
+        await reopened.restoreDraft(draft.id, in: store)
+        XCTAssertEqual(reopened.polys, drawing); XCTAssertEqual(reopened.serviceResult, receipt)
+        await reopened.replaceWithNativeResult()
+        let retry = try XCTUnwrap(reopened.presentedTargets)
+        reopened.presentedTargets = nil
+        reopened.beginManualEditing(insteadOf: retry)
+        XCTAssertEqual(try XCTUnwrap(reopened.manualEditor).polygons, drawing)
+        reopened.manualEditor = nil
+        let other = try await files.create(jpeg: draft.jpeg, depth: draft.depth(), id: UUID(), now: Date())
+        await reopened.restoreDraft(other.id, in: store)
+        reopened.beginManualEditing(insteadOf: retry)
+        XCTAssertNil(reopened.manualEditor)
+        let finalRequests = await wire.counts()
+        XCTAssertEqual(finalRequests, requests)
+    }
+
     func testTargetSelectionReadsBackLostWriteAndRefusesConcurrentDraftEdit() async throws {
         let path = captureFiles(); defer { try? FileManager.default.removeItem(at: path) }
         let contours = [[[4,4],[4,26],[26,26],[26,4]], [[30,30],[30,54],[54,54],[54,30]]]
