@@ -19,12 +19,12 @@ final class LitePrivacyResourceTests: XCTestCase {
         let url = try XCTUnwrap(Bundle.main.url(forResource: "woundlite", withExtension: "html"))
         let html = try String(contentsOf: url, encoding: .utf8)
         let disclosures = [
-            ("zh-Hant", ["一般外測 1.0（70）", "不支援新研究拍攝傳送", "新拍的照片與深度圖不會傳給研究服務",
+            ("zh-Hant", ["請在「設定」查看「研究上傳」", "本版不會將新拍的照片或深度圖送往研究服務", "不支援新研究拍攝傳送", "新拍的照片與深度圖不會傳給研究服務",
                          "研究上傳仍開啟時", "關閉研究上傳也會停止這些修訂的傳送",
                          "研究同意說明仍為 2026-11-03.1",
                          "先前已上傳的紀錄仍可同步圈選與量測修訂", "仍可在設定中撤回研究",
                          "在支援新研究送件的版本，另行同意後"]),
-            ("en", ["general TestFlight build 1.0 (70)", "does not support research uploads for new captures",
+            ("en", ["In Settings, look under Research uploads", "This version does not send new photos or depth maps to the research service", "does not support research uploads for new captures",
                     "new photos and depth maps are not sent to the research service", "and research uploads are still on",
                     "Turning off research uploads also stops these corrections from being sent",
                     "consent notice remains version 2026-11-03.1",
