@@ -45,7 +45,7 @@ struct LitePurchaseObservation: View {
 }
 
 enum LiteOfferPlanStatus: Equatable {
-    case checking, available(LitePersonalBalance), unavailable, appVerificationRequired, expired
+    case checking, available(LitePersonalBalance), appleStatusUnknown(LitePersonalBalance), unavailable, appVerificationRequired, expired
 
     /// The purchase tap may arrive just after the displayed plan expires. Refreshing
     /// only changes what is displayed. A separate tap accepts the refreshed offer.
@@ -61,6 +61,7 @@ enum LiteOfferPlanStatus: Equatable {
     /// One automatic recheck per visit, account change, transaction update or explicit retry.
     @MainActor static func observe(
         fetch: () async throws -> LitePersonalBalance,
+        checkSavedPurchase: () async throws -> Void = {},
         waitUntil: (Date) async throws -> Void = { deadline in
             try await Task.sleep(for: .seconds(max(0, deadline.timeIntervalSinceNow)))
         },
@@ -72,7 +73,18 @@ enum LiteOfferPlanStatus: Equatable {
             do {
                 let balance = try await fetch()
                 try Task.checkCancellation()
-                publish(.available(balance))
+                if balance.limit == 2 {
+                    do {
+                        try await checkSavedPurchase()
+                        try Task.checkCancellation()
+                        publish(.available(balance))
+                    } catch {
+                        try Task.checkCancellation()
+                        publish(.appleStatusUnknown(balance))
+                    }
+                } else {
+                    publish(.available(balance))
+                }
                 try await waitUntil(balance.expiresAt)
             } catch LiteAppVerificationFailure.rejected {
                 if !Task.isCancelled { publish(.appVerificationRequired) }
@@ -233,6 +245,8 @@ struct LiteNativePurchaseView: View {
             await LiteOfferPlanStatus.observe(fetch: {
                 guard query == requested, session.purchaseObservationAccount == account else { throw CancellationError() }
                 return try await session.personalBalance()
+            }, checkSavedPurchase: {
+                try await store.checkSavedAssociation(for: account)
             }, publish: { status in
                 guard query == requested, session.purchaseObservationAccount == account else { return }
                 checked = requested
@@ -268,7 +282,12 @@ struct LiteNativePurchaseView: View {
                 .buttonStyle(.borderedProminent).disabled(busy || store.loadingOffer)
                 .accessibilityIdentifier("lite.offer.buy")
             }
-        case .checking, .available:
+        case .appleStatusUnknown(let balance) where balance.isFresh(at: date):
+            Text(copy("服務上次確認的方案：免費")).accessibilityIdentifier("lite.offer.currentPlan")
+            Text(balance.availabilityMessage(locale: locale))
+            Text(copy("未能確認 Apple 的既有訂閱。請稍後再按「恢復購買」。"))
+            Button(copy("重新查詢方案")) { retry += 1 }.disabled(busy)
+        case .checking, .available, .appleStatusUnknown:
             ProgressView(copy("正在讀取目前方案…"))
         case .appVerificationRequired:
             Text(copy(LiteNativePurchaseStore.appUpdateMessage))

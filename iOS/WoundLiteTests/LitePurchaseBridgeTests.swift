@@ -673,6 +673,155 @@ private actor PurchaseJournal:LiteServiceJournal {
         XCTAssertEqual(provider.purchases+provider.finishes+store.confirmedUpdates,0)
     }
 
+    func testRelaunchFindsOriginalFinishedEntitlementAwaitingExplicitRestoreWithoutStartingAppleAgain() async throws {
+        let (service, provider, journal, first) = setup()
+        let now = Date(timeIntervalSince1970: Double(purchaseNow))
+        let account = LiteNativeSession.PurchaseAccount(generation: service.generation, token: service.token)
+        provider.restored = [event()]
+        provider.finishedExpiry = now.addingTimeInterval(120)
+        service.confirmationError = .associationServiceUnavailable
+        await first.restore(for: account)
+        XCTAssertTrue(first.awaitsAssociation(for: account, at: now))
+
+        let restarted = LiteNativePurchaseStore(service: service, provider: provider, journal: journal,
+            accountGeneration: { service.generation }, now: { now })
+        await restarted.observePurchases(accountToken: account.token)
+        try await restarted.checkSavedAssociation(for: account)
+        XCTAssertTrue(restarted.awaitsAssociation(for: account, at: now),
+                      "A free service balance must not show Subscribe for this signed-in account after relaunch.")
+        XCTAssertEqual(provider.purchases, 0)
+        XCTAssertEqual(provider.restoreCalls, 1, "Only the first explicit tap may synchronize with Apple.")
+        XCTAssertEqual(service.calls, 1)
+        XCTAssertEqual(restarted.confirmedUpdates, 0)
+        service.confirmationError = nil
+        await restarted.restore(for: account)
+        XCTAssertFalse(restarted.awaitsAssociation(for: account, at: now))
+        XCTAssertEqual(provider.purchases, 0)
+        XCTAssertEqual(provider.restoreCalls, 2)
+        XCTAssertEqual(provider.finishes, 1)
+        restarted.stopObserving()
+    }
+
+    func testSavedAssociationLookupLeavesNewAccountsAndInstallationsOnTheNormalPurchasePath() async throws {
+        let (service, provider, journal, first) = setup()
+        let now = Date(timeIntervalSince1970: Double(purchaseNow))
+        let account = LiteNativeSession.PurchaseAccount(generation: service.generation, token: service.token)
+        provider.restored = [event()]
+        provider.finishedExpiry = now.addingTimeInterval(120)
+        service.confirmationError = .associationServiceUnavailable
+        await first.restore(for: account)
+        let reopened = LiteNativePurchaseStore(service: service, provider: provider, journal: journal,
+            accountGeneration: { service.generation }, now: { now })
+        service.token = "20000000-0000-4000-8000-000000000001"
+        let other = LiteNativeSession.PurchaseAccount(generation: service.generation, token: service.token)
+        try await reopened.checkSavedAssociation(for: other)
+        XCTAssertFalse(reopened.awaitsAssociation(for: other, at: now))
+        service.owner = "another-installation"
+        service.token = account.token
+        try await reopened.checkSavedAssociation(for: account)
+        XCTAssertFalse(reopened.awaitsAssociation(for: account, at: now))
+        XCTAssertEqual(provider.knownReads, 0, "No saved retry means no additional entitlement lookup on opening Plus.")
+
+        let (newService, newProvider, _, newStore) = setup()
+        let newAccount = LiteNativeSession.PurchaseAccount(generation: newService.generation, token: newService.token)
+        try await newStore.checkSavedAssociation(for: newAccount)
+        XCTAssertFalse(newStore.awaitsAssociation(for: newAccount, at: now))
+        XCTAssertEqual(newProvider.knownReads + newProvider.restoreCalls + newProvider.purchases, 0)
+        await newStore.purchaseDisplayedTestOffer()
+        XCTAssertEqual(newProvider.purchases, 1)
+    }
+
+    func testReopeningPendingAssociationRequiresCurrentUnrevokedAppleEvidenceAndAnUnchangedAccount() async throws {
+        enum StoreState: CaseIterable { case expired, refunded, differentSubscription, offline, accountChanged }
+        for state in StoreState.allCases {
+            let (service, provider, journal, first) = setup()
+            let now = Date(timeIntervalSince1970: Double(purchaseNow))
+            let account = LiteNativeSession.PurchaseAccount(generation: service.generation, token: service.token)
+            provider.restored = [event()]
+            provider.finishedExpiry = now.addingTimeInterval(120)
+            service.confirmationError = .associationServiceUnavailable
+            await first.restore(for: account)
+            let reopened = LiteNativePurchaseStore(service: service, provider: provider, journal: journal,
+                accountGeneration: { service.generation }, now: { now })
+            switch state {
+            case .expired: provider.finishedExpiry = now
+            case .refunded: provider.restored = []
+            case .differentSubscription:
+                provider.restored = [LitePurchaseEvent(transaction: "124", original: "124", token: account.token,
+                    product: purchaseProduct, environment: "Sandbox", signed: "synthetic-other-subscription")]
+            case .offline: provider.duringKnownRead = { throw URLError(.notConnectedToInternet) }
+            case .accountChanged: provider.beforeKnown = { service.generation += 1 }
+            }
+            do {
+                try await reopened.checkSavedAssociation(for: account)
+                XCTAssertTrue(state == .expired || state == .refunded || state == .differentSubscription)
+            } catch let error as URLError {
+                XCTAssertEqual(state, .offline)
+                XCTAssertEqual(error.code, .notConnectedToInternet)
+                let free = LitePersonalBalance(v: 1, as_of: purchaseNow, resets_at: (purchaseNow / 86400 + 1) * 86400,
+                    used: 1, pending: 0, limit: 2, remaining: 1, account_sha256: service.account, attempt_limit_reached: false)
+                var states: [LiteOfferPlanStatus] = []
+                await LiteOfferPlanStatus.observe(fetch: { free }, checkSavedPurchase: {
+                    try await reopened.checkSavedAssociation(for: account)
+                }, waitUntil: { _ in }, publish: { states.append($0) })
+                XCTAssertTrue(states.contains(.appleStatusUnknown(free)))
+                XCTAssertFalse(states.contains(.available(free)))
+            } catch LitePurchaseFailure.accountChanged {
+                XCTAssertEqual(state, .accountChanged)
+            }
+            XCTAssertFalse(reopened.awaitsAssociation(for: account, at: now))
+            XCTAssertEqual(service.calls, 1)
+            XCTAssertEqual(reopened.confirmedUpdates + provider.finishes + provider.purchases, 0)
+            XCTAssertEqual(provider.restoreCalls, 1)
+        }
+    }
+
+    func testLegacyUnacknowledgedPurchaseJournalNeedsExplicitRestoreToIdentifyRetryableFailure() async throws {
+        let (service, provider, journal, first) = setup()
+        let now = Date(timeIntervalSince1970: Double(purchaseNow))
+        let account = LiteNativeSession.PurchaseAccount(generation: service.generation, token: service.token)
+        provider.restored = [event()]
+        provider.finishedExpiry = now.addingTimeInterval(120)
+        service.confirmationError = .unavailable
+        await first.restore(for: account)
+        let rows = try await journal.values().map { try JSONDecoder().decode(LitePurchaseCheckpoint.self, from: $0) }
+        XCTAssertTrue(rows.contains { $0.event != nil && $0.acknowledgment == nil })
+        XCTAssertTrue(rows.allSatisfy { $0.retryTransaction == nil })
+        let restarted = LiteNativePurchaseStore(service: service, provider: provider, journal: journal,
+            accountGeneration: { service.generation }, now: { now })
+        try await restarted.checkSavedAssociation(for: account)
+        XCTAssertFalse(restarted.awaitsAssociation(for: account, at: now))
+        XCTAssertEqual(provider.knownReads, 0)
+        service.confirmationError = .associationServiceUnavailable
+        await restarted.restore(for: account)
+        XCTAssertTrue(restarted.awaitsAssociation(for: account, at: now))
+        XCTAssertEqual(provider.purchases + provider.finishes, 0)
+    }
+
+    func testRenewalOfOriginalPendingSubscriptionSurvivesRelaunchAndRestoresOnlyTheRenewal() async throws {
+        let (service, provider, journal, first) = setup()
+        let now = Date(timeIntervalSince1970: Double(purchaseNow))
+        let account = LiteNativeSession.PurchaseAccount(generation: service.generation, token: service.token)
+        provider.restored = [event()]
+        provider.finishedExpiry = now.addingTimeInterval(120)
+        service.confirmationError = .associationServiceUnavailable
+        await first.restore(for: account)
+        provider.restored = [event(transaction: "124")]
+        let reopened = LiteNativePurchaseStore(service: service, provider: provider, journal: journal,
+            accountGeneration: { service.generation }, now: { now })
+        try await reopened.checkSavedAssociation(for: account)
+        XCTAssertTrue(reopened.awaitsAssociation(for: account, at: now))
+        service.confirmationError = nil
+        await reopened.restore(for: account)
+        let rows = try await journal.values().map { try JSONDecoder().decode(LitePurchaseCheckpoint.self, from: $0) }
+        XCTAssertEqual(rows.compactMap(\.acknowledgment?.transaction_id), ["124"])
+        XCTAssertFalse(rows.contains { $0.retryTransaction != nil })
+        XCTAssertFalse(reopened.awaitsAssociation(for: account, at: now))
+        XCTAssertEqual(provider.restoreCalls, 2)
+        XCTAssertEqual(provider.finishes, 1)
+        XCTAssertEqual(provider.purchases, 0)
+    }
+
     func testAssociationHintExcludesUnfinishedExpiredRejectedOrUnconfirmedEvidence() async {
         let now=Date(timeIntervalSince1970:Double(purchaseNow))
         let active=now.addingTimeInterval(45)
@@ -720,10 +869,10 @@ private actor PurchaseJournal:LiteServiceJournal {
         XCTAssertEqual(provider.purchases + provider.finishes + store.confirmedUpdates, 0)
     }
 
-    func testPreviouslyVerifiedAssociationIsClearedByForeignOnlySnapshotOrExplicitAccountMismatch() async {
+    func testPreviouslyVerifiedAssociationIsClearedByForeignOnlySnapshotOrExplicitAccountMismatch() async throws {
         let now = Date(timeIntervalSince1970: Double(purchaseNow))
         for onlyForeign in [true, false] {
-            let (service, provider, _, store) = setup()
+            let (service, provider, journal, store) = setup()
             let account = LiteNativeSession.PurchaseAccount(generation: service.generation, token: service.token)
             provider.restored = [event()]
             provider.finishedExpiry = now.addingTimeInterval(600)
@@ -741,6 +890,11 @@ private actor PurchaseJournal:LiteServiceJournal {
             XCTAssertTrue(store.message.contains("不符"))
             XCTAssertEqual(service.calls, onlyForeign ? 1 : 2)
             XCTAssertEqual(provider.purchases + provider.finishes + store.confirmedUpdates, 0)
+            let restarted = LiteNativePurchaseStore(service: service, provider: provider, journal: journal,
+                accountGeneration: { service.generation }, now: { now })
+            provider.restored = [event()]
+            try await restarted.checkSavedAssociation(for: account)
+            XCTAssertFalse(restarted.awaitsAssociation(for: account, at: now))
         }
     }
 
@@ -1210,7 +1364,8 @@ import StoreKitTest
         XCTAssertEqual(service.calls, 1)
         let freshProvider = LiteStoreKitPurchaseProvider(xcodeTest: true)
         service.issuedAt = Int(Date().timeIntervalSince1970)
-        let store = LiteNativePurchaseStore(service: service, provider: freshProvider, journal: PurchaseJournal(),
+        let journal = PurchaseJournal()
+        let store = LiteNativePurchaseStore(service: service, provider: freshProvider, journal: journal,
                                             accountGeneration: { service.generation })
         let account = LiteNativeSession.PurchaseAccount(generation: service.generation, token: service.token)
         store.startObserving(accountToken: account.token)
@@ -1218,6 +1373,10 @@ import StoreKitTest
         service.confirmationError = .associationServiceUnavailable
         await store.restore(for: account)
         XCTAssertTrue(store.awaitsAssociation(for: account, at: Date()), store.message)
+        let restarted = LiteNativePurchaseStore(service: service, provider: LiteStoreKitPurchaseProvider(xcodeTest: true),
+            journal: journal, accountGeneration: { service.generation })
+        try await restarted.checkSavedAssociation(for: account)
+        XCTAssertTrue(restarted.awaitsAssociation(for: account, at: Date()))
         try session.refundTransaction(identifier: transaction.identifier)
         let timeout = ContinuousClock.now + .seconds(7)
         while store.awaitsAssociation(for: account, at: Date()), ContinuousClock.now < timeout {
@@ -1228,6 +1387,8 @@ import StoreKitTest
             return XCTFail("Expected the verified StoreKit refund")
         }
         XCTAssertNotNil(refunded.revocationDate)
+        try await restarted.checkSavedAssociation(for: account)
+        XCTAssertFalse(restarted.awaitsAssociation(for: account, at: Date()))
         XCTAssertEqual(store.confirmedUpdates, 0)
         XCTAssertEqual(session.allTransactions().map(\.identifier), [transaction.identifier])
     }

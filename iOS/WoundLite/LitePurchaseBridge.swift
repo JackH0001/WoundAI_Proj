@@ -147,9 +147,15 @@ struct LitePurchaseCheckpoint: Codable, Equatable {
     let version: Int, origin: String, context: LitePurchaseContext
     var event: LitePurchaseEvent?, acknowledgment: LitePurchaseAcknowledgment?
     var finished = false
+    // A per-account lookup record points to the original transaction journal.
+    var retryTransaction: String?
     func validate() throws {
         try context.validate()
         guard version == 1, URL(string:origin)?.scheme == "https" else { throw LitePurchaseFailure.invalid }
+        if let retryTransaction {
+            guard event == nil, acknowledgment == nil, !finished,
+                  LiteAttestClient.matches(retryTransaction, "[0-9]{1,32}") else { throw LitePurchaseFailure.invalid }
+        }
         if let event { try event.validate(context) }
         if let acknowledgment {
             guard let event else { throw LitePurchaseFailure.invalid }
@@ -232,7 +238,8 @@ extension LitePurchaseProvider {
         let original: String
         let deadline: Date
     }
-    @Published private var pendingAssociation: PendingAssociation?
+    @Published private var pendingAssociation: PendingAssociation? { didSet { associationRevision += 1 } }
+    private var associationRevision = 0
     // Reject an older entitlement lookup after a verified revocation arrives.
     private var revocationRevision = 0
     func awaitsAssociation(for account: LiteNativeSession.PurchaseAccount, at date: Date) -> Bool {
@@ -256,6 +263,20 @@ extension LitePurchaseProvider {
     }
     deinit { listener?.cancel() }
     private func id(_ s:String)->String { String(LiteServiceBytes.hash(Data(s.utf8)).prefix(32)) }
+    private func transactionKey(_ transaction: String, environment: String, installation: String) -> String {
+        id([service.origin.absoluteString, installation, environment, transaction].joined(separator: "\0"))
+    }
+    private func savedEvent(_ transaction: String, environment: String, installation: String) async throws -> (Data, LitePurchaseCheckpoint)? {
+        let key = transactionKey(transaction, environment: environment, installation: installation)
+        guard let data = try await journal.load(key) else { return nil }
+        let record = try JSONDecoder().decode(LitePurchaseCheckpoint.self, from: data)
+        try record.validate()
+        guard record.origin == service.origin.absoluteString, record.context.installation == installation,
+              record.context.environment == environment, record.event?.transaction == transaction else {
+            throw LitePurchaseFailure.accountMismatch
+        }
+        return (data, record)
+    }
     private func save(_ key:String,_ old:Data?,_ record:LitePurchaseCheckpoint) async throws -> Data {
         try record.validate();let data=try JSONEncoder().encode(record)
         try await journal.replace(key,expected:old,with:data);return data
@@ -281,14 +302,13 @@ extension LitePurchaseProvider {
             guard supplied.installation == owner else { throw LitePurchaseFailure.accountMismatch }
             try event.validate(supplied)
         }
-        let key=id(service.origin.absoluteString+"\0"+owner+"\0"+event.environment+"\0"+event.transaction)
+        let key=transactionKey(event.transaction, environment: event.environment, installation: owner)
         guard processing.insert(key).inserted else { return }
         defer { processing.remove(key) }
-        var old=try await journal.load(key),record:LitePurchaseCheckpoint
-        if let old {
-            record=try JSONDecoder().decode(LitePurchaseCheckpoint.self,from:old);try record.validate()
-            guard record.origin == service.origin.absoluteString, record.context.installation == owner,
-                  record.event?.sameTransaction(as:event) == true else { throw LitePurchaseFailure.accountMismatch }
+        var old: Data?, record: LitePurchaseCheckpoint
+        if let saved = try await savedEvent(event.transaction, environment: event.environment, installation: owner) {
+            (old, record) = saved
+            guard record.event?.sameTransaction(as: event) == true else { throw LitePurchaseFailure.accountMismatch }
             if let supplied, record.context.account_sha256 != supplied.account_sha256 {
                 throw LitePurchaseFailure.accountMismatch
             }
@@ -325,6 +345,7 @@ extension LitePurchaseProvider {
         if pendingAssociation?.account == account, pendingAssociation?.original == event.original { pendingAssociation = nil }
         feedback = .account(account,
                             "購買與服務帳號關聯已確認；可用次數依伺服器核對，不會重設今日已用額度。")
+        await persistRetry(nil, original: event.original, context: record.context)
     }
     private func deviceRejected(for account: LiteNativeSession.PurchaseAccount?, hasTransaction: Bool) {
         let text = hasTransaction ? Self.transactionUpdateMessage : Self.appUpdateMessage
@@ -358,6 +379,7 @@ extension LitePurchaseProvider {
                !events.contains(where: { $0.token == account.token && $0.original == pendingAssociation.original &&
                    provider.finishedEntitlementDeadline(for: $0).map { now() < $0 } == true }) {
                 self.pendingAssociation = nil
+                await persistRetry(nil, original: pendingAssociation.original, context: context)
             }
             // Validate the whole batch before confirming or finishing any transaction.
             for event in events { try event.validate(context) }
@@ -370,12 +392,14 @@ extension LitePurchaseProvider {
                        let deadline = provider.finishedEntitlementDeadline(for: event), now() < deadline {
                         pendingAssociation = PendingAssociation(account: account, transaction: event.transaction,
                                                                 original: event.original, deadline: deadline)
+                        await persistRetry(event.transaction, original: event.original, context: context)
                     }
                     throw error
                 } catch LitePurchaseFailure.accountMismatch {
                     if pendingAssociation?.account == account, pendingAssociation?.original == event.original {
                         pendingAssociation = nil
                     }
+                    await persistRetry(nil, original: event.original, context: context)
                     throw LitePurchaseFailure.accountMismatch
                 }
             }
@@ -383,6 +407,72 @@ extension LitePurchaseProvider {
             // An active entitlement may already be finished on another installation.
             if !Task.isCancelled { failed(error, recoveryMessage: "訂閱與服務帳號的關聯尚待確認。請稍後再按「恢復購買」。", account: account) }
         }
+    }
+    private func associationKey(installation: String, token: String) -> String {
+        id(["association-retry", service.origin.absoluteString, installation, token].joined(separator: "\0"))
+    }
+    private func persistRetry(_ transaction: String?, original: String, context: LitePurchaseContext) async {
+        let revision = associationRevision, revocations = revocationRevision
+        let key = associationKey(installation: context.installation, token: context.app_account_token)
+        do {
+            let old = try await journal.load(key)
+            let previous = try old.map { try JSONDecoder().decode(LitePurchaseCheckpoint.self, from: $0) }
+            try previous?.validate()
+            if let previous, previous.origin != service.origin.absoluteString ||
+                previous.context.installation != context.installation || previous.context.app_account_token != context.app_account_token {
+                return
+            }
+            if transaction == nil {
+                guard let prior = previous?.retryTransaction else { return }
+                let saved = try await savedEvent(prior, environment: context.environment, installation: context.installation)
+                guard saved?.1.event?.original == original else { return }
+            }
+            guard revision == associationRevision, revocations == revocationRevision else { return }
+            let pointer = LitePurchaseCheckpoint(version: 1, origin: service.origin.absoluteString, context: context,
+                retryTransaction: transaction)
+            _ = try await save(key, old, pointer)
+        } catch {
+            // The transaction journal remains authoritative. A failed hint write must
+            // not change the outcome of the explicit restore or acknowledge the purchase.
+        }
+    }
+
+    /// A free service balance may arrive after relaunch while a finished Apple
+    /// transaction still needs an explicit restore. This only reads local evidence.
+    func checkSavedAssociation(for account: LiteNativeSession.PurchaseAccount) async throws {
+        let revision = associationRevision, revocations = revocationRevision
+        try checkAccount(account.generation)
+        let owner = try await service.installation()
+        let key = associationKey(installation: owner, token: account.token)
+        guard let data = try await journal.load(key) else { return }
+        let pointer = try JSONDecoder().decode(LitePurchaseCheckpoint.self, from: data)
+        try pointer.validate()
+        guard pointer.origin == service.origin.absoluteString, pointer.context.installation == owner,
+              pointer.context.app_account_token == account.token else { throw LitePurchaseFailure.accountMismatch }
+        guard let previous = pointer.retryTransaction else { return }
+        guard let (_, record) = try await savedEvent(previous, environment: pointer.context.environment, installation: owner),
+              record.context.account_sha256 == pointer.context.account_sha256,
+              let original = record.event, original.token == account.token else { throw LitePurchaseFailure.journalConflict }
+        if record.acknowledgment != nil {
+            if pendingAssociation?.account == account, pendingAssociation?.original == original.original {
+                pendingAssociation = nil
+            }
+            return
+        }
+        let events = try await provider.knownPurchases()
+        var candidate: PendingAssociation?
+        for event in events where event.token == account.token && event.original == original.original {
+            try event.validate(pointer.context)
+            guard let deadline = provider.finishedEntitlementDeadline(for: event), deadline > now() else { continue }
+            candidate = PendingAssociation(account: account, transaction: event.transaction,
+                                           original: event.original, deadline: deadline)
+            break
+        }
+        guard try await service.installation() == owner else { throw LitePurchaseFailure.accountMismatch }
+        try Task.checkCancellation()
+        try checkAccount(account.generation)
+        guard revision == associationRevision, revocations == revocationRevision else { return }
+        pendingAssociation = candidate
     }
     func observePurchases(accountToken: String?) async {
         guard !Task.isCancelled else { return }
@@ -536,7 +626,10 @@ extension LitePurchaseProvider {
         }
         guard !events.isEmpty else {
             let checked = LiteNativeSession.PurchaseAccount(generation: generation, token: c.app_account_token)
-            if pendingAssociation?.account == checked { pendingAssociation = nil }
+            if let prior = pendingAssociation, prior.account == checked {
+                pendingAssociation = nil
+                await persistRetry(nil, original: prior.original, context: c)
+            }
             message = "目前沒有找到可恢復的訂閱。若已訂閱，請在「管理 Apple 訂閱」確認購買帳號後再試。"
             return
         }
@@ -572,7 +665,9 @@ extension LitePurchaseProvider {
         let generation = accountGeneration()
         guard listeningToken != accountToken || listeningGeneration != generation else { return }
         stopObserving()
-        if pendingAssociation?.account != .init(generation: generation, token: accountToken) { pendingAssociation = nil }
+        if let pendingAssociation, pendingAssociation.account != .init(generation: generation, token: accountToken) {
+            self.pendingAssociation = nil
+        }
         listeningToken = accountToken
         listeningGeneration = generation
         let updates = provider.updates()
