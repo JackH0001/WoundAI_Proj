@@ -105,6 +105,10 @@ class DemoPathCannotTouchProduction(unittest.TestCase):
         self.assertIn("demo revision must run WOUNDAI_STORE=local", code)
         self.assertIn("demo revision carries", code)
 
+    def test_the_demo_deploy_sets_revision_minimum_to_zero(self):
+        code = code_only(text(DEMO))
+        self.assertEqual(re.findall(r"(?m)^\s*--min-instances\s+(\S+)", code), ["0"])
+
     def test_the_instance_cap_is_set_and_read_back(self):
         # LocalStore's chain-integrity lock is in-process. Two instances are two
         # unrelated datasets, and a reviewer would see the record list change
