@@ -30,6 +30,7 @@
 #
 # ## 實例上限是 1——這是上限，不是保證
 #
+# --min-instances 0 允許閒置時縮到零。重新啟動後，上一個實例的本機示範紀錄會消失。
 # --max-instances 1 寫死，部署後也回讀 revision 的 maxScale。目的是讓第二個實例
 # 盡量不要出現，這是正確性考量，不是省錢：LocalStore 的鏈完整性鎖在行程內，
 # 兩個實例就是兩份互不相干的資料，審查員會在連續兩次請求之間看到不同的紀錄列表。
@@ -711,6 +712,10 @@ function Assert-DemoServiceState([string]$ExpectedRevision) {
     if ([string]$svc.spec.template.spec.serviceAccountName -cne $RuntimeServiceAccount) {
         throw "demo service template does not run as [$RuntimeServiceAccount]"
     }
+    $serviceMinimum = $svc.metadata.annotations.'run.googleapis.com/minScale'
+    if ($null -ne $serviceMinimum -and [string]$serviceMinimum -cne '0') {
+        throw "demo service minimum must be zero, got [$serviceMinimum]"
+    }
     $serving = @($svc.status.traffic | Where-Object {
         $null -ne $_ -and $null -ne $_.percent -and [int]$_.percent -gt 0 })
     if ($serving.Count -ne 1 -or [int]$serving[0].percent -ne 100 `
@@ -806,11 +811,15 @@ function Assert-DemoRevisionConfiguration([string]$Revision, [string]$ExpectedGi
         }
     }
 
+    $revisionMinimum = $rev.metadata.annotations.'autoscaling.knative.dev/minScale'
+    if ($null -ne $revisionMinimum -and [string]$revisionMinimum -cne '0') {
+        throw "demo revision minimum must be zero, got [$revisionMinimum]"
+    }
     $limit = [string]$rev.metadata.annotations.'autoscaling.knative.dev/maxScale'
     if ($limit -cne '1') {
         throw "demo revision must be capped at one instance (maxScale=1), got [$limit]"
     }
-    Ok "revision 設定正確：示範身分、local store、無桶、實例上限 1、只掛四把示範密文、commit 相符"
+    Ok "revision 設定正確：示範身分、local store、無桶、實例下限 0、上限 1、只掛四把示範密文、commit 相符"
 }
 
 function Assert-DemoHealth($Health, [string]$ExpectedGitCommit, [string]$ExpectedRevision) {
@@ -941,7 +950,7 @@ if (-not $VerifyOnly) {
         --cpu 2 `
         --timeout 120 `
         --concurrency 4 `
-        --min-instances 1 `
+        --min-instances 0 `
         --max-instances 1 `
         --set-env-vars "WOUNDAI_STORE=local,WOUNDAI_ENABLE_LITE_API=0,WOUNDAI_DEMO_SEED_USER=$DemoSeedUser,WOUNDAI_DEMO_SEED_ROLE=$DemoSeedRole,GIT_COMMIT=$GitCommit,DEPLOYED_AT=$DeployedAt" `
         --set-secrets (@((Get-DemoSecretMap).GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value):latest" }) -join ',')

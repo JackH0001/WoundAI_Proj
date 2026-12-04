@@ -391,13 +391,16 @@ def production_service(sa=PROD_SA, **reply):
     return {"run services describe woundai-backend": out}
 
 
-def demo_service(created=REVISION, ready=REVISION, sa=DEMO_SA, traffic=None, url=URL):
+def demo_service(created=REVISION, ready=REVISION, sa=DEMO_SA, traffic=None, url=URL,
+                 min_scale=None):
     traffic = [{"revisionName": ready, "percent": 100, "latestRevision": True}] \
         if traffic is None else traffic
     doc = {"spec": {"template": {"spec": {"serviceAccountName": sa}}},
            "status": {"latestCreatedRevisionName": created,
                       "latestReadyRevisionName": ready,
                       "traffic": traffic, "url": url}}
+    if min_scale is not None:
+        doc["metadata"] = {"annotations": {"run.googleapis.com/minScale": min_scale}}
     # Production is present too, so a lookup of the wrong service cannot
     # accidentally succeed on the demo's reply.
     s = production_service()
@@ -406,7 +409,7 @@ def demo_service(created=REVISION, ready=REVISION, sa=DEMO_SA, traffic=None, url
 
 
 def revision(env=None, secrets=None, max_scale="1", sa=DEMO_SA, ready="True",
-             containers=1, extra_env=None):
+             containers=1, extra_env=None, min_scale=None):
     env = {"WOUNDAI_STORE": "local", "WOUNDAI_ENABLE_LITE_API": "0",
            "WOUNDAI_DEMO_SEED_USER": "demo01", "WOUNDAI_DEMO_SEED_ROLE": "nurse",
            "GIT_COMMIT": COMMIT, "DEPLOYED_AT": "2026-09-24T00:00:00Z"} if env is None else env
@@ -419,6 +422,8 @@ def revision(env=None, secrets=None, max_scale="1", sa=DEMO_SA, ready="True",
     doc = {"metadata": {"annotations": {"autoscaling.knative.dev/maxScale": max_scale}},
            "spec": {"serviceAccountName": sa, "containers": [container] * containers},
            "status": {"conditions": [{"type": "Ready", "status": ready}]}}
+    if min_scale is not None:
+        doc["metadata"]["annotations"]["autoscaling.knative.dev/minScale"] = min_scale
     return {"run revisions describe": {"stdout": json.dumps(doc)}}
 
 
@@ -902,6 +907,9 @@ CASES = {
 
     # -- the service is serving the revision this run built --
     "service_clean": ("service", DEMO_SA, demo_service(), None),
+    "service_minimum_zero": ("service", DEMO_SA, demo_service(min_scale="0"), None),
+    "service_minimum_one": ("service", DEMO_SA, demo_service(min_scale="1"),
+        "demo service minimum must be zero"),
     "service_new_revision_not_ready": ("service", DEMO_SA,
         demo_service(created="woundai-backend-demo-00002"),
         "latest created revision [woundai-backend-demo-00002] is not its latest ready"),
@@ -930,6 +938,9 @@ CASES = {
     # a hardcoded-secret assignment and .gitleaks.toml rightly flags it. The
     # mapping is data (env var -> secret name), so it is written as data.
     "revision_clean": ("revision", DEMO_SA, revision(), None),
+    "revision_minimum_zero": ("revision", DEMO_SA, revision(min_scale="0"), None),
+    "revision_minimum_one": ("revision", DEMO_SA, revision(min_scale="1"),
+        "demo revision minimum must be zero"),
     "revision_runs_as_another_identity": ("revision", DEMO_SA, revision(sa=PROD_SA),
         "demo revision runs as [%s], expected" % PROD_SA),
     "revision_identity_is_production": ("revision", PROD_SA, revision(sa=PROD_SA),

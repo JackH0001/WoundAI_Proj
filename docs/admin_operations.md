@@ -532,6 +532,9 @@ cd C:\dev\WoundAI_Proj\Backend\Flask
 | 建出缺模組的映像 | 建置前把 engineering 模組複製到 `vendor/`，清單與 `deploy_cloudrun.ps1` 逐項相同（測試比對）；缺任何一個就停 |
 | 驗收沒過還說「完成」 | 部署後每一項檢查都是 `throw`，沒有一項只是警告（見下） |
 
+示範服務以 `--min-instances 0` 部署。設定為 0 或省略最低值時，閒置執行個體可全部回收；
+下次請求可能要等待冷啟動。請在展示期間另存需保留的紀錄，執行個體回收會清除其本機資料。
+
 **實例上限是 1，但這是上限，不是保證。** `--max-instances 1` 寫死，部署後也回讀
 revision 的 `maxScale`。目的是讓第二個實例盡量不要出現，這是正確性考量，不是省錢：
 LocalStore 的鏈完整性鎖在行程內，兩個實例就是兩份互不相干的資料。但 Cloud Run
@@ -544,9 +547,9 @@ revision 可能同時有實例（[Cloud Run 說明](https://cloud.google.com/run
 
 部署後的驗收依序如下，**任何一項不成立都中止，「完成」只在全部通過後才印**：
 
-1. service：最新建立的 revision 已就緒、就是這次建的那一版、100% 流量在它身上
+1. service：最低實例數為 0 或省略、最新建立的 revision 已就緒、就是這次建的那一版、100% 流量在它身上
 2. revision 回讀（不是相信 `--set-env-vars` 傳了什麼）：執行身分、Ready、
-   環境變數含 `GIT_COMMIT`、掛的密文恰好是四把示範密文、實例上限 1
+   環境變數含 `GIT_COMMIT`、掛的密文恰好是四把示範密文、實例下限 0 或省略、上限 1
 3. `/api/health`：`healthy`，分割模型、classify、色準、端點、canonical golden
    全部就位；`build.git_commit` 等於本機完整 SHA、`build.revision` 等於上一步
    那一版；`store` 是 `local:`；care receipt 金鑰已設定
