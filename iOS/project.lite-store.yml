@@ -1,0 +1,24 @@
+# One build for App Review, TestFlight and the App Store. The tracked
+# PersonalService.plist is the only source of the production host.
+name: WoundAILiteStore
+include:
+  - project.lite-sandbox.yml
+targets:
+  WoundLite:
+    sources:
+      - path: LiteNativeStore/PersonalService.plist
+        buildPhase: resources
+    settings:
+      base:
+        WOUNDLITE_OWNER_REVIEW: "NO"
+        WOUNDLITE_SAVED_RECORD_TEST: "NO"
+        WOUNDLITE_RESEARCH_CAPTURE: "NO"
+        WOUNDLITE_NATIVE_SANDBOX_ORIGIN: "https://woundai-lite-native-sandbox-421209514056.asia-east1.run.app"
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) WOUND_LITE WOUND_LITE_NATIVE_SANDBOX WOUND_LITE_STORE_DISTRIBUTION"
+      configs:
+        Debug:
+          SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) WOUND_LITE DEBUG WOUND_LITE_NATIVE_SANDBOX WOUND_LITE_STORE_DISTRIBUTION"
+  WoundLiteTests:
+    settings:
+      base:
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) WOUND_LITE_NATIVE_SANDBOX WOUND_LITE_STORE_DISTRIBUTION"
