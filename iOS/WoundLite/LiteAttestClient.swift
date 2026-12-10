@@ -39,9 +39,37 @@ enum LiteAttestFailure: Error, Equatable {
     }
 }
 
+/// The personal service may exhaust its minute or daily admission budget during registration, sign-in, or purchase.
+struct LiteServiceBudgetWait: Error {
+    let seconds: Int
+
+    init?(response: HTTPURLResponse, data: Data, now: Date = Date()) {
+        guard response.statusCode == 429, data.count <= 100_000,
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              object["error"] as? String == "lite_service_budget" else { return nil }
+        let deadline = ResearchCapacityWait.deadline(retryAfter: response.value(forHTTPHeaderField: "Retry-After"),
+            serverDate: response.value(forHTTPHeaderField: "Date"), data: data, now: now,
+            minimum: 0, jitter: 0, maximum: 86_400)
+        let delay = deadline.timeIntervalSince(now)
+        guard delay.isFinite, delay > 0 else { return nil }
+        seconds = Int(ceil(delay))
+    }
+}
+
 /// One instance per origin/audience/install scope. Lock spans the final HTTP
 /// response, so concurrent UI tasks cannot deliver assertion counters backwards.
 actor LiteAttestClient {
+    /// Only the challenge endpoint can produce this error, before signing or
+    /// sending the corresponding personal recognition request.
+    struct RecognitionChallengeWait: Error {
+        let notBefore: Date
+        fileprivate init(_ response: HTTPURLResponse, data: Data, now: Date) {
+            let deadline = ResearchCapacityWait.deadline(retryAfter: response.value(forHTTPHeaderField: "Retry-After"),
+                serverDate: response.value(forHTTPHeaderField: "Date"), data: data, now: now, minimum: 0, jitter: 0)
+            let delay = deadline.timeIntervalSince(now)
+            notBefore = now.addingTimeInterval(delay > 0 ? max(1, delay) : 5)
+        }
+    }
     struct RegistrationRecovery: Codable, Equatable {
         let oldKey: String
         let oldChallengeID: String
@@ -139,13 +167,21 @@ actor LiteAttestClient {
         guard bytes.count <= 100_000 else { throw LiteAttestFailure.invalidState }
         try await persistence.save(bytes)
     }
-    private func control(_ path: String, body: [String: String]) async throws -> Data {
+    private enum CapacityHandling { case standard, recognition, personalAccount }
+
+    private func control(_ path: String, body: [String: String], capacity: CapacityHandling = .standard) async throws -> Data {
         var request = URLRequest(url: origin.appendingPathComponent(path))
         request.httpMethod = "POST"; request.timeoutInterval = 45
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try JSONSerialization.data(withJSONObject: body, options: [.sortedKeys])
         let (data, response) = try await transport.send(request)
         guard response.url == request.url, data.count <= 100_000 else { throw LiteAttestFailure.invalidResponse }
+        if capacity == .personalAccount, let wait = LiteServiceBudgetWait(response: response, data: data, now: now()) {
+            throw wait
+        }
+        if capacity == .recognition, response.statusCode == 429 {
+            throw RecognitionChallengeWait(response, data: data, now: now())
+        }
         try ResearchCapacityWait.check(response, data: data)
         guard response.statusCode == 200 else {
             if response.statusCode == 401 { throw LiteAttestFailure.registrationRejected }
@@ -153,10 +189,11 @@ actor LiteAttestClient {
         }
         return data
     }
-    private func challenge(key: String, purpose: String, replacing: String? = nil) async throws -> Challenge {
+    private func challenge(key: String, purpose: String, replacing: String? = nil,
+                           capacity: CapacityHandling = .standard) async throws -> Challenge {
         var body = ["key_id": key, "purpose": purpose]
         if let replacing { body["previous_challenge_id"] = replacing }
-        let bytes = try await control("api/v1/lite/attest/challenge", body: body)
+        let bytes = try await control("api/v1/lite/attest/challenge", body: body, capacity: capacity)
         guard let value = try? JSONDecoder().decode(Challenge.self, from: bytes), value.audience == audience,
               Self.matches(value.challenge_id, "[0-9a-f]{32}"), let nonce = Data(base64Encoded: value.challenge),
               nonce.count == 32, nonce.base64EncodedString() == value.challenge,
@@ -165,7 +202,7 @@ actor LiteAttestClient {
               replacing == value.replaces_challenge_id else { throw LiteAttestFailure.invalidResponse }
         return value
     }
-    private func enroll() async throws -> Identity {
+    private func prepareRegistrationIdentity() async throws -> Identity {
         guard await device.supported() else { throw LiteAttestFailure.unsupported }
         var identity = try await stored()
         if let interrupted = identity, interrupted.phase == "attesting" {
@@ -186,9 +223,23 @@ actor LiteAttestClient {
             identity = Identity(origin: origin.absoluteString, audience: audience, key: key, phase: "generated")
             try await persist(identity!)
         }
-        var value = identity!
+        guard let identity else { throw LiteAttestFailure.invalidState }
+        return identity
+    }
+
+    /// Owner-mediated commissioning binds the server window to this key before
+    /// the server has assigned an installation. The private key stays in App Attest.
+    func prepareEnrollmentKeyID() async throws -> String {
+        try await acquire(); defer { release() }; try Task.checkCancellation()
+        let value = try await prepareRegistrationIdentity()
+        guard ["generated", "pending"].contains(value.phase) else { throw LiteAttestFailure.invalidState }
+        return try keyData(value.key).map { String(format: "%02x", $0) }.joined()
+    }
+
+    private func enroll(capacity: CapacityHandling) async throws -> Identity {
+        var value = try await prepareRegistrationIdentity()
         if value.phase == "generated" {
-            let c = try await challenge(key: value.key, purpose: "register")
+            let c = try await challenge(key: value.key, purpose: "register", capacity: capacity)
             try Task.checkCancellation()
             value.phase = "attesting"; try await persist(value)
             let proof: Data
@@ -209,7 +260,7 @@ actor LiteAttestClient {
         if value.phase == "pending" {
             try Task.checkCancellation()
             let data = try await control("api/v1/lite/attest/register", body: ["key_id": value.key,
-                "challenge_id": value.challengeID!, "attestation": value.attestation!.base64EncodedString()])
+                "challenge_id": value.challengeID!, "attestation": value.attestation!.base64EncodedString()], capacity: capacity)
             guard let result = try? JSONDecoder().decode(Registration.self, from: data), result.key_id == value.key,
                   Self.matches(result.installation, "[0-9a-f]{32}") else { throw LiteAttestFailure.invalidResponse }
             value.phase = "registered"; value.installation = result.installation
@@ -223,9 +274,17 @@ actor LiteAttestClient {
         guard let identity = try await stored(), identity.phase == "registered" else { return nil }
         return identity.installation
     }
-    func registeredInstallation() async throws -> String {
+    /// A local read for the explicit first-enrollment continuation. A locked or
+    /// invalid item throws, and a confirmed installation can never be replaced.
+    func canResumePendingRegistration() async throws -> Bool {
         try await acquire(); defer { release() }; try Task.checkCancellation()
-        return try await enroll().installation!
+        guard let value = try await stored(), value.phase == "pending" else { return false }
+        return (value.registrationRecoveries?.count ?? 0) < 4
+    }
+
+    func registeredInstallation(personalServiceBudget: Bool = false) async throws -> String {
+        try await acquire(); defer { release() }; try Task.checkCancellation()
+        return try await enroll(capacity: personalServiceBudget ? .personalAccount : .standard).installation!
     }
 
     enum RegistrationRecoveryResult { case restoredExistingRegistration, preparedFreshRegistration }
@@ -234,9 +293,11 @@ actor LiteAttestClient {
     /// exact original expired pending challenge. Missing/active/revoked/corrupt
     /// states are rejected. Its echoed lineage and DIFFERENT challenge prove
     /// old proof invalidation, closing a race with a delayed registration.
-    /// The caller must re-read consent, withdrawal and records on every check.
+    /// The caller rechecks its scope on every step (including consent,
+    /// withdrawal and records when the identity is used for research).
     /// No media is sent and no record is rebound by this operation.
     func recoverUnregisteredIdentity(
+        personalServiceBudget: Bool = false,
         allowRecovery: @Sendable () async throws -> Bool
     ) async throws -> RegistrationRecoveryResult {
         try await acquire(); defer { release() }; try Task.checkCancellation()
@@ -247,9 +308,10 @@ actor LiteAttestClient {
         }
         // A lost registration acknowledgement is not permission to rotate.
         // Recover the original installation first, using the exact old proof.
+        let capacity: CapacityHandling = personalServiceBudget ? .personalAccount : .standard
         do {
             let bytes = try await control("api/v1/lite/attest/register", body: ["key_id": original.key,
-                "challenge_id": original.challengeID!, "attestation": original.attestation!.base64EncodedString()])
+                "challenge_id": original.challengeID!, "attestation": original.attestation!.base64EncodedString()], capacity: capacity)
             guard let result = try? JSONDecoder().decode(Registration.self, from: bytes), result.key_id == original.key,
                   Self.matches(result.installation, "[0-9a-f]{32}"), try await stored() == original,
                   try await allowRecovery() else { throw LiteAttestFailure.invalidState }
@@ -264,7 +326,7 @@ actor LiteAttestClient {
         guard try await stored() == original, try await allowRecovery() else {
             throw LiteAttestFailure.registrationRecoveryNotAllowed
         }
-        let pending = try await challenge(key: original.key, purpose: "recover_register", replacing: original.challengeID!)
+        let pending = try await challenge(key: original.key, purpose: "recover_register", replacing: original.challengeID!, capacity: capacity)
         guard pending.challenge_id != original.challengeID else {
             throw LiteAttestFailure.registrationRecoveryNotReady
         }
@@ -299,11 +361,22 @@ actor LiteAttestClient {
               original.value(forHTTPHeaderField: "Authorization") == nil, original.value(forHTTPHeaderField: "Cookie") == nil,
               let method = original.httpMethod else { throw LiteAttestFailure.invalidRequest }
         let body = original.httpBody ?? Data(), type = original.value(forHTTPHeaderField: "Content-Type") ?? ""
-        // Only the two reviewed deletion POSTs share the privacy budget.
+        // Only reviewed account-deletion POSTs share the privacy budget.
         // Other POSTs must never bypass ordinary service admission.
         let privacy = method == "DELETE" || (method == "POST" &&
-            ["/api/v1/lite/account/deletion/request", "/api/v1/lite/account/deletion/status", "/api/v1/lite/account/deletion/reauth/challenge", "/api/v1/lite/account/deletion/reauth/confirm"].contains(url.path))
-        let c = try await challenge(key: value.key, purpose: privacy ? "withdraw" : "assert")
+            ["/api/v1/lite/account/deletion/request", "/api/v1/lite/account/deletion/status", "/api/v1/lite/account/deletion/reauth/challenge", "/api/v1/lite/account/deletion/reauth/confirm", LiteResearchLinkPath.offer, LiteResearchLinkPath.accept].contains(url.path))
+        let capacity: CapacityHandling
+        if method == "POST" && LiteSignedServiceTransport.recognizes(url) {
+            capacity = .recognition
+        } else if method == "POST" && [
+            "/api/v1/lite/account/challenge", "/api/v1/lite/account/confirm",
+            "/api/v1/lite/purchase/context", "/api/v1/lite/purchase/confirm"
+        ].contains(url.path) {
+            capacity = .personalAccount
+        } else {
+            capacity = .standard
+        }
+        let c = try await challenge(key: value.key, purpose: privacy ? "withdraw" : "assert", capacity: capacity)
         let bytes = try LiteAttestRequest.clientData(audience: audience, installation: installation,
             keyID: keyData(value.key), challenge: Data(base64Encoded: c.challenge)!, requestID: requestID.uuidString.lowercased(),
             method: method, path: url.path, contentType: type, body: body)
@@ -318,7 +391,16 @@ actor LiteAttestClient {
         request.setValue(requestID.uuidString.lowercased(), forHTTPHeaderField: "X-Lite-Request-ID")
         request.setValue(String(body.count), forHTTPHeaderField: "Content-Length")
         // No automatic media retry: a timeout may follow a committed write.
-        let result = try await transport.send(request)
+        let result: (Data, HTTPURLResponse)
+        do {
+            result = try await transport.send(request)
+        } catch let error as URLError where method == "POST" && url.path == "/api/v1/lite/purchase/confirm" &&
+            error.failingURL == nil && [.timedOut, .networkConnectionLost, .notConnectedToInternet].contains(error.code) {
+            // Distinguish an interrupted confirmation from a failed attestation challenge.
+            var info = error.userInfo
+            info[NSURLErrorFailingURLErrorKey] = url
+            throw URLError(error.code, userInfo: info)
+        }
         guard result.1.url == request.url else { throw LiteAttestFailure.invalidResponse }
         return result
     }

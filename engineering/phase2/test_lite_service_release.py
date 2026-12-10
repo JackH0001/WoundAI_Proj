@@ -18,7 +18,7 @@ import test_lite_native_purchase as native
 
 
 class Fixture:
-    def __init__(self, host, gcs=False):
+    def __init__(self, host, gcs=False, *, usage_namespace='release-usage', release_namespace='synthetic-service'):
         self.n = native.Fixture(host); n = self.n; self.serial = 0
         self.buckets = []
         def store(name):
@@ -28,15 +28,15 @@ class Fixture:
             return SQLiteStateStore(n.f.root / ('release-' + name + '.sqlite'))
         self.store, self.audit = store('control'), store('audit')
         self.quota_stores = {k:store(k) for k in ('rollout','quota-audit','cutover','usage')}
-        self.ledger = UsageLedger(self.quota_stores['usage'], namespace='release-usage', clock=lambda:n.a.now)
+        self.ledger = UsageLedger(self.quota_stores['usage'], namespace=usage_namespace, clock=lambda:n.a.now)
         self.baselines = [dict(subject=n.f.subject, successes=0, attempts=0)]
-        m = manifest('release-usage', n.a.now); m['baseline_sha256'] = digest(self.baselines)
+        m = manifest(usage_namespace, n.a.now); m['baseline_sha256'] = digest(self.baselines)
         m['writer_fence_sha256'] = n.m['fence']
         self.provider = SyntheticProvider(m)
         self.rollout = UsageRollout(store=self.quota_stores['rollout'], audit_store=self.quota_stores['quota-audit'],
             control_store=self.quota_stores['cutover'], ledger=self.ledger, provider=self.provider, manifest=m, baselines=self.baselines)
         self.ledger.cutover = self.rollout.policy(); self.rollout.execute()
-        self.manifest = make_manifest(n.r, self.rollout, namespace='synthetic-service')
+        self.manifest = make_manifest(n.r, self.rollout, namespace=release_namespace)
         self.reader = ServiceReleaseReader(store=self.store, audit_store=self.audit, manifest=self.manifest)
         self.controller = ServiceReleaseController(reader=self.reader, runtime=n.r, rollout=self.rollout, evidence=n.evidence)
         n.r.service_release = self.reader; self.rollout.service_release = self.reader

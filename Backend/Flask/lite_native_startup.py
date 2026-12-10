@@ -1,4 +1,4 @@
-"""Pinned, explicit native Sandbox startup; no migration or activation.
+"""Pinned native startup for a single subscription environment.
 
 Configuration and mounted keys are fully checked before cloud clients exist.
 Production uses only the named Cloud Run identity, GCS and fixed Apple endpoints;
@@ -20,10 +20,12 @@ from lite_attest_enrollment import RegistrationService
 from lite_attest_state import GCSStateStore, StateUnavailable
 from lite_attest_budget import RequestBudget
 from lite_bucket_policy import validate_bucket_policy
+from lite_run_identity import verify_attached_identity
 from lite_privacy_state import PrivacyState
 from lite_apple_identity_provider import RefreshingAppleIdentityVerifier
 from lite_apple_oauth import AppleClientSecret, AppleOAuthProvider
 from lite_grant_key_custody import GoogleGrantKeyProvider
+from lite_rotating_grant_keys import RotatingGrantKeyProvider, shared_settings
 from lite_key_readiness import KeyReadinessClient
 from lite_subscription_authority import ApplePolicy, AppleSubscriptionAuthority, apple_verifier
 from lite_subscription_migration import StableSubscriptionLinks, scope
@@ -35,23 +37,9 @@ from lite_usage_cutover import validate as validate_usage
 from lite_usage_rollout import UsageRollout, validate_baselines
 from lite_service_release import ServiceReleaseReader, _validate as validate_release
 
-PEER_NAMES = ('security','budget','privacy','accounts','links','links_audit',
-    'subscription','subscription_audit','observer','release','release_audit',
-    'quota','rollout','rollout_audit','cutover','apple_proofs')
-ALL_STORES = PEER_NAMES + STORE_NAMES
+from lite_native_schema import (PEER_NAMES, ALL_STORES, exact, text, validate_commerce_scope,
+                                validate_control_namespace, validate_native_prefix)
 BUNDLE='com.woundai.lite'
-
-
-def exact(value, fields):
-    if type(value) is not dict or set(value)!=set(fields.split()):
-        raise ValueError('native configuration fields differ')
-    return value
-
-
-def text(value, pattern):
-    if type(value) is not str or re.fullmatch(pattern,value) is None:
-        raise ValueError('native configuration value invalid')
-    return value
 
 
 def pinned_file(root, reference, maximum, *, mount=None):
@@ -73,15 +61,19 @@ def pinned_file(root, reference, maximum, *, mount=None):
     return raw
 
 
-def preflight(raw, *, expected_config, expected_source, expected_image, secrets, clock):
+def preflight(raw, *, expected_config, expected_source, expected_image, secrets, clock, iap_environment='Sandbox'):
     _hex(expected_config);_hex(expected_source,40);_hex(expected_image)
     if type(raw) is not bytes or not 1<=len(raw)<=256*1024 or hashlib.sha256(raw).hexdigest()!=expected_config:
         raise ValueError('pinned bounded native configuration required')
     c=loads_json_object_strict(raw.decode('utf-8'))
     exact(c,'schema enabled namespace deployment app apple budgets buckets stores controls secrets model'
-          + (' key_preparation' if 'key_preparation' in c else ''))
-    if c['schema'] not in ('lite-native-startup/1', 'lite-native-startup/2') or c['enabled'] is not True:
-        raise ValueError('explicit native Sandbox enablement required')
+          + (' key_preparation' if 'key_preparation' in c else '')
+          + (' grant_keys' if 'grant_keys' in c else ''))
+    production = c['schema'] == 'lite-native-startup/4'
+    if c['schema'] not in ('lite-native-startup/1', 'lite-native-startup/2', 'lite-native-startup/3', 'lite-native-startup/4') or c['enabled'] is not True:
+        raise ValueError('explicit native enablement required')
+    if iap_environment != ('Production' if production else 'Sandbox'):
+        raise ValueError('native schema differs from trusted subscription deployment')
     _subject(c['namespace'])
     d=exact(c['deployment'],'source image project project_number service_account keyring')
     if d['source']!=expected_source or d['image']!=expected_image:
@@ -90,6 +82,10 @@ def preflight(raw, *, expected_config, expected_source, expected_image, secrets,
     text(d['project_number'],r'[1-9][0-9]{5,19}')
     text(d['service_account'],r'[a-z][a-z0-9-]{4,28}[a-z0-9]@'+re.escape(d['project'])+r'\.iam\.gserviceaccount\.com')
     text(d['keyring'],r'projects/'+re.escape(d['project'])+r'/locations/asia-east1/keyRings/[A-Za-z0-9_-]+')
+    shared = c['schema'] in ('lite-native-startup/3', 'lite-native-startup/4')
+    if shared != ('grant_keys' in c) or (shared and 'key_preparation' in c):
+        raise ValueError('shared keys require separate shared-key mounts and no per-account preparation')
+    if shared: shared_settings(c['grant_keys'], d['keyring'])
     if 'key_preparation' in c:
         prep=exact(c['key_preparation'],'origin')
         text(prep['origin'],r'https://[a-z0-9][a-z0-9-]+\.a\.run\.app')
@@ -98,9 +94,11 @@ def preflight(raw, *, expected_config, expected_source, expected_image, secrets,
         raise ValueError('explicit Lite app required')
     text(a['team'],r'[A-Z0-9]{10}');text(a['version'],r'[1-9][0-9]{0,9}')
     text(a['attest_audience'],r'[a-z0-9-]{1,64}')
+    validate_commerce_scope(iap_environment, c['namespace'], a['attest_audience'])
     apple=exact(c['apple'],'environment product oauth_key_id api_key_id issuer_id roots')
-    if apple['environment']!='Sandbox':raise ValueError('candidate accepts Sandbox subscriptions only')
-    policy=ApplePolicy(BUNDLE,a['app_id'],apple['product'],'Sandbox');policy.validate()
+    if apple['environment'] != iap_environment:
+        raise ValueError('mounted Apple policy differs from trusted subscription deployment')
+    policy=ApplePolicy(BUNDLE,a['app_id'],apple['product'],iap_environment);policy.validate()
     for k in ('oauth_key_id','api_key_id'):text(apple[k],r'[A-Z0-9]{10}')
     if apple['oauth_key_id'] == apple['api_key_id']:
         raise ValueError('separate Apple signing key IDs required')
@@ -118,10 +116,10 @@ def preflight(raw, *, expected_config, expected_source, expected_image, secrets,
     if type(c['stores']) is not dict or set(c['stores'])!=set(ALL_STORES):
         raise ValueError('complete explicit native state locations required')
     locations=[]
-    for loc in c['stores'].values():
+    for role, loc in c['stores'].items():
         exact(loc,'bucket prefix')
         if loc['bucket'] not in c['buckets']:raise ValueError('unlisted bucket')
-        text(loc['prefix'],r'lite-native/[a-z0-9_-]{1,64}/[a-z0-9_-]{1,64}')
+        validate_native_prefix(iap_environment, role, loc['prefix'])
         locations.append(('gcs',loc['bucket'],loc['prefix']))
     if set(x[1] for x in locations)!=set(c['buckets']):raise ValueError('unused bucket')
     if any(overlaps(x,y) for i,x in enumerate(locations) for y in locations[i+1:]):
@@ -133,6 +131,8 @@ def preflight(raw, *, expected_config, expected_source, expected_image, secrets,
         keys.append({k:base64.b64decode(v,validate=True) for k,v in control[field].items()})
     evidence=SignedEvidence(*keys,clock=clock)
     release=validate_release(control['release']);usage=validate_usage(control['usage'])
+    for namespace in (release['namespace'], usage['namespace']):
+        validate_control_namespace(iap_environment, namespace)
     baselines=validate_baselines(control['baselines'],usage)
     active=digest(asdict(policy))
     if (release['source']!=expected_source or release['image']!=expected_image
@@ -141,7 +141,7 @@ def preflight(raw, *, expected_config, expected_source, expected_image, secrets,
             or release['usage_namespace']!=usage['namespace'] or release['fence']!=usage['writer_fence_sha256']):
         raise ValueError('subscription/release/usage pins differ')
     secret_refs=exact(c['secrets'],'identity oauth api')
-    separate_mounts = c['schema'] == 'lite-native-startup/2'
+    separate_mounts = c['schema'] != 'lite-native-startup/1'
     blobs = {role: pinned_file(secrets, ref, 16384, mount=role if separate_mounts else None)
              for role, ref in secret_refs.items()}
     if len(blobs['identity']) != 32 or (not separate_mounts and len({v['file'] for v in secret_refs.values()}) != 3):
@@ -190,14 +190,13 @@ class CloudProviders:
         self.kms=RuntimeKMSSession(AuthorizedSession(self.credentials))
     def bucket(self,name):return self.client.bucket(name)
     def identity_checked(self,c):
-        if self.credentials.service_account_email!=c['deployment']['service_account']:
-            raise ValueError('runtime service identity differs')
+        verify_attached_identity(c['deployment'])
     def state(self,bucket,prefix):return GCSStateStore(bucket,prefix=prefix)
     def apple(self,policy,roots,raw_key,c):
         from appstoreserverlibrary.api_client import AppStoreServerAPIClient
         from appstoreserverlibrary.models.Environment import Environment
         a=c['apple']
-        return apple_verifier(policy,roots),AppStoreServerAPIClient(raw_key,a['api_key_id'],a['issuer_id'],BUNDLE,Environment.SANDBOX)
+        return apple_verifier(policy,roots),AppStoreServerAPIClient(raw_key,a['api_key_id'],a['issuer_id'],BUNDLE,Environment(policy.environment))
     def identity(self,clock):return RefreshingAppleIdentityVerifier(audience=BUNDLE,clock=clock)
     def oauth(self,secret):return AppleOAuthProvider(client_id=BUNDLE,client_secret=secret)
     def readiness(self,c,scope):
@@ -213,16 +212,17 @@ class CloudProviders:
 
 
 def build_native_runtime(raw, *, expected_config, expected_source, expected_image,
-                         secrets, package, providers=None, clock=lambda:int(time.time())):
+                         secrets, package, providers=None, clock=lambda:int(time.time()), iap_environment='Sandbox'):
     """No IAM, activation, migration, observer publication or cleanup on startup.
 
     Reading the pinned, already-activated policy is required. Missing policy is
     an operator task, never interpreted as approval to start a fresh deployment.
     """
     c,policy,evidence,secret,blobs,roots=preflight(raw,expected_config=expected_config,
-        expected_source=expected_source,expected_image=expected_image,secrets=secrets,clock=clock)
+        expected_source=expected_source,expected_image=expected_image,secrets=secrets,clock=clock,iap_environment=iap_environment)
     p=CloudProviders() if providers is None else providers
     model=p.model(package,c['model']['preprocessing_sha256'])
+    p.identity_checked(c)
     p.connect(c)
     buckets={}
     for name,meta in c['buckets'].items():
@@ -230,7 +230,6 @@ def build_native_runtime(raw, *, expected_config, expected_source, expected_imag
         checked=validate_bucket_policy(b._properties,name=name,project_number=c['deployment']['project_number'],role='security',location='ASIA-EAST1')
         if checked['metageneration']!=meta['metageneration']:raise ValueError('bucket policy changed since review')
         buckets[name]=b
-    p.identity_checked(c)
     stores={k:p.state(buckets[v['bucket']],v['prefix']) for k,v in c['stores'].items()}
     verifier,client=p.apple(policy,roots,blobs['api'],c)
     authority=AppleSubscriptionAuthority(policy=policy,verifier=verifier,client=client,proof_store=stores['apple_proofs'],clock=clock)
@@ -250,29 +249,68 @@ def build_native_runtime(raw, *, expected_config, expected_source, expected_imag
     account_scope=digest(dict(namespace=c['namespace'],issuer='https://appleid.apple.com',audience=BUNDLE,
         identity_key_sha256=hashlib.sha256(blobs['identity']).hexdigest()))
     readiness=p.readiness(c,account_scope) if 'key_preparation' in c else None
+    shared = c['schema'] in ('lite-native-startup/3', 'lite-native-startup/4')
+    provider = (RotatingGrantKeyProvider(session=p.kms,keyring=c['deployment']['keyring'],
+        **shared_settings(c['grant_keys'],c['deployment']['keyring'])) if shared else
+        GoogleGrantKeyProvider(session=p.kms,keyring=c['deployment']['keyring']))
     return compose_native_backend(enabled=True,runtime=runtime,rollout=rollout,security=security,budget=budget,
         privacy=PrivacyState(stores['privacy']),verifier=p.identity(clock),oauth=p.oauth(secret),
-        key_provider=GoogleGrantKeyProvider(session=p.kms,keyring=c['deployment']['keyring']),
+        key_provider=provider,
         stores={k:stores[k] for k in STORE_NAMES},namespace=c['namespace'],identity_key=blobs['identity'],
-        inference=model.raster,model_version=model.version,key_readiness=readiness)
+        inference=model.raster,model_version=model.version,key_readiness=readiness,shared_keys=shared,
+        iap_environment=iap_environment)
 
 
 def application(environment=None):
     """Gunicorn factory: missing deployment pins refuse startup; no auto-defaults."""
     import os
     env=os.environ if environment is None else environment
-    required=('LITE_NATIVE_CONFIG','LITE_NATIVE_CONFIG_SHA256','LITE_NATIVE_SOURCE',
-              'LITE_NATIVE_IMAGE_SHA256','LITE_NATIVE_SECRET_DIR')
+    def mounted(name, maximum):
+        path = Path(env.get(name, ''))
+        if not path.is_absolute() or path.is_symlink() or not path.is_file():
+            raise ValueError('bounded mounted configuration required')
+        with path.open('rb') as handle:
+            data = handle.read(maximum + 1)
+        if not 0 < len(data) <= maximum:
+            raise ValueError('bounded mounted configuration required')
+        return data
+
+    if not env.get('LITE_NATIVE_CONFIG'):
+        raise ValueError('explicit native deployment configuration required')
+    raw = mounted('LITE_NATIVE_CONFIG', 256*1024)
+    iap_environment = env.get('LITE_NATIVE_IAP_ENVIRONMENT', 'Sandbox')
+    if iap_environment not in ('Sandbox', 'Production'):
+        raise ValueError('explicit subscription environment required')
+    if iap_environment == 'Production' and env.get('LITE_INTERNAL_OWNER_MODE') is not None:
+        raise ValueError('the production profile requires the general service entry')
+    if env.get('LITE_INTERNAL_OWNER_MODE') == 'owner-enrollment':
+        from lite_owner_enrollment import build
+        business_settings = ('LITE_NATIVE_SECRET_DIR', 'LITE_INTERNAL_ACCOUNT_SHA256',
+                             'LITE_INTERNAL_INSTALLATION_SHA256', 'LITE_INTERNAL_REVIEW_UNTIL',
+                             'LITE_RESEARCH_LINK_FILE', 'LITE_RESEARCH_LINK_SHA256')
+        if any(key in env for key in business_settings) or env.get('LITE_RESEARCH_CAPTURE_ENABLED', '0') != '0':
+            raise ValueError('enrollment requires a separate revision')
+        return build(raw, mounted('LITE_OWNER_ENROLLMENT_PLAN', 4096),
+                     plan_sha=env['LITE_OWNER_ENROLLMENT_PLAN_SHA256'], config_sha=env['LITE_NATIVE_CONFIG_SHA256'],
+                     source=env['LITE_NATIVE_SOURCE'], image=env['LITE_NATIVE_IMAGE_SHA256'])
+    if any(key in env for key in ('LITE_OWNER_ENROLLMENT_PLAN','LITE_OWNER_ENROLLMENT_PLAN_SHA256')):
+        raise ValueError('explicit owner enrollment mode required')
+    required=('LITE_NATIVE_CONFIG_SHA256','LITE_NATIVE_SOURCE','LITE_NATIVE_IMAGE_SHA256','LITE_NATIVE_SECRET_DIR')
     if any(type(env.get(k)) is not str or not env[k] for k in required):
         raise ValueError('explicit native deployment configuration required')
-    path=Path(env['LITE_NATIVE_CONFIG'])
-    if not path.is_absolute() or path.is_symlink() or not path.is_file() or path.stat().st_size>256*1024:
-        raise ValueError('bounded mounted configuration required')
-    raw=path.read_bytes()
     try:
+        from lite_attest_http import InternalOwner
+        from lite_research_issuer import settings as issuer_settings
+        internal_owner=InternalOwner.configured(env,'native')
+        link_signer=issuer_settings(env,'native')
+        research_source = env.get('LITE_RESEARCH_CAPTURE_ENABLED', '0')
+        if research_source not in ('0', '1'): raise ValueError('invalid research capture setting')
         return build_native_runtime(raw,expected_config=env['LITE_NATIVE_CONFIG_SHA256'],
             expected_source=env['LITE_NATIVE_SOURCE'],expected_image=env['LITE_NATIVE_IMAGE_SHA256'],
-            secrets=env['LITE_NATIVE_SECRET_DIR'],package=Path(__file__).parent).create_app()
+            secrets=env['LITE_NATIVE_SECRET_DIR'],package=Path(__file__).parent,
+            iap_environment=iap_environment).create_app(
+                link_signer=link_signer, research_source_enabled=research_source=='1',
+                internal_owner=internal_owner)
     except Exception:
         # Never emit provider response bodies, mounted key bytes or account rows.
         raise RuntimeError('native candidate startup failed; preserve configuration and audit') from None

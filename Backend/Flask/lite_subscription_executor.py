@@ -76,11 +76,16 @@ class StoredObservation:
     def __init__(self, store, evidence, namespace):
         self.store, self.evidence, self.namespace = store, evidence, _subject(namespace)
 
-    def observe(self, manifest, *, drained=False, manifest_digest=None):
+    def observe(self, manifest, *, drained=False, manifest_digest=None,
+                expected_signer=None, expected_envelope_digest=None):
         try:
             row = self.store.load(key('observation', self.namespace))
             if row is None: raise EvidenceUnavailable('observer record absent')
             p = self.evidence.verify(row[1], 'observation')
+            if expected_signer is not None and row[1]['key_id'] != expected_signer:
+                raise EvidenceUnavailable('bootstrap and subscription observers differ')
+            if expected_envelope_digest is not None and digest(row[1]) != expected_envelope_digest:
+                raise EvidenceUnavailable('subscription observation differs from the signed bootstrap reference')
             fields = {'kind','namespace','manifest','source','image','inventory','fence','legacy_disabled',
                       'legacy_inflight','migration_inflight','stable_reader','issued_at','expires_at'}
             if (set(p) != fields or any(type(p[k]) is not bool for k in ('legacy_disabled','stable_reader'))

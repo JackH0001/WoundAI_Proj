@@ -1,6 +1,6 @@
 import Foundation
 
-enum LitePurchaseFailure: Error, Equatable { case invalid, accountMismatch, unavailable, journalConflict, offerChanged }
+enum LitePurchaseFailure: Error, Equatable { case invalid, accountMismatch, accountChanged, unavailable, journalConflict, offerChanged, contextExpired, contextServiceUnavailable, associationServiceUnavailable, purchaseDistributionUnavailable }
 
 /// Only the reviewed one-month product is offered. Storefront belongs to the
 /// quote, even where two storefronts use the same currency and display price.
@@ -18,6 +18,11 @@ struct LitePurchaseContext: Codable, Equatable, Sendable {
     let app_account_token: String, registration_sha256: String, scope_sha256: String
     let product_id: String, environment: String
     let created_at: Int, expires_at: Int
+    func isCurrent(at date: Date) -> Bool {
+        let time = Int(date.timeIntervalSince1970)
+        return created_at <= time && time < expires_at
+    }
+
     func validate() throws {
         guard v == 1, LiteServiceBytes.hex(operation,32),
               LiteAttestClient.matches(installation,"[A-Za-z0-9_-]{1,128}"),
@@ -89,17 +94,36 @@ struct LiteSignedPurchaseTransport: LiteAuthenticatedTransport {
         self.origin=origin; self.environment=environment; self.transport=transport
     }
     func installation() async throws -> String { try await transport.installation() }
+    private struct ServiceOutage: Decodable {
+        let error: String
+        let keep_local: Bool
+    }
     private func send<T: Decodable>(_ path: String, body: [String:String], owner: String, as type:T.Type) async throws -> T {
         guard try await installation() == owner else { throw LitePurchaseFailure.accountMismatch }
         var request = URLRequest(url:origin.appendingPathComponent("api/v1/lite/purchase/"+path))
         request.httpMethod="POST";request.setValue("application/json",forHTTPHeaderField:"Content-Type")
         request.httpBody=try JSONEncoder().encode(body);request.timeoutInterval=30
-        let (data,response)=try await transport.send(request,installation:owner)
+        let data: Data, response: HTTPURLResponse
+        do {
+            (data,response) = try await transport.send(request,installation:owner)
+        } catch let error as URLError where path == "confirm" && error.failingURL == request.url &&
+            [.timedOut, .networkConnectionLost, .notConnectedToInternet].contains(error.code) {
+            throw LitePurchaseFailure.associationServiceUnavailable
+        }
         guard try await installation() == owner, data.count <= 20000,
               response.url?.scheme == origin.scheme, response.url?.host == origin.host,
               response.url?.port == origin.port, response.url?.path == request.url?.path,
-              response.url?.query == nil, response.url?.fragment == nil, response.url?.user == nil, response.url?.password == nil,
-              response.statusCode == 200 else { throw LitePurchaseFailure.unavailable }
+              response.url?.query == nil, response.url?.fragment == nil, response.url?.user == nil,
+              response.url?.password == nil else { throw LitePurchaseFailure.unavailable }
+        if LiteAppVerificationFailure.matches(response, body: data) { throw LiteAppVerificationFailure.rejected }
+        if let wait = LiteServiceBudgetWait(response: response, data: data) { throw wait }
+        if response.statusCode == 503, response.mimeType == "application/json",
+           let problem = try? JSONDecoder().decode(ServiceOutage.self, from: data),
+           problem.error == "lite_purchase_unconfirmed", problem.keep_local {
+            if path == "confirm" { throw LitePurchaseFailure.associationServiceUnavailable }
+            if path == "context", body["mode"] == nil { throw LitePurchaseFailure.contextServiceUnavailable }
+        }
+        guard response.statusCode == 200 else { throw LitePurchaseFailure.unavailable }
         return try JSONDecoder().decode(type,from:data)
     }
     func context(operation: String, existingOnly: Bool = false) async throws -> LitePurchaseContext {
@@ -124,9 +148,15 @@ struct LitePurchaseCheckpoint: Codable, Equatable {
     let version: Int, origin: String, context: LitePurchaseContext
     var event: LitePurchaseEvent?, acknowledgment: LitePurchaseAcknowledgment?
     var finished = false
+    // A per-account lookup record points to the original transaction journal.
+    var retryTransaction: String?
     func validate() throws {
         try context.validate()
         guard version == 1, URL(string:origin)?.scheme == "https" else { throw LitePurchaseFailure.invalid }
+        if let retryTransaction {
+            guard event == nil, acknowledgment == nil, !finished,
+                  LiteAttestClient.matches(retryTransaction, "[0-9]{1,32}") else { throw LitePurchaseFailure.invalid }
+        }
         if let event { try event.validate(context) }
         if let acknowledgment {
             guard let event else { throw LitePurchaseFailure.invalid }
@@ -137,46 +167,232 @@ struct LitePurchaseCheckpoint: Codable, Equatable {
 }
 
 enum LitePurchaseOutcome { case completed(LitePurchaseEvent), pending, cancelled }
-enum LitePurchaseUpdate: Sendable { case event(LitePurchaseEvent), invalid }
+enum LitePurchaseUpdate: Sendable { case event(LitePurchaseEvent), revoked(LitePurchaseEvent), invalid }
 
 @MainActor protocol LitePurchaseProvider {
     func monthlyOffer() async throws -> LiteMonthlyOffer
-    func purchase(offer: LiteMonthlyOffer, token: UUID) async throws -> LitePurchaseOutcome
+    func purchase(offer: LiteMonthlyOffer, token: UUID, checkAccount: @MainActor () throws -> Void) async throws -> LitePurchaseOutcome
     func knownPurchases() async throws -> [LitePurchaseEvent]
     func restore() async throws -> [LitePurchaseEvent]
     func unfinished() async throws -> [LitePurchaseEvent]
     func updates() -> AsyncStream<LitePurchaseUpdate>
     func finish(_ event: LitePurchaseEvent) async throws
+    func finishedEntitlementDeadline(for event: LitePurchaseEvent) -> Date?
+}
+
+extension LitePurchaseProvider {
+    func finishedEntitlementDeadline(for event: LitePurchaseEvent) -> Date? { nil }
 }
 
 /// Server acknowledgment is persisted before StoreKit finish. No local paid flag.
 @MainActor final class LiteNativePurchaseStore: ObservableObject {
-    @Published private(set) var message="請先確認服務帳號；訂閱與研究同意分開處理。"
-    @Published private(set) var busy=false
+    static let appUpdateMessage = "服務無法驗證這部裝置的 App。請檢查是否有更新，再回到 Plus 方案繼續。"
+    private static let transactionUpdateMessage = "服務無法驗證這部裝置的 App，訂閱關聯仍待確認。請檢查是否有更新，再用原服務帳號按「恢復購買」。"
+    private enum Feedback {
+        case general(String)
+        case account(LiteNativeSession.PurchaseAccount, String)
+        case wait(LiteNativeSession.PurchaseAccount?, BudgetHold)
+        case restoreSignInAgain
+    }
+    /// One scoped retry deadline. It carries no entitlement, purchase acknowledgment or grant.
+    private struct BudgetHold: Codable {
+        enum Action: String, Codable { case buy, restore, unfinished }
+        let action: Action
+        let received: Date
+        let seconds: Int
+        var deadline: Date { received.addingTimeInterval(Double(seconds)) }
+
+        func text(at date: Date, locale: Locale) -> String {
+            let left = Int(ceil(max(0, min(deadline.timeIntervalSince(date), Double(seconds)))))
+            var parts: [LiteServiceCopy.Piece] = []
+            if left == 1 {
+                parts.append(.init("訂閱服務忙碌，請等 1 秒。"))
+            } else if left >= 7_200 && left % 3_600 == 0 {
+                parts.append(.init("訂閱服務忙碌，請等 %@ 小時。", [String(left / 3_600)]))
+            } else if left >= 120 {
+                parts.append(.init("訂閱服務忙碌，請等約 %@ 分鐘。", [String((left + 59) / 60)]))
+            } else if left > 0 {
+                parts.append(.init("訂閱服務忙碌，請等 %@ 秒。", [String(left)]))
+            }
+            switch action {
+            case .buy: parts.append(.init("再按「訂閱」確認月費。"))
+            case .restore: parts.append(.init("再用原服務帳號按「恢復購買」。"))
+            case .unfinished: parts.append(.init("再按「核對未完成購買」接續原交易。"))
+            }
+            return LiteServiceCopy.Message(pieces: parts).render(locale: locale)
+        }
+    }
+    @Published private var feedback = Feedback.general("")
+    private(set) var message: String {
+        get {
+            switch feedback {
+            case .general(let text), .account(_, let text): return text
+            case .wait(_, let hold): return hold.text(at: now(), locale: Locale(identifier: "zh-Hant"))
+            case .restoreSignInAgain: return "請重新登入原服務帳號，再按「恢復購買」。"
+            }
+        }
+        set { feedback = .general(newValue) }
+    }
+    func message(for account: LiteNativeSession.PurchaseAccount) -> String? {
+        if case .account(let owner, _) = feedback, owner != account { return nil }
+        if case .wait(let owner?, _) = feedback, owner != account { return nil }
+        return message.isEmpty ? nil : message
+    }
+    func presentedMessage(for account: LiteNativeSession.PurchaseAccount, at date: Date, locale: Locale) -> String? {
+        guard let source = message(for: account) else { return nil }
+        if case .wait(_, let hold) = feedback { return hold.text(at: date, locale: locale) }
+        return LiteServiceCopy.text(source, locale: locale)
+    }
+    func budgetDeadline(for account: LiteNativeSession.PurchaseAccount) -> Date? {
+        guard case .wait(let owner, let hold) = feedback, owner == nil || owner == account,
+              hold.deadline > now() else { return nil }
+        return hold.deadline
+    }
+    var restoreSignInHint: String? {
+        if case .restoreSignInAgain = feedback { return message }
+        return nil
+    }
+    func clearRestoreSignInHint() {
+        if case .restoreSignInAgain = feedback { message = "" }
+    }
+    enum Activity {
+        case purchasing, restoring, recheckingEntitlements, checkingTransactions, observingTransactions
+
+        var progress: String {
+            switch self {
+            case .purchasing: return "正在處理訂閱…"
+            case .restoring: return "正在恢復既有訂閱…"
+            case .recheckingEntitlements: return "已與 Apple 同步，正在再次查看訂閱權益…"
+            case .checkingTransactions: return "正在查詢未完成的交易…"
+            case .observingTransactions: return "正在查看既有訂閱，完成後即可操作。"
+            }
+        }
+    }
+
+    @Published private(set) var activity: Activity?
+    var busy: Bool { activity != nil }
     @Published private(set) var offer: LiteMonthlyOffer?
     @Published private(set) var loadingOffer = false
+    @Published private(set) var confirmedUpdates = 0
+    private struct PendingAssociation {
+        let account: LiteNativeSession.PurchaseAccount
+        let transaction: String
+        let original: String
+        let deadline: Date
+    }
+    @Published private var pendingAssociation: PendingAssociation? { didSet { associationRevision += 1 } }
+    private var associationRevision = 0
+    // Reject an older entitlement lookup after a verified revocation arrives.
+    private var revocationRevision = 0
+    func awaitsAssociation(for account: LiteNativeSession.PurchaseAccount, at date: Date) -> Bool {
+        guard let pendingAssociation else { return false }
+        return pendingAssociation.account == account && accountGeneration() == account.generation && date < pendingAssociation.deadline
+    }
     let service: any LitePurchaseService, provider: any LitePurchaseProvider, journal: any LiteServiceJournal
     private let now: () -> Date
+    private let accountGeneration: () -> Int
     private var processing=Set<String>()
     private var listener: Task<Void,Never>?
-    init(service: any LitePurchaseService,provider: any LitePurchaseProvider,journal: any LiteServiceJournal,now:@escaping ()->Date=Date.init) {
+    private var listeningToken: String?
+    private var listeningGeneration: Int?
+    init(service: any LitePurchaseService,provider: any LitePurchaseProvider,journal: any LiteServiceJournal,
+         accountGeneration: @escaping () -> Int, now:@escaping ()->Date=Date.init) {
         self.service=service;self.provider=provider;self.journal=journal;self.now=now
+        self.accountGeneration = accountGeneration
+    }
+    private func checkAccount(_ generation: Int) throws {
+        guard generation == accountGeneration() else { throw LitePurchaseFailure.accountChanged }
     }
     deinit { listener?.cancel() }
     private func id(_ s:String)->String { String(LiteServiceBytes.hash(Data(s.utf8)).prefix(32)) }
+    private func transactionKey(_ transaction: String, environment: String, installation: String) -> String {
+        id([service.origin.absoluteString, installation, environment, transaction].joined(separator: "\0"))
+    }
+    private func savedEvent(_ transaction: String, environment: String, installation: String) async throws -> (Data, LitePurchaseCheckpoint)? {
+        let key = transactionKey(transaction, environment: environment, installation: installation)
+        guard let data = try await journal.load(key) else { return nil }
+        let record = try JSONDecoder().decode(LitePurchaseCheckpoint.self, from: data)
+        try record.validate()
+        guard record.origin == service.origin.absoluteString, record.context.installation == installation,
+              record.context.environment == environment, record.event?.transaction == transaction else {
+            throw LitePurchaseFailure.accountMismatch
+        }
+        return (data, record)
+    }
+    private func budgetKey(installation: String, token: String) -> String {
+        id(["purchase-budget", service.origin.absoluteString, installation, token].joined(separator: "\0"))
+    }
+
+    private func remember(_ wait: LiteServiceBudgetWait, for account: LiteNativeSession.PurchaseAccount?, action: BudgetHold.Action) async {
+        let hold = BudgetHold(action: action, received: now(), seconds: wait.seconds)
+        guard let account else { feedback = .wait(nil, hold); return }
+        guard accountGeneration() == account.generation else { return }
+        feedback = .wait(account, hold)
+        do {
+            let installation = try await service.installation()
+            try checkAccount(account.generation)
+            let key = budgetKey(installation: installation, token: account.token)
+            let old = try await journal.load(key)
+            if let old, let prior = try? JSONDecoder().decode(BudgetHold.self, from: old),
+               (1...86_400).contains(prior.seconds), prior.deadline > hold.deadline,
+               prior.deadline.timeIntervalSince(now()) <= 86_400 {
+                if accountGeneration() == account.generation { feedback = .wait(account, prior) }
+                return
+            }
+            try await journal.replace(key, expected: old, with: JSONEncoder().encode(hold))
+        } catch {
+            // Keep the in-memory deadline. The service still enforces its own limit.
+        }
+    }
+
+    private func waiting(for account: LiteNativeSession.PurchaseAccount?) async -> Bool {
+        if case .wait(let owner, let held) = feedback, (owner == nil || owner == account),
+           held.deadline > now() { return true }
+        guard let account else { return false }
+        do {
+            let installation = try await service.installation()
+            let key = budgetKey(installation: installation, token: account.token)
+            guard let raw = try await journal.load(key),
+                  accountGeneration() == account.generation else { return false }
+            let saved = try JSONDecoder().decode(BudgetHold.self, from: raw)
+            guard (1...86_400).contains(saved.seconds), saved.deadline > now(),
+                  saved.deadline.timeIntervalSince(now()) <= 86_400 else { return false }
+            feedback = .wait(account, saved)
+            return true
+        } catch {
+            // A display-only hold cannot replace the normal service and StoreKit checks.
+            return false
+        }
+    }
     private func save(_ key:String,_ old:Data?,_ record:LitePurchaseCheckpoint) async throws -> Data {
         try record.validate();let data=try JSONEncoder().encode(record)
         try await journal.replace(key,expected:old,with:data);return data
     }
-    private func context() async throws -> LitePurchaseContext {
+    private func context(for account: LiteNativeSession.PurchaseAccount? = nil, generation: Int) async throws -> LitePurchaseContext {
+        try checkAccount(generation)
         let operation=UUID().uuidString.replacingOccurrences(of:"-",with:"").lowercased()
         let c=try await service.context(operation:operation, existingOnly: false);try c.validate()
         guard c.installation == (try await service.installation()), c.operation == operation,
-              c.created_at <= Int(now().timeIntervalSince1970), c.expires_at > Int(now().timeIntervalSince1970) else { throw LitePurchaseFailure.invalid }
+              c.isCurrent(at: now()) else { throw LitePurchaseFailure.invalid }
+        try checkAccount(generation)
+        if let account, account.token != c.app_account_token { throw LitePurchaseFailure.accountChanged }
         _=try await save(operation,nil,LitePurchaseCheckpoint(version:1,origin:service.origin.absoluteString,context:c))
+        try checkAccount(generation)
         return c
     }
-    private func process(_ event:LitePurchaseEvent,using supplied:LitePurchaseContext?=nil) async throws {
+    private func process(_ event:LitePurchaseEvent,using supplied:LitePurchaseContext?=nil, generation: Int) async throws {
+        let account = LiteNativeSession.PurchaseAccount(generation: generation, token: event.token)
+        if await waiting(for: account) { return }
+        do {
+            try await processTransaction(event, using: supplied, generation: generation)
+        } catch let wait as LiteServiceBudgetWait {
+            let finished = provider.finishedEntitlementDeadline(for: event).map { now() < $0 } == true
+            await remember(wait, for: account, action: finished ? .restore : .unfinished)
+            throw wait
+        }
+    }
+    private func processTransaction(_ event:LitePurchaseEvent,using supplied:LitePurchaseContext?, generation: Int) async throws {
+        try checkAccount(generation)
         let owner=try await service.installation()
         // A saved acknowledgment is scoped to the original service account.
         // Even a finished transaction must match today's explicit restore/buy context.
@@ -184,14 +400,13 @@ enum LitePurchaseUpdate: Sendable { case event(LitePurchaseEvent), invalid }
             guard supplied.installation == owner else { throw LitePurchaseFailure.accountMismatch }
             try event.validate(supplied)
         }
-        let key=id(service.origin.absoluteString+"\0"+owner+"\0"+event.environment+"\0"+event.transaction)
+        let key=transactionKey(event.transaction, environment: event.environment, installation: owner)
         guard processing.insert(key).inserted else { return }
         defer { processing.remove(key) }
-        var old=try await journal.load(key),record:LitePurchaseCheckpoint
-        if let old {
-            record=try JSONDecoder().decode(LitePurchaseCheckpoint.self,from:old);try record.validate()
-            guard record.origin == service.origin.absoluteString, record.context.installation == owner,
-                  record.event?.sameTransaction(as:event) == true else { throw LitePurchaseFailure.accountMismatch }
+        var old: Data?, record: LitePurchaseCheckpoint
+        if let saved = try await savedEvent(event.transaction, environment: event.environment, installation: owner) {
+            (old, record) = saved
+            guard record.event?.sameTransaction(as: event) == true else { throw LitePurchaseFailure.accountMismatch }
             if let supplied, record.context.account_sha256 != supplied.account_sha256 {
                 throw LitePurchaseFailure.accountMismatch
             }
@@ -203,99 +418,414 @@ enum LitePurchaseUpdate: Sendable { case event(LitePurchaseEvent), invalid }
             }
         } else {
             let c:LitePurchaseContext
-            if let supplied { c=supplied } else { c=try await context() }
+            if let supplied { c=supplied } else { c=try await context(generation: generation) }
             try event.validate(c)
             record=LitePurchaseCheckpoint(version:1,origin:service.origin.absoluteString,context:c,event:event)
             old=try await save(key,nil,record)
         }
         guard try await service.installation() == owner else { throw LitePurchaseFailure.accountMismatch }
         if record.acknowledgment == nil {
+            try checkAccount(generation)
+            try Task.checkCancellation()
             let r=try await service.confirm(record.context,event:record.event!);try r.validate(record.context,event)
             record.acknowledgment=r;old=try await save(key,old,record)
         }
         guard try await service.installation() == owner else { throw LitePurchaseFailure.accountMismatch }
         if !record.finished {
+            try checkAccount(generation)
+            try Task.checkCancellation()
             try await provider.finish(event)
             record.finished=true;_=try await save(key,old,record)
         }
-        message="購買與服務帳號關聯已確認；可用次數依伺服器核對，不會重設今日已用額度。"
+        try checkAccount(generation)
+        confirmedUpdates += 1
+        let account = LiteNativeSession.PurchaseAccount(generation: generation, token: record.context.app_account_token)
+        if pendingAssociation?.account == account, pendingAssociation?.original == event.original { pendingAssociation = nil }
+        feedback = .account(account,
+                            "購買與服務帳號關聯已確認；可用次數依伺服器核對，不會重設今日已用額度。")
+        await persistRetry(nil, original: event.original, context: record.context)
     }
-    private func failed(_ e:Error) {
+    private func deviceRejected(for account: LiteNativeSession.PurchaseAccount?, hasTransaction: Bool) {
+        let text = hasTransaction ? Self.transactionUpdateMessage : Self.appUpdateMessage
+        if let account {
+            guard accountGeneration() == account.generation else { return }
+            feedback = .account(account, text)
+        } else {
+            message = text
+        }
+    }
+    private func failed(_ e:Error, recoveryMessage: String = "購買關聯尚未確認，原紀錄與交易保留。請按「核對未完成購買」，不要重複購買。",
+                        account: LiteNativeSession.PurchaseAccount? = nil) {
+        if e is LiteServiceBudgetWait { return }
+        if e is LiteAppVerificationFailure {
+            deviceRejected(for: account, hasTransaction: true)
+            return
+        }
+        if (e as? LitePurchaseFailure) == .accountChanged {
+            message = "服務帳號已變更。請登入原帳號後核對訂閱狀態。"
+            return
+        }
         message = (e as? LitePurchaseFailure) == .accountMismatch ?
-            "購買與目前服務帳號不符，未移轉訂閱或增加額度；請保留原紀錄並核對帳號。" :
-            "購買關聯尚未確認，原紀錄與交易保留。請按「核對未完成購買」，不要重複購買。"
+            "購買與目前服務帳號不符，未移轉訂閱或增加額度；請保留原紀錄並核對帳號。" : recoveryMessage
     }
-    private func reconcileKnown(_ events: [LitePurchaseEvent], using context: LitePurchaseContext) async throws {
-        // Validate the whole StoreKit batch before mutating its first transaction.
-        for event in events { try event.validate(context) }
-        for event in events { try await process(event, using: context) }
+    private func reconcileKnown(_ events: [LitePurchaseEvent], using context: LitePurchaseContext, generation: Int,
+                                snapshotRevision: Int) async {
+        let account = LiteNativeSession.PurchaseAccount(generation: generation, token: context.app_account_token)
+        do {
+            // A complete, verified StoreKit snapshot can invalidate an old local hint
+            // even when its only transaction belongs to a different service account.
+            if let pendingAssociation, pendingAssociation.account == account,
+               !events.contains(where: { $0.token == account.token && $0.original == pendingAssociation.original &&
+                   provider.finishedEntitlementDeadline(for: $0).map { now() < $0 } == true }) {
+                self.pendingAssociation = nil
+                await persistRetry(nil, original: pendingAssociation.original, context: context)
+            }
+            // Validate the whole batch before confirming or finishing any transaction.
+            for event in events { try event.validate(context) }
+            for event in events {
+                do {
+                    try await process(event, using: context, generation: generation)
+                } catch let error where (error as? LitePurchaseFailure) == .associationServiceUnavailable || error is LiteAppVerificationFailure || error is LiteServiceBudgetWait {
+                    if !Task.isCancelled, accountGeneration() == generation, revocationRevision == snapshotRevision,
+                       context.isCurrent(at: now()),
+                       let deadline = provider.finishedEntitlementDeadline(for: event), now() < deadline {
+                        pendingAssociation = PendingAssociation(account: account, transaction: event.transaction,
+                                                                original: event.original, deadline: deadline)
+                        await persistRetry(event.transaction, original: event.original, context: context)
+                    }
+                    throw error
+                } catch LitePurchaseFailure.accountMismatch {
+                    if pendingAssociation?.account == account, pendingAssociation?.original == event.original {
+                        pendingAssociation = nil
+                    }
+                    await persistRetry(nil, original: event.original, context: context)
+                    throw LitePurchaseFailure.accountMismatch
+                }
+            }
+        } catch {
+            // An active entitlement may already be finished on another installation.
+            if !Task.isCancelled { failed(error, recoveryMessage: "訂閱與服務帳號的關聯尚待確認。請稍後再按「恢復購買」。", account: account) }
+        }
+    }
+    private func associationKey(installation: String, token: String) -> String {
+        id(["association-retry", service.origin.absoluteString, installation, token].joined(separator: "\0"))
+    }
+    private func persistRetry(_ transaction: String?, original: String, context: LitePurchaseContext) async {
+        let revision = associationRevision, revocations = revocationRevision
+        let key = associationKey(installation: context.installation, token: context.app_account_token)
+        do {
+            let old = try await journal.load(key)
+            let previous = try old.map { try JSONDecoder().decode(LitePurchaseCheckpoint.self, from: $0) }
+            try previous?.validate()
+            if let previous, previous.origin != service.origin.absoluteString ||
+                previous.context.installation != context.installation || previous.context.app_account_token != context.app_account_token {
+                return
+            }
+            if transaction == nil {
+                guard let prior = previous?.retryTransaction else { return }
+                let saved = try await savedEvent(prior, environment: context.environment, installation: context.installation)
+                guard saved?.1.event?.original == original else { return }
+            }
+            guard revision == associationRevision, revocations == revocationRevision else { return }
+            let pointer = LitePurchaseCheckpoint(version: 1, origin: service.origin.absoluteString, context: context,
+                retryTransaction: transaction)
+            _ = try await save(key, old, pointer)
+        } catch {
+            // The transaction journal remains authoritative. A failed hint write must
+            // not change the outcome of the explicit restore or acknowledge the purchase.
+        }
+    }
+
+    /// A free service balance may arrive after relaunch while a finished Apple
+    /// transaction still needs an explicit restore. This only reads local evidence.
+    func checkSavedAssociation(for account: LiteNativeSession.PurchaseAccount) async throws {
+        let revision = associationRevision, revocations = revocationRevision
+        try checkAccount(account.generation)
+        let owner = try await service.installation()
+        let key = associationKey(installation: owner, token: account.token)
+        guard let data = try await journal.load(key) else { return }
+        let pointer = try JSONDecoder().decode(LitePurchaseCheckpoint.self, from: data)
+        try pointer.validate()
+        guard pointer.origin == service.origin.absoluteString, pointer.context.installation == owner,
+              pointer.context.app_account_token == account.token else { throw LitePurchaseFailure.accountMismatch }
+        guard let previous = pointer.retryTransaction else { return }
+        guard let (_, record) = try await savedEvent(previous, environment: pointer.context.environment, installation: owner),
+              record.context.account_sha256 == pointer.context.account_sha256,
+              let original = record.event, original.token == account.token else { throw LitePurchaseFailure.journalConflict }
+        if record.acknowledgment != nil {
+            if pendingAssociation?.account == account, pendingAssociation?.original == original.original {
+                pendingAssociation = nil
+            }
+            return
+        }
+        let events = try await provider.knownPurchases()
+        var candidate: PendingAssociation?
+        for event in events where event.token == account.token && event.original == original.original {
+            try event.validate(pointer.context)
+            guard let deadline = provider.finishedEntitlementDeadline(for: event), deadline > now() else { continue }
+            candidate = PendingAssociation(account: account, transaction: event.transaction,
+                                           original: event.original, deadline: deadline)
+            break
+        }
+        guard try await service.installation() == owner else { throw LitePurchaseFailure.accountMismatch }
+        try Task.checkCancellation()
+        try checkAccount(account.generation)
+        guard revision == associationRevision, revocations == revocationRevision else { return }
+        pendingAssociation = candidate
+    }
+    func observePurchases(accountToken: String?) async {
+        guard !Task.isCancelled else { return }
+        guard let accountToken else { stopObserving(); return }
+        startObserving(accountToken: accountToken)
+        await reconcile(reportEmpty: false, accountToken: accountToken)
     }
     func loadOffer() async {
-        guard !busy, !loadingOffer else { return }
+        // A background transaction lookup does not use the catalog or start a purchase.
+        guard !loadingOffer, activity == nil || activity == .observingTransactions else { return }
         loadingOffer = true
         defer { loadingOffer = false }
         offer = try? await provider.monthlyOffer()
     }
 
-    func purchase(accepting displayed: LiteMonthlyOffer) async {
+    func purchase(accepting displayed: LiteMonthlyOffer, for account: LiteNativeSession.PurchaseAccount? = nil) async {
         guard !busy, !loadingOffer, offer == displayed else { return }
-        busy = true
-        defer { busy = false }
+        clearRestoreSignInHint()
+        let generation = account?.generation ?? accountGeneration()
+        activity = .purchasing
+        defer { activity = nil }
+        if await waiting(for: account) { return }
         do {
+            try checkAccount(generation)
             let current = try await provider.monthlyOffer()
+            try checkAccount(generation)
             offer = current
             guard current == displayed else {
                 message = "Apple 的訂閱方案已變更。請確認畫面上的新方案後再決定是否訂閱。"
                 return
             }
+        } catch LitePurchaseFailure.accountChanged {
+            failed(LitePurchaseFailure.accountChanged)
+            return
         } catch {
             offer = nil
             message = "目前無法核對 Apple 的商品與價格，尚未開始購買。"
             return
         }
+        let known: [LitePurchaseEvent]
+        let snapshotRevision = revocationRevision
+        do { known = try await provider.knownPurchases() }
+        catch {
+            message = "無法核對 Apple 的既有訂閱，尚未發起新的購買。請稍後再試。"
+            return
+        }
+        let c: LitePurchaseContext
+        do { c = try await context(for: account, generation: generation) }
+        catch LitePurchaseFailure.accountChanged { failed(LitePurchaseFailure.accountChanged); return }
+        catch let wait as LiteServiceBudgetWait {
+            let existing = known.first { $0.token == account?.token }
+            let action: BudgetHold.Action = existing.map {
+                provider.finishedEntitlementDeadline(for: $0).map { now() < $0 } == true ? .restore : .unfinished
+            } ?? .buy
+            await remember(wait, for: account, action: action)
+            return
+        }
+        catch LiteAppVerificationFailure.rejected { deviceRejected(for: account, hasTransaction: false); return }
+        catch LitePurchaseFailure.contextServiceUnavailable {
+            message = "訂閱服務暫時無法使用。這次未開啟 Apple 付款，請稍後回到方案頁查看。"
+            return
+        } catch {
+            message = "服務帳號尚未核對，尚未向 Apple 發起購買。請確認連線並登入原服務帳號後再試。"
+            return
+        }
+        if !known.isEmpty {
+            activity = .checkingTransactions
+            await reconcileKnown(known, using: c, generation: generation, snapshotRevision: snapshotRevision)
+            return
+        }
         do {
-            let known = try await provider.knownPurchases()
-            let c=try await context()
-            if !known.isEmpty {
-                try await reconcileKnown(known, using: c)
-                return
+            let outcome = try await provider.purchase(offer: displayed, token: UUID(uuidString:c.app_account_token)!) {
+                try self.checkAccount(generation)
+                guard c.isCurrent(at: self.now()) else { throw LitePurchaseFailure.contextExpired }
             }
-            switch try await provider.purchase(offer: displayed, token: UUID(uuidString:c.app_account_token)!) {
-            case .completed(let e):try await process(e,using:c)
+            try checkAccount(generation)
+            switch outcome {
+            case .completed(let e):try await process(e,using:c,generation:generation)
             case .pending:message="購買等待核准，尚未增加額度；核准後會核對原交易。"
             case .cancelled:message="已取消購買；原紀錄、額度與研究同意不變。"
             }
+        } catch LitePurchaseFailure.contextExpired {
+            message = "購買前的帳號核對已逾時。請再按一次訂閱，重新核對帳號與月費。"
+        } catch LitePurchaseFailure.purchaseDistributionUnavailable {
+            message = "此版本目前無法開始新的訂閱。您仍可查看方案或恢復既有購買。"
         } catch LitePurchaseFailure.offerChanged {
             offer = nil
             message = "商店或商品資料已變更。請重新讀取價格後再決定是否訂閱。"
-        } catch { failed(error) }
+        } catch { failed(error, account: .init(generation: generation, token: c.app_account_token)) }
     }
-    func restore() async {
-        guard !busy else{return};busy=true;defer{busy=false}
+    func restore(for account: LiteNativeSession.PurchaseAccount? = nil,
+                 currentAccount: (() async -> LiteNativeSession.PurchaseAccount?)? = nil) async {
+        guard !busy else { return }
+        activity = .restoring
+        defer { activity = nil }
+        if await waiting(for: account) { return }
+        message = ""
+        await restoreTransactions(for: account)
+        guard !Task.isCancelled, let account else { return }
+        let result = message
+        if let currentAccount {
+            let current = await currentAccount()
+            guard !Task.isCancelled else { return }
+            guard current == account, accountGeneration() == account.generation else {
+                feedback = .restoreSignInAgain
+                return
+            }
+        }
+        if case .wait = feedback { return }
+        feedback = .account(account, result)
+    }
+
+    private func restoreTransactions(for account: LiteNativeSession.PurchaseAccount?) async {
+        let generation = account?.generation ?? accountGeneration()
+        let c: LitePurchaseContext
+        do { c = try await context(for: account, generation: generation) }
+        catch let wait as LiteServiceBudgetWait {
+            await remember(wait, for: account, action: .restore)
+            return
+        }
+        catch LitePurchaseFailure.accountChanged { failed(LitePurchaseFailure.accountChanged); return }
+        catch LiteAppVerificationFailure.rejected { deviceRejected(for: account, hasTransaction: false); return }
+        catch LitePurchaseFailure.contextServiceUnavailable {
+            message = "訂閱服務暫時無法使用。這次尚未向 Apple 查詢，請稍後再按「恢復購買」。"
+            return
+        } catch {
+            message = "服務帳號尚未核對，尚未向 Apple 查詢既有訂閱。請確認連線並登入原服務帳號後再試。"
+            return
+        }
+        func checkRestoreContext() async throws {
+            try Task.checkCancellation()
+            let installation = try await service.installation()
+            try Task.checkCancellation()
+            try checkAccount(generation)
+            guard installation == c.installation else { throw LitePurchaseFailure.accountMismatch }
+            guard c.isCurrent(at: now()) else { throw LitePurchaseFailure.contextExpired }
+        }
+        let snapshotRevision = revocationRevision
+        var events: [LitePurchaseEvent]
         do {
-            let c=try await context();let events=try await provider.restore()
-            if events.isEmpty { message="沒有找到可恢復的訂閱；未建立新帳號或重設額度。" }
-            try await reconcileKnown(events, using: c)
-        } catch { failed(error) }
+            try await checkRestoreContext()
+            events = try await provider.restore()
+            try await checkRestoreContext()
+            if events.isEmpty {
+                // StoreKit can briefly return an empty entitlement snapshot after sync.
+                // Read it once more without repeating the user-initiated Apple sync.
+                activity = .recheckingEntitlements
+                try await Task.sleep(for: .milliseconds(500))
+                try await checkRestoreContext()
+                events = try await provider.knownPurchases()
+                try await checkRestoreContext()
+            }
+        } catch is CancellationError {
+            return
+        } catch LitePurchaseFailure.contextExpired {
+            message = "恢復購買的帳號核對已逾時。請再按一次「恢復購買」。"
+            return
+        } catch LitePurchaseFailure.accountMismatch {
+            failed(LitePurchaseFailure.accountMismatch)
+            return
+        } catch {
+            guard !Task.isCancelled else { return }
+            guard generation == accountGeneration() else { failed(LitePurchaseFailure.accountChanged); return }
+            message = "未能確認 Apple 的既有訂閱。請稍後再按「恢復購買」。"
+            return
+        }
+        guard !events.isEmpty else {
+            let checked = LiteNativeSession.PurchaseAccount(generation: generation, token: c.app_account_token)
+            if let prior = pendingAssociation, prior.account == checked {
+                pendingAssociation = nil
+                await persistRetry(nil, original: prior.original, context: c)
+            }
+            message = "目前沒有找到可恢復的訂閱。若已訂閱，請在「管理 Apple 訂閱」確認購買帳號後再試。"
+            return
+        }
+        await reconcileKnown(events, using: c, generation: generation, snapshotRevision: snapshotRevision)
     }
-    func reconcile() async {
-        guard !busy else{return};busy=true;defer{busy=false}
-        do { for e in try await provider.unfinished() { try await process(e) } }
-        catch { failed(error) }
+    func reconcile(reportEmpty: Bool = true, accountToken: String? = nil,
+                   for account: LiteNativeSession.PurchaseAccount? = nil) async {
+        let generation = accountGeneration()
+        guard !busy, account == nil || account?.generation == generation else { return }
+        if reportEmpty { clearRestoreSignInHint() }
+        activity = reportEmpty ? .checkingTransactions : .observingTransactions
+        defer { activity = nil }
+        var requested = account ?? accountToken.map { .init(generation: generation, token: $0) }
+        if requested == nil, case .wait(let owner, _) = feedback, owner?.generation == generation {
+            requested = owner
+        }
+        if await waiting(for: requested) { return }
+        var eventAccount: LiteNativeSession.PurchaseAccount?
+        do {
+            let unfinished = try await provider.unfinished()
+            guard account == nil || accountGeneration() == generation else { return }
+            let events = account.map { current in unfinished.filter { $0.token == current.token } } ?? unfinished
+            if events.isEmpty && reportEmpty {
+                if let account {
+                    feedback = .account(account, "目前服務帳號沒有待完成的交易。若已訂閱，請按「恢復購買」。")
+                } else {
+                    message = "Apple 目前沒有待完成的交易。要查找既有訂閱，請按「恢復購買」。"
+                }
+            }
+            for event in events {
+                try Task.checkCancellation()
+                if let accountToken {
+                    guard listeningToken == accountToken else { return }
+                    guard event.token == accountToken else { continue }
+                }
+                eventAccount = .init(generation: generation, token: event.token)
+                try await process(event, generation: generation)
+            }
+        }
+        catch {
+            if !Task.isCancelled, account == nil || accountGeneration() == generation {
+                failed(error, account: eventAccount)
+            }
+        }
     }
-    func startObserving() {
-        guard listener == nil else{return}
+    func startObserving(accountToken: String) {
+        let generation = accountGeneration()
+        guard listeningToken != accountToken || listeningGeneration != generation else { return }
+        stopObserving()
+        if let pendingAssociation, pendingAssociation.account != .init(generation: generation, token: accountToken) {
+            self.pendingAssociation = nil
+        }
+        listeningToken = accountToken
+        listeningGeneration = generation
+        let updates = provider.updates()
         listener=Task { [weak self] in
-            guard let provider=self?.provider else{return}
-            for await update in provider.updates() {
+            for await update in updates {
                 guard !Task.isCancelled else{return}
                 do {
                     switch update {
-                    case .event(let e):try await self?.process(e)
+                    case .revoked(let event), .event(let event):
+                        guard event.token == accountToken, let self, self.accountGeneration() == generation else { continue }
+                        if case .revoked = update {
+                            revocationRevision += 1
+                            if pendingAssociation?.account == .init(generation: generation, token: accountToken),
+                               pendingAssociation?.transaction == event.transaction, pendingAssociation?.original == event.original {
+                                pendingAssociation = nil
+                            }
+                        }
+                        try await process(event, generation: generation)
                     case .invalid:throw LitePurchaseFailure.invalid
                     }
-                } catch { self?.failed(error) }
+                } catch {
+                    if !Task.isCancelled { self?.failed(error, account: .init(generation: generation, token: accountToken)) }
+                }
             }
         }
+    }
+    func stopObserving() {
+        listener?.cancel()
+        listener = nil
+        listeningToken = nil
+        listeningGeneration = nil
     }
 }
