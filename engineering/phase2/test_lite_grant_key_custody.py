@@ -96,6 +96,179 @@ class KeyFixture(Fixture):
         self.d.begin('device-one','d'*32);return self.d.advance(self.who('apple-human-1'))
 
 
+class VaultStartupTests(unittest.TestCase):
+    """Interrupt only the grant vault, after the lifecycle and synthetic KMS are ready."""
+    @classmethod
+    def setUpClass(cls): native.legacy.LinksTests.setUpClass()
+
+    def setUp(self):
+        self.f = KeyFixture(self)
+        self.root = self.f.f.h.f.root
+        self.config = key('apple-grant-config', self.f.b.namespace)
+        self.inventory = key('apple-grant-inventory-required', self.f.b.namespace)
+        self.crypto = key('apple-grant-crypto-mode', self.f.b.namespace)
+
+    def vault(self, name):
+        self.f.g.store = SQLiteStateStore(self.root / (name + '.sqlite'))
+        return self.f.g.store
+
+    def test_indexed_vault_resumes_after_config_commit_lost_response(self):
+        vault = self.vault('lost-config')
+        write = vault.compare_exchange
+
+        def commit_then_stop(k, rev, value):
+            result = write(k, rev, value)
+            if k == self.config:
+                raise StateUnavailable('lost config acknowledgement')
+            return result
+
+        with patch.object(vault, 'compare_exchange', commit_then_stop):
+            with self.assertRaisesRegex(StateUnavailable, 'lost config'):
+                self.f.authority()
+        committed = vault.load(self.config)
+        self.assertIsNotNone(committed)
+        self.f.authority()
+        self.assertEqual(vault.load(self.config), committed)
+        self.assertEqual(vault.load(self.inventory), committed)
+        self.assertEqual(self.f.g.calls, [])
+
+    def test_shared_vault_resumes_before_and_after_each_of_three_writes(self):
+        from test_lite_rotating_grant_keys import SharedFixture
+        f = SharedFixture(self)
+        expected = rows(f.g.store)
+        order = [self.crypto, self.inventory, self.config]
+        self.assertEqual(len(expected), len(order))
+        for index in range(len(order)):
+            for after in (False, True):
+                with self.subTest(index=index, after=after):
+                    path = f.f.h.f.root / f'interrupt-{index}-{after}.sqlite'
+                    f.g.store = vault = SQLiteStateStore(path)
+                    write = vault.compare_exchange
+                    attempts = []
+
+                    def stop(k, rev, value):
+                        attempts.append(k)
+                        self.assertEqual(rev, 0)
+                        if k == order[index] and not after:
+                            raise StateUnavailable('interrupted before write')
+                        ok = write(k, rev, value)
+                        if k == order[index]:
+                            raise StateUnavailable('interrupted after write')
+                        return ok
+
+                    with patch.object(vault, 'compare_exchange', stop):
+                        with self.assertRaisesRegex(StateUnavailable, 'interrupted'):
+                            f.authority()
+                    self.assertEqual(attempts, order[:index+1])
+                    self.assertEqual(len(rows(vault)), index + int(after))
+                    f.g.store = SQLiteStateStore(path)
+                    f.authority()
+                    self.assertEqual(rows(vault), expected)
+                    with patch.object(f.g.store, 'compare_exchange', side_effect=AssertionError('unexpected write')):
+                        f.authority()
+        self.assertEqual((f.g.calls, f.kms.calls), ([], []))
+
+    def test_invalid_lifecycle_never_claims_empty_vault(self):
+        f = self.f
+        vault = self.vault('bad-lifecycle')
+        wrong = SimpleNamespace(binding=f.lifecycle.binding)
+        with patch.object(f, 'lifecycle', wrong), patch.object(f.cipher, 'lifecycle', wrong):
+            with self.assertRaises(ValueError):
+                f.authority()
+        with patch.object(f, 'lifecycle', copy.copy(f.lifecycle)):
+            with self.assertRaises(ValueError):
+                f.authority()
+        with patch.object(f.lifecycle, 'binding', dict(f.lifecycle.binding, namespace='other')):
+            with self.assertRaises(ValueError):
+                f.authority()
+        for invalid in (None, dict(f.cipher.mode, scope='0'*64)):
+            with patch.object(f.cipher, 'mode', invalid):
+                with self.assertRaises(ValueError):
+                    f.authority()
+        self.assertEqual(rows(vault), [])
+
+    def test_marker_drift_before_and_after_publication_is_detected(self):
+        for target in (self.inventory, self.config):
+            with self.subTest(before_publication=target == self.inventory):
+                vault = self.vault('drift-' + target.hex())
+                write = vault.compare_exchange
+
+                def drift(k, rev, value):
+                    ok = write(k, rev, value)
+                    if k == target:
+                        self.assertTrue(write(self.crypto, 1, dict(self.f.cipher.mode, scope='0'*64)))
+                    return ok
+
+                with patch.object(vault, 'compare_exchange', drift):
+                    with self.assertRaisesRegex(StateUnavailable, 'key mode differs'):
+                        self.f.authority()
+                self.assertEqual(vault.load(self.config) is None, target == self.inventory)
+                self.assertEqual(vault.load(self.crypto)[0], 2)
+
+    def test_partial_or_wrong_markers_with_existing_config_never_backfilled(self):
+        values = {k:self.f.g.store.load(k)[1] for k in (self.config, self.inventory, self.crypto)}
+        for i, changes in enumerate(({self.inventory:None}, {self.crypto:None},
+                                     {self.inventory:None, self.crypto:None},
+                                     {self.config:dict(values[self.config], v=True)},
+                                     {self.crypto:dict(values[self.crypto], scope='0'*64)},
+                                     {self.inventory:dict(values[self.inventory], v=True)})):
+            with self.subTest(case=i):
+                vault = self.vault('existing-' + str(i))
+                for k, value in {**values, **changes}.items():
+                    if value is not None:
+                        self.assertTrue(vault.compare_exchange(k, 0, value))
+                before = rows(vault)
+                with self.assertRaises(StateUnavailable):
+                    self.f.authority()
+                self.assertEqual(rows(vault), before)
+
+    def test_real_legacy_grant_rejected_without_migrating_or_deleting(self):
+        f = self.f
+        legacy = GrantCipher(keys={'one':b'v'*32}, current='one')
+        vault = self.vault('legacy')
+        f.g.prepare()
+        f.g.capture(f.g.clone(cipher=legacy))
+        before = rows(vault), rows(f.g.audit)
+        self.assertIsNotNone(vault.load(f.g.grant_key()))
+        with self.assertRaisesRegex(StateUnavailable, 'key migration'):
+            f.authority()
+        with patch.object(f.g, 'cipher', legacy):
+            with self.assertRaisesRegex(StateUnavailable, 'inventory migration'):
+                f.authority()
+        self.assertEqual((rows(vault), rows(f.g.audit)), before)
+        self.assertEqual(f.g.calls, [TOKEN_URL])
+
+    def test_unpublished_indexed_vault_rejects_downgrade(self):
+        for i, k in enumerate((self.crypto, self.inventory)):
+            with self.subTest(case=i):
+                marker = self.f.g.store.load(k)[1]
+                vault = SQLiteStateStore(self.root / f'partial-{i}.sqlite')
+                self.assertTrue(vault.compare_exchange(k, 0, marker))
+                with patch.object(self.f.g, 'store', vault):
+                    with self.assertRaises(StateUnavailable):
+                        self.f.g.clone(cipher=GrantCipher(keys={'old':b'v'*32}, current='old'))
+                self.assertIsNone(vault.load(self.config))
+                self.assertEqual(len(rows(vault)), 1)
+
+    def test_simultaneous_matching_starters_converge_without_overwrite(self):
+        expected = rows(self.f.g.store)
+        vault = self.vault('parallel')
+        write = vault.compare_exchange
+        barrier = threading.Barrier(2, timeout=10)
+
+        def race(k, rev, value):
+            self.assertEqual(rev, 0)
+            if k == self.crypto:
+                barrier.wait()
+            return write(k, rev, value)
+
+        with patch.object(vault, 'compare_exchange', race), ThreadPoolExecutor(2) as pool:
+            starters = [pool.submit(self.f.authority) for _ in range(2)]
+            for starter in starters:
+                self.assertEqual(starter.result().binding, self.f.lifecycle.binding)
+        self.assertEqual(rows(vault), expected)
+
+
 class CustodyTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):native.legacy.LinksTests.setUpClass()

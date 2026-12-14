@@ -91,33 +91,62 @@ class AppleGrantAuthority:
         self.binding = dict(namespace=namespace, issuer=verifier.issuer, audience=verifier.audience,
             identity_key_sha256=hashlib.sha256(identity_key).hexdigest())
         self.lifecycle = lifecycle
-        crypto_mode = key('apple-grant-crypto-mode',namespace)
-        if isinstance(cipher,AccountGrantCipher):
-            if lifecycle is None or cipher.lifecycle is not lifecycle or lifecycle.binding != self.binding:
-                raise ValueError('account key custody requires matching indexed authority')
-            if (store.load(crypto_mode) is None
-                    and store.load(key('apple-grant-config',namespace)) is not None):
-                raise StateUnavailable('legacy grant ciphertext requires reviewed key migration')
-            self.immutable(store,crypto_mode,cipher.mode)
-        elif store.load(crypto_mode) is not None:
-            raise StateUnavailable('account key custody cannot silently downgrade')
-        mode_key = key('apple-grant-inventory-required',namespace)
-        # A previous vault may contain grants from failed/unconfirmed sign-ins,
-        # even when no human-account row exists. Never infer an empty inventory
-        # from only the currently active account/session.
-        if (lifecycle is not None and store.load(mode_key) is None
-                and store.load(key('apple-grant-config',namespace)) is not None):
-            raise StateUnavailable('legacy grant vault requires explicit inventory migration')
-        self.immutable(store, key('apple-grant-config', namespace), dict(v=1, binding=self.binding))
         if lifecycle is not None:
             from lite_account_lifecycle import AccountLifecycle
             if not isinstance(lifecycle,AccountLifecycle) or lifecycle.binding != self.binding:
                 raise ValueError('matching account lifecycle required')
-            self.immutable(store,mode_key,dict(v=1,binding=self.binding))
-        elif store.load(mode_key) is not None:
-            raise StateUnavailable('account grant inventory cannot be silently disabled')
+        account_keys = isinstance(cipher, AccountGrantCipher)
+        if account_keys and (lifecycle is None or cipher.lifecycle is not lifecycle
+                             or type(cipher.mode) is not dict or cipher.mode.get('scope') != lifecycle.scope):
+            raise ValueError('account key custody requires matching indexed authority')
+        self._bind_vault(cipher.mode if account_keys else None)
         for kid, fingerprint in (cipher.fingerprints.items() if isinstance(cipher,GrantCipher) else ()):
             self.immutable(store, key('apple-grant-key', digest([namespace, kid])), dict(v=1, sha256=fingerprint))
+
+    def _bind_vault(self, crypto_mode):
+        config_key = key('apple-grant-config', self.namespace)
+        inventory_key = key('apple-grant-inventory-required', self.namespace)
+        crypto_key = key('apple-grant-crypto-mode', self.namespace)
+        binding = dict(v=1, binding=self.binding)
+
+        def configured(*, publishing=False):
+            # Read in reverse publication order so another identical starter
+            # cannot make a new config look like an unindexed legacy vault.
+            config = self.store.load(config_key)
+            inventory = self.store.load(inventory_key)
+            crypto = self.store.load(crypto_key)
+            if config is not None and digest(config[1]) != digest(binding):
+                raise StateUnavailable('grant vault binding differs')
+            if crypto is not None:
+                if crypto_mode is None:
+                    raise StateUnavailable('account key custody cannot silently downgrade')
+                if digest(crypto[1]) != digest(crypto_mode):
+                    raise StateUnavailable('grant vault key mode differs')
+            elif crypto_mode is not None and (config is not None or inventory is not None or publishing):
+                raise StateUnavailable('legacy grant ciphertext requires reviewed key migration')
+            if inventory is not None:
+                if self.lifecycle is None:
+                    raise StateUnavailable('account grant inventory cannot be silently disabled')
+                if digest(inventory[1]) != digest(binding):
+                    raise StateUnavailable('grant inventory binding differs')
+            elif self.lifecycle is not None and (config is not None or publishing):
+                # Failed sign-ins can leave grants even without an account row.
+                raise StateUnavailable('legacy grant vault requires explicit inventory migration')
+            return config is not None
+
+        if configured():
+            return
+        # Only an unpublished vault may resume. Pin its prerequisites before
+        # publishing config. CAS is per object, so deployments must still
+        # exclude simultaneous starters with different modes or older code.
+        if crypto_mode is not None:
+            self.immutable(self.store, crypto_key, crypto_mode)
+        if self.lifecycle is not None:
+            self.immutable(self.store, inventory_key, binding)
+        if not configured(publishing=True):
+            self.immutable(self.store, config_key, binding)
+            if not configured(publishing=True):
+                raise StateUnavailable('grant vault publication unconfirmed')
 
     def _id(self, installation, operation):
         _subject(installation); _hex(operation, 32)
