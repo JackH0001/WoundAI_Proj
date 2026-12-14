@@ -44,6 +44,16 @@ struct LitePersonalBalance: Decodable, Equatable {
         return now >= Double(as_of) - 60 && now < expiresAt.timeIntervalSince1970
     }
 
+    // Bound reuse by server time as well as elapsed time in the current app.
+    // Avoid the renewal window even if the account generation did not change.
+    func canReuseForDisplay(at date: Date, session: LiteAccountSession) -> Bool {
+        let now = date.timeIntervalSince1970
+        return remaining > 0 && pending == 0 && !attempt_limit_reached
+            && account_sha256 == session.account_sha256 && isFresh(at: date)
+            && now >= Double(as_of) && now < Double(as_of) + 30
+            && now < Double(session.expires_at) - 60
+    }
+
     static func fetch(context: LiteDeletionContext, transport: any LiteAuthenticatedTransport,
                       now: @escaping () -> Date) async throws -> Self {
         try context.validate()
@@ -156,6 +166,8 @@ struct LiteMeasureAllowanceView: View {
     }
     @State private var refresh = 0
     @State private var checked: Query?
+    @State private var requestedRefresh = 0
+    @State private var reused = false
     @State private var balance: LitePersonalBalance?
     @State private var captureChanged = false
     private var query: Query {
@@ -195,7 +207,13 @@ struct LiteMeasureAllowanceView: View {
                         Text(copy.format("額度重置時間：%@", copy.date(Date(timeIntervalSince1970: Double(balance.resets_at)))))
                             .font(.footnote).foregroundStyle(.secondary)
                     }
-                    if balance.pending > 0 { refreshButton }
+                    if reused {
+                        Text(copy.format("核對於 %@；%@ 重置。",
+                                         copy.date(Date(timeIntervalSince1970: Double(balance.as_of)), includesDate: false),
+                                         copy.date(Date(timeIntervalSince1970: Double(balance.resets_at)))))
+                            .font(.footnote).foregroundStyle(.secondary)
+                    }
+                    if balance.pending > 0 || reused { refreshButton }
                 } else {
                     Text(copy.text("今日額度尚未確認。")).font(.footnote)
                     refreshButton
@@ -208,11 +226,14 @@ struct LiteMeasureAllowanceView: View {
             balance = nil
             checked = nil
             guard request.account != nil, request.account?.generation == identity.generation else { return }
-            let result = try? await session.personalBalance()
+            let automatic = request.refresh == requestedRefresh && request.operation == nil
+            requestedRefresh = request.refresh
+            let reply = try? await session.measurementBalance(automatic: automatic)
             guard !Task.isCancelled, query == request else { return }
             checked = request
-            balance = result
-            guard let result else { return }
+            reused = reply?.reused == true
+            balance = reply?.value
+            guard let result = reply?.value else { return }
             // Expire on the UTC boundary or at the snapshot's freshness limit, without polling.
             do { try await Task.sleep(for: .seconds(max(0, result.expiresAt.timeIntervalSinceNow))) }
             catch { return }
@@ -353,7 +374,7 @@ struct LitePersonalBalanceView: View {
         defer { busy = false }
         let start = identity.generation
         do {
-            let balance = try await session.personalBalance()
+            let balance = try await session.personalBalance(forDisplayWhile: { phase == .active })
             guard phase == .active, identity.generation == start else { throw LiteAccountFailure.conflict }
             value = balance
             verifiedGeneration = start

@@ -10,7 +10,26 @@ struct LiteSandboxPermit: Equatable, Sendable {
     let session: LiteAccountSession
 }
 
+/// Kept only in process, never a permit to send a request. The reference
+/// identifies the specific read so a late reply cannot refill a newer slot.
+@MainActor private final class LiteBalanceRead {
+    let context: LiteDeletionContext
+    let generation: Int
+    let purchases: Int
+    let started = ContinuousClock.now
+    var permit: LiteSandboxPermit?
+    var value: LitePersonalBalance?
+
+    init(context: LiteDeletionContext, generation: Int, purchases: Int) {
+        self.context = context
+        self.generation = generation
+        self.purchases = purchases
+    }
+}
+
 @MainActor final class LiteSandboxAccess {
+    fileprivate var lastBalance: LiteBalanceRead?
+    fileprivate var changingBalance = 0
     weak var identity: LiteAccountIdentityStore?
     func authorize(owner: String, ordinary: Bool, reportBudget: Bool = false) async throws -> LiteSandboxPermit? {
         if !ordinary { return nil }
@@ -43,7 +62,7 @@ private struct LiteSandboxScopeTransport: LiteAccountBoundServiceTransport {
     let paths: Set<String>
     let access: LiteSandboxAccess
     let ordinary: Bool
-    var balanceBinding: (account: String, generation: Int)?
+    var balanceBinding: LiteBalanceRead?
     func installation() async throws -> String {
         // Reading the already registered installation never enrolls or renews.
         // Admission is checked around HTTP, not repeatedly for local identity reads.
@@ -64,15 +83,28 @@ private struct LiteSandboxScopeTransport: LiteAccountBoundServiceTransport {
         guard let permit else { throw LiteServiceFailure.conflict }
         return (data, http, permit.session.account_sha256)
     }
-    private func sendScoped(_ request: URLRequest, installation owner: String, expectedAccount: String?) async throws
+    @MainActor private func sendScoped(_ request: URLRequest, installation owner: String, expectedAccount: String?) async throws
         -> (Data, HTTPURLResponse, LiteSandboxPermit?) {
         guard let url = request.url, request.httpMethod == "POST", paths.contains(url.path),
               url == origin.appendingPathComponent(String(url.path.dropFirst())),
               try await installation() == owner else { throw LiteAccountFailure.conflict }
+        // Includes saved-photo recognition, status recovery and purchase confirmation.
+        // A lost reply can still have changed the server. Fence both sides of the await.
+        let mayChange = ordinary && balanceBinding == nil
+        if mayChange {
+            access.lastBalance = nil
+            access.changingBalance += 1
+        }
+        defer {
+            if mayChange {
+                access.lastBalance = nil
+                access.changingBalance -= 1
+            }
+        }
         let permit = try await access.authorize(owner: owner, ordinary: ordinary, reportBudget: balanceBinding != nil)
         if let binding = balanceBinding {
             guard url.path == LitePersonalBalance.path, permit?.generation == binding.generation,
-                  permit?.session.account_sha256 == binding.account else { throw LiteAccountFailure.conflict }
+                  permit?.session.account_sha256 == binding.context.account else { throw LiteAccountFailure.conflict }
         }
         if let expectedAccount, permit?.session.account_sha256 != expectedAccount { throw LiteServiceFailure.conflict }
         let reply: (Data, HTTPURLResponse)
@@ -85,6 +117,7 @@ private struct LiteSandboxScopeTransport: LiteAccountBoundServiceTransport {
         if ordinary {
             guard let permit, await access.matches(permit, owner: owner) else { throw LiteAccountFailure.conflict }
         }
+        balanceBinding?.permit = permit
         return (reply.0, reply.1, permit)
     }
 }
@@ -193,6 +226,7 @@ struct LiteSandboxSignedTransport: LiteAuthenticatedTransport {
             let access = ObservedPurchaseAccess(account: PurchaseAccount(generation: generation, token: token), deadline: deadline)
             if observedPurchaseAccess != access { observedPurchaseAccess = access }
         case .unavailable:
+            access.lastBalance = nil
             observedPurchaseAccess = nil
             return
         case .checking:
@@ -585,7 +619,32 @@ struct LiteSandboxSignedTransport: LiteAuthenticatedTransport {
         return context
     }
 
-    func personalBalance() async throws -> LitePersonalBalance {
+    /// Only the idle measurement tab may reuse a positive display. Purchases,
+    /// sponsor eligibility, manual checks and recognition always use live admission.
+    func measurementBalance(automatic: Bool) async throws -> (value: LitePersonalBalance, reused: Bool) {
+        let generation = identity.generation
+        if automatic, let read = access.lastBalance, let value = read.value,
+           let permit = read.permit, let account = purchaseObservationAccount,
+           account.generation == read.generation, account.token == permit.session.app_account_token,
+           balanceRetryDeadline == nil, !purchases.busy, !identity.busy,
+           try await identity.localServiceContext() == read.context,
+           await access.matches(permit, owner: read.context.installation),
+           access.lastBalance === read, purchaseObservationAccount == account,
+           read.purchases == purchases.confirmedUpdates, !purchases.busy,
+           balanceRetryDeadline == nil,
+           read.started.duration(to: .now) < .seconds(30),
+           value.canReuseForDisplay(at: identity.now(), session: permit.session) {
+            try Task.checkCancellation()
+            return (value, true)
+        }
+        try Task.checkCancellation()
+        guard identity.generation == generation else { throw LiteAccountFailure.conflict }
+        return (try await personalBalance(forDisplayWhile: { true }), false)
+    }
+
+    // Other consumers (Plus and sponsorship) neither consult nor populate the display.
+    func personalBalance(forDisplayWhile visible: () -> Bool = { false }) async throws -> LitePersonalBalance {
+        access.lastBalance = nil
         let generation = identity.generation
         // Only the scoped transport admits this request. It checks the live account
         // (including renewal), then matches the exact permit before and after dispatch.
@@ -598,12 +657,22 @@ struct LiteSandboxSignedTransport: LiteAuthenticatedTransport {
             balanceHold = nil
         }
         var transport = balanceTransport
-        transport.balanceBinding = (context.account, generation)
+        let read = LiteBalanceRead(context: context, generation: generation, purchases: purchases.confirmedUpdates)
+        transport.balanceBinding = read
+        if access.changingBalance == 0, visible() { access.lastBalance = read }
+        defer {
+            if access.lastBalance === read, read.value == nil { access.lastBalance = nil }
+        }
         do {
             let value = try await LitePersonalBalance.fetch(context: context, transport: transport, now: identity.now)
             try Task.checkCancellation()
             guard try await identity.localServiceContext() == context, identity.generation == generation else {
                 throw LiteAccountFailure.conflict
+            }
+            try Task.checkCancellation()
+            if access.lastBalance === read, visible(), let permit = read.permit,
+               value.canReuseForDisplay(at: identity.now(), session: permit.session) {
+                read.value = value
             }
             return value
         } catch let wait as LiteServiceBudgetWait {

@@ -90,6 +90,8 @@ private actor SessionWire: LiteAuthenticatedTransport {
     func denyAppOnAccountPath(_ path: String?) { appDeniedOnAccountPath = path }
     var loginAccount = sessionHash
     func setLoginAccount(_ hash: String) { loginAccount = hash }
+    private var cancelBalancePostflight = false
+    func cancelFinalBalanceRead() { cancelBalancePostflight = true }
     var afterContext: (@Sendable () async -> Void)?
     var beforeInstallation: (@Sendable () async -> Void)?
     var activeWounds = [String](), woundRevision = 0, woundLimit = 5
@@ -175,6 +177,16 @@ private actor SessionWire: LiteAuthenticatedTransport {
             }
         case "account/logout": ended = true; result = ["v": 1, "state": "signed_out", "installation": owner, "operation": operation]
         case "service/balance":
+            if cancelBalancePostflight {
+                cancelBalancePostflight = false
+                // Transport and decoding both verify installation. Cancel at
+                // the next lookup, inside the final local context check.
+                beforeInstallation = {
+                    await self.onNextInstallation {
+                        await self.onNextInstallation { withUnsafeCurrentTask { $0?.cancel() } }
+                    }
+                }
+            }
             XCTAssertEqual(body["account_sha256"] as? String, loginAccount)
             XCTAssertEqual(body["anon_id"] as? String, owner)
             result = ["v":1, "account_sha256":loginAccount, "as_of":sessionTime,
@@ -3912,5 +3924,275 @@ extension LiteNativeSessionTests {
         let stale = await vm.applyManual(draft.polygons, correctionIoU: 1, editor: editor)
         let retained = try await files.load(draft.id)
         XCTAssertFalse(stale); XCTAssertNotNil(vm.manualSaveProblem); XCTAssertEqual(retained, written)
+    }
+}
+extension LiteNativeSessionTests {
+    private func balanceSession(_ wire: SessionWire, journal: SessionJournal = SessionJournal(),
+                                apple: SessionApple? = nil, kit: SessionStoreKit? = nil) async throws -> LiteNativeSession {
+        let session = try runtime(wire, journal, apple: apple, storeKit: kit)
+        await session.checkExistingRegistration()
+        await session.identity.signIn()
+        try await observeCurrentSlotAccount(session)
+        return session
+    }
+
+    func testAllowanceDisplayReusesOnlyAutomaticChecksAndDoesNotWriteJournal() async throws {
+        let wire = try SessionWire(), journal = SessionJournal()
+        let session = try await balanceSession(wire, journal: journal)
+        let rows = await journal.snapshot()
+        let manual = try await session.personalBalance(forDisplayWhile: { true })
+        for _ in 0..<2 {
+            let shown = try await session.measurementBalance(automatic: true)
+            XCTAssertTrue(shown.reused)
+            XCTAssertEqual(shown.value, manual)
+        }
+        let once = await wire.counts()
+        XCTAssertEqual(once["account/status"], 1)
+        XCTAssertEqual(once["service/balance"], 1)
+        let tapped = try await session.measurementBalance(automatic: false)
+        XCTAssertFalse(tapped.reused)
+        _ = try await session.personalBalance(forDisplayWhile: { true })
+        let three = await wire.counts(), final = await journal.snapshot()
+        XCTAssertEqual(three["account/status"], 3)
+        XCTAssertEqual(three["service/balance"], 3)
+        XCTAssertNil(three["service/prepare"])
+        XCTAssertNil(three["service/run"])
+        XCTAssertNil(three["purchase/context"])
+        XCTAssertEqual(rows, final)
+    }
+
+    func testAllowanceDisplayRequiresFreshReadAfterReopening() async throws {
+        let wire = try SessionWire(), journal = SessionJournal()
+        let session = try await balanceSession(wire, journal: journal)
+        _ = try await session.personalBalance(forDisplayWhile: { true })
+        await session.trackPurchaseAccess(foreground: false)
+        XCTAssertNil(session.purchaseObservationAccount)
+        try await observeCurrentSlotAccount(session)
+        let awake = try await session.measurementBalance(automatic: true)
+        XCTAssertTrue(awake.reused)
+        let restarted = try runtime(wire, journal)
+        await restarted.checkExistingRegistration()
+        try await observeCurrentSlotAccount(restarted)
+        let now = try await restarted.measurementBalance(automatic: true)
+        XCTAssertFalse(now.reused)
+        let calls = await wire.counts()
+        XCTAssertEqual(calls["service/balance"], 2)
+    }
+
+    func testAllowanceDisplayRejectsStaleFutureAndNextUTCDay() throws {
+        func eligible(age: Double, untilReset: Int = 100, untilExpiry: Int = 900,
+                      used: Int = 0, pending: Int = 0, capped: Bool = false, other: Bool = false) -> Bool {
+            let reset = (sessionTime / 86400 + 1) * 86400, issued = reset - untilReset
+            let state = LiteAccountSession(v: 1, state: "signed_in", installation: "synthetic-native-service",
+                operation: String(repeating: "1", count: 32), account_sha256: sessionHash,
+                app_account_token: sessionToken, expires_at: issued + untilExpiry)
+            let value = LitePersonalBalance(v: 1, as_of: issued, resets_at: reset, used: used, pending: pending,
+                limit: 2, remaining: max(0, 2-used-pending), account_sha256: other ? String(repeating: "c", count: 64) : sessionHash,
+                attempt_limit_reached: capped)
+            return value.canReuseForDisplay(at: Date(timeIntervalSince1970: Double(issued) + age), session: state)
+        }
+        XCTAssertTrue(eligible(age: 29.99))
+        XCTAssertTrue(eligible(age: 0, used: 1))
+        XCTAssertFalse(eligible(age: 30))
+        XCTAssertFalse(eligible(age: -1))
+        XCTAssertFalse(eligible(age: 1, untilReset: 1))
+        XCTAssertFalse(eligible(age: 1, untilExpiry: 61))
+        XCTAssertFalse(eligible(age: 1, used: 2))
+        XCTAssertFalse(eligible(age: 1, pending: 1))
+        XCTAssertFalse(eligible(age: 1, capped: true))
+        XCTAssertFalse(eligible(age: 1, other: true))
+    }
+
+    func testAllowanceDisplayDoesNotExtendWindowOnHit() async throws {
+        final class Clock: @unchecked Sendable {
+            private let lock = NSLock()
+            private var elapsed = 0
+            func set(_ value: Int) { lock.withLock { elapsed = value } }
+            func now() -> Date { lock.withLock { Date(timeIntervalSince1970: Double(sessionTime + elapsed)) } }
+        }
+        let clock = Clock(), wire = try SessionWire()
+        let session = try LiteNativeSession(origin: origin, transport: wire, identityProvider: SessionApple(),
+            purchaseProvider: SessionStoreKit(), journal: SessionJournal(), register: { await wire.register() },
+            now: { clock.now() })
+        await session.checkExistingRegistration()
+        await session.identity.signIn()
+        try await observeCurrentSlotAccount(session)
+        _ = try await session.personalBalance(forDisplayWhile: { true })
+        for t in [29, 30, 31] {
+            clock.set(t)
+            let row = try await session.measurementBalance(automatic: true)
+            XCTAssertEqual(row.reused, t == 29)
+        }
+        let calls = await wire.counts()
+        XCTAssertEqual(calls["service/balance"], 3)
+    }
+
+    func testAllowanceDisplayRejectsOtherAccountOrNewLoginToSameAccount() async throws {
+        for account in [sessionHash, String(repeating: "c", count: 64)] {
+            let wire = try SessionWire(), session = try await balanceSession(wire)
+            _ = try await session.personalBalance(forDisplayWhile: { true })
+            await session.identity.signOut()
+            await wire.setLoginAccount(account)
+            await session.identity.signIn()
+            try await observeCurrentSlotAccount(session)
+            let row = try await session.measurementBalance(automatic: true)
+            XCTAssertFalse(row.reused)
+            XCTAssertEqual(row.value.account_sha256, account)
+            let calls = await wire.counts()
+            XCTAssertEqual(calls["service/balance"], 2)
+        }
+    }
+
+    func testAllowanceDisplayRejectsLogoutWhileCheckingLocalSession() async throws {
+        let wire = try SessionWire(), apple = SessionApple()
+        let session = try await balanceSession(wire, apple: apple)
+        _ = try await session.personalBalance(forDisplayWhile: { true })
+        apple.onAuthorized = {
+            apple.onAuthorized = nil
+            await session.identity.signOut()
+        }
+        do { _ = try await session.measurementBalance(automatic: true); XCTFail("displayed after logout") }
+        catch { XCTAssertNil(session.purchaseObservationAccount) }
+        let calls = await wire.counts()
+        XCTAssertEqual(calls["service/balance"], 1)
+    }
+
+    func testAllowanceDisplayCannotCrossDeviceRegistrationChange() async throws {
+        let wire = try SessionWire(), session = try await balanceSession(wire)
+        _ = try await session.personalBalance(forDisplayWhile: { true })
+        await wire.changeOwner()
+        do { _ = try await session.measurementBalance(automatic: true); XCTFail("displayed for another installation") }
+        catch {}
+        let calls = await wire.counts()
+        XCTAssertEqual(calls["service/balance"], 1)
+    }
+
+    func testAllowanceDisplayFailsClosedOnCredentialRevocation() async throws {
+        let wire = try SessionWire(), apple = SessionApple()
+        let session = try await balanceSession(wire, apple: apple)
+        _ = try await session.personalBalance(forDisplayWhile: { true })
+        apple.allowed = false
+        do { _ = try await session.measurementBalance(automatic: true); XCTFail("displayed after revocation") }
+        catch {}
+        let calls = await wire.counts()
+        XCTAssertEqual(calls["service/balance"], 1)
+    }
+
+    func testAllowanceDisplayNeverMasksWaitOrRetriesDuringHold() async throws {
+        let wire = try SessionWire(), session = try await balanceSession(wire)
+        _ = try await session.personalBalance(forDisplayWhile: { true })
+        await wire.budget("service/balance", seconds: 57)
+        for automatic in [false, true, false] {
+            do { _ = try await session.measurementBalance(automatic: automatic); XCTFail("ignored 429") }
+            catch let wait as LiteServiceBudgetWait { XCTAssertEqual(wait.seconds, 57) }
+        }
+        let calls = await wire.counts()
+        XCTAssertEqual(calls["service/balance"], 2)
+        XCTAssertEqual(calls["account/status"], 2)
+    }
+
+    func testAllowanceDisplayDoesNotResurrectFailedExplicitCheck() async throws {
+        let wire = try SessionWire(), session = try await balanceSession(wire)
+        _ = try await session.personalBalance(forDisplayWhile: { true })
+        await wire.failStatus()
+        for manual in [true, false] {
+            do { _ = try await session.measurementBalance(automatic: !manual); XCTFail("stale quota") }
+            catch {}
+        }
+        let calls = await wire.counts()
+        XCTAssertEqual(calls["service/balance"], 1)
+        XCTAssertEqual(calls["account/status"], 3)
+    }
+
+    func testAllowanceDisplayAfterPurchaseOrLostConfirmationChecksServer() async throws {
+        for lost in [false, true] {
+            let wire = try SessionWire(), kit = SessionStoreKit()
+            let session = try await balanceSession(wire, kit: kit)
+            _ = try await session.personalBalance(forDisplayWhile: { true })
+            if lost { await wire.loseConfirmation() }
+            await session.purchases.purchaseDisplayedTestOffer()
+            let row = try await session.measurementBalance(automatic: true)
+            XCTAssertFalse(row.reused)
+            let calls = await wire.counts()
+            XCTAssertEqual(calls["service/balance"], 2)
+            XCTAssertEqual(calls["purchase/confirm"], 1)
+            XCTAssertEqual(kit.buys, 1)
+            XCTAssertEqual(kit.finishes, lost ? 0 : 1)
+        }
+    }
+
+    func testAllowanceDisplayAfterRecognitionOrLostReplyChecksServer() async throws {
+        for lost in [false, true] {
+            let wire = try SessionWire(), session = try await balanceSession(wire)
+            _ = try await session.personalBalance(forDisplayWhile: { true })
+            if lost { await wire.loseRun() }
+            let id = await wire.capture(), image = await wire.image()
+            _ = try await session.service.enqueue(captureID: id, jpeg: image)
+            _ = try await session.service.resume(id) { _ in image }
+            let row = try await session.measurementBalance(automatic: true)
+            XCTAssertFalse(row.reused)
+            let calls = await wire.counts()
+            XCTAssertEqual(calls["service/balance"], 2)
+            XCTAssertEqual(calls["service/prepare"], 1)
+            XCTAssertEqual(calls["service/run"], 1)
+        }
+    }
+}
+
+extension LiteNativeSessionTests {
+    func testAllowanceDisplayDoesNotBorrowSubscriptionOrSponsorReads() async throws {
+        let wire = try SessionWire(), session = try await balanceSession(wire)
+        _ = try await session.personalBalance(forDisplayWhile: { true })
+        _ = try await session.personalBalance()
+        let result = try await session.measurementBalance(automatic: true)
+        XCTAssertFalse(result.reused)
+        let counts = await wire.counts()
+        XCTAssertEqual(counts["account/status"], 3)
+        XCTAssertEqual(counts["service/balance"], 3)
+    }
+
+    func testAllowanceDisplayRejectsReplyAfterSettingsBecomesInactive() async throws {
+        let wire = try SessionWire(), session = try await balanceSession(wire)
+        var active = true
+        _ = try await session.personalBalance(forDisplayWhile: {
+            defer { active = false }
+            return active
+        })
+        let result = try await session.measurementBalance(automatic: true)
+        XCTAssertFalse(result.reused)
+        let counts = await wire.counts()
+        XCTAssertEqual(counts["service/balance"], 2)
+    }
+
+    func testAllowanceDisplayCancellationInFinalJournalReadCannotSeedAnotherView() async throws {
+        let wire = try SessionWire(), session = try await balanceSession(wire)
+        await wire.cancelFinalBalanceRead()
+        let read = Task { try await session.personalBalance(forDisplayWhile: { true }) }
+        do { _ = try await read.value; XCTFail("accepted a cancelled result") }
+        catch is CancellationError {}
+        XCTAssertTrue(read.isCancelled)
+        let result = try await session.measurementBalance(automatic: true)
+        XCTAssertFalse(result.reused)
+        let counts = await wire.counts()
+        XCTAssertEqual(counts["service/balance"], 2)
+    }
+
+    func testAllowanceDisplayDelayedCheckCannotReplaceAChangedAccount() async throws {
+        let wire = try SessionWire(), session = try await balanceSession(wire)
+        _ = try await session.personalBalance(forDisplayWhile: { true })
+        let next = String(repeating: "f", count: 64)
+        await wire.onNextInstallation {
+            await session.identity.signOut()
+            await wire.setLoginAccount(next)
+            await session.identity.signIn()
+        }
+        do { _ = try await session.measurementBalance(automatic: true); XCTFail("accepted another account") }
+        catch {}
+        let first = await wire.counts()
+        XCTAssertEqual(first["service/balance"], 1)
+        try await observeCurrentSlotAccount(session)
+        let row = try await session.measurementBalance(automatic: true)
+        XCTAssertFalse(row.reused)
+        XCTAssertEqual(row.value.account_sha256, next)
     }
 }
