@@ -103,6 +103,199 @@ class Fixture(native.Fixture):
     def all_rows(self):return {k:native.rows(s) for k,s in self.all_stores.items()}
 
 
+class NativeStateReadTests(unittest.TestCase):
+    """Offline requests + Google authorized transport, with no credential lookup."""
+    def setUp(self):
+        from google.auth.credentials import AnonymousCredentials
+        from requests.adapters import BaseAdapter
+        from test_lite_attest_state import FakeBucket
+        self.key = b't' * 32
+        self.sent = []
+        self.pending = []
+        owner = self
+
+        class Transport(BaseAdapter):
+            def send(self, request, **kw):
+                owner.sent.append((request, kw))
+                if not owner.pending:
+                    raise AssertionError('unexpected request')
+                r = owner.pending.pop(0)
+                if isinstance(r, Exception):
+                    raise r
+                r.url, r.request = request.url, request
+                return r
+
+            def close(self):
+                pass
+
+        self.bucket = FakeBucket()
+        self.bucket.name = 'synthetic-native-state'
+        self.provider = startup.CloudProviders()
+        self.provider.state_reads = startup._StateReadSession(AnonymousCredentials(), max_refresh_attempts=0)
+        self.provider.state_reads.trust_env = False
+        self.addCleanup(self.provider.state_reads.close)
+        for scheme in ('http://', 'https://'):
+            self.provider.state_reads.mount(scheme, Transport())
+        self.store = self.provider.state(self.bucket, 'test/state')
+        self.body = b'{"generation_in_body":1}'
+        self.addCleanup(self.assertEqual, self.pending, [])
+
+    def reply(self, data=None, version='19', code=200):
+        from requests import Response
+        from urllib3.response import HTTPResponse
+        from lite_grant_key_custody import crc32c
+        b = self.body if data is None else data
+        r = Response()
+        r.status_code = code
+        r.raw = HTTPResponse(body=io.BytesIO(b), preload_content=False)
+        if code == 200:
+            check = base64.b64encode(crc32c(b).to_bytes(4, 'big')).decode('ascii')
+            r.headers.update({'Content-Length': str(len(b)), 'X-Goog-Generation': version,
+                              'x-goog-hash': 'md5=unused, crc32c=' + check})
+        self.pending.append(r)
+        return r
+
+    def rejected(self):
+        n = len(self.sent)
+        with self.assertRaises(StateUnavailable) as cm:
+            self.store.load(self.key)
+        self.assertEqual(str(cm.exception), 'native security state read failed')
+        self.assertEqual(len(self.sent), n + 1)
+
+    def test_download_is_one_full_current_read_with_generation_from_same_response(self):
+        self.reply(version='9007199254740993')
+        self.assertEqual(self.store.load(self.key), (9007199254740993, json.loads(self.body)))
+        (req, kw), = self.sent
+        self.assertEqual(req.method, 'GET')
+        self.assertEqual(req.url, 'https://storage.googleapis.com/download/storage/v1/b/'
+                         'synthetic-native-state/o/test%2Fstate%2F' + self.key.hex() + '.json?alt=media')
+        self.assertEqual(req.headers['Accept-Encoding'], 'identity')
+        self.assertEqual(req.headers['Cache-Control'], 'no-cache')
+        self.assertNotIn('Range', req.headers)
+        self.assertTrue(kw['stream'])
+        self.assertEqual(kw['timeout'], 10)
+        self.assertFalse(self.bucket.calls)
+
+    def test_read_never_hides_replacement_or_deletion(self):
+        self.reply(b'{"active":true}', '4')
+        self.reply(b'{"active":false}', '7')
+        self.reply(code=404)
+        self.assertEqual(self.store.load(self.key), (4, {'active': True}))
+        self.assertEqual(self.store.load(self.key), (7, {'active': False}))
+        self.assertIsNone(self.store.load(self.key))
+        self.assertEqual(len(self.sent), 3)
+
+    def test_original_cas_cannot_overwrite_concurrent_revision(self):
+        self.assertTrue(self.store.compare_exchange(self.key, 0, {'v': 1}))
+        name, = self.bucket.live
+        generation, data = self.bucket.live[name]
+        self.reply(data, str(generation))
+        first, _ = self.store.load(self.key)
+        self.assertTrue(self.store.compare_exchange(self.key, first, {'v': 2}))
+        self.assertFalse(self.store.compare_exchange(self.key, first, {'v': 3}))
+        newer, data = self.bucket.live[name]
+        self.assertGreater(newer, first)
+        self.assertEqual(json.loads(data), {'v': 2})
+
+    def test_bad_generation_is_never_absence(self):
+        for version in ('', '0', '01', '-1', 'true', '1, 1', '1.0', '9223372036854775808', '2\n'):
+            with self.subTest(version=version):
+                self.reply(version=version)
+                self.rejected()
+        del self.reply().headers['x-goog-generation']
+        self.rejected()
+
+    def test_missing_or_multiple_crc_is_not_a_valid_read(self):
+        del self.reply().headers['x-goog-hash']
+        self.rejected()
+        for value in ('md5=unused', 'crc32c=AAAAAA==', 'crc32c=not-valid'):
+            self.reply().headers['x-goog-hash'] = value
+            self.rejected()
+        r = self.reply()
+        r.headers['x-goog-hash'] += ',' + r.headers['x-goog-hash']
+        self.rejected()
+
+    def test_same_size_corruption_or_truncation_rejected(self):
+        from urllib3.response import HTTPResponse
+        for b in (self.body.replace(b'1', b'0'), self.body[:-1]):
+            r = self.reply()
+            r.raw = HTTPResponse(body=io.BytesIO(b), preload_content=False)
+            self.rejected()
+
+    def test_only_complete_unencoded_responses_are_accepted(self):
+        for field, value in (('Content-Range', 'bytes 0-2/45'), ('Content-Encoding', 'gzip'),
+                             ('x-goog-stored-content-encoding', 'gzip'), ('x-goog-stored-content-length', '25'),
+                             ('Content-Length', '0'), ('Content-Length', '17'), ('Content-Length', '00'),
+                             ('Content-Length', '16385'), ('Transfer-Encoding', 'chunked'),
+                             ('Location', 'https://example.invalid')):
+            with self.subTest(field=field):
+                self.reply().headers[field] = value
+                self.rejected()
+
+    def test_chunked_without_length_still_requires_the_full_checksum(self):
+        for success in (True, False):
+            r = self.reply()
+            del r.headers['Content-Length']
+            r.headers['Transfer-Encoding'] = 'chunked'
+            if success:
+                self.assertEqual(self.store.load(self.key), (19, json.loads(self.body)))
+            else:
+                del r.headers['x-goog-hash']
+                self.rejected()
+
+    def test_unknown_length_bounded_stream_and_maximum_size(self):
+        b = b'{"x":"' + b'a' * (16384 - 8) + b'"}'
+        self.reply(b)
+        self.assertEqual(self.store.load(self.key), (19, json.loads(b)))
+        r = self.reply(b * 10)
+        del r.headers['Content-Length']
+        self.rejected()
+        self.assertLessEqual(r.raw.tell(), 16384 + 4096)
+        self.assertTrue(r.raw.closed)
+
+    def test_oversize_body_rejected_before_consumption(self):
+        r = self.reply(b' ' * 16385)
+        self.rejected()
+        self.assertEqual(r.raw.tell(), 0)
+        self.assertTrue(r.raw.closed)
+
+    def test_strict_json_validation_kept(self):
+        for raw in (b'[]', b'{"x":1,"x":2}', b'{"v":NaN}', b'{"v":"\xff"}', b''):
+            self.reply(raw)
+            self.rejected()
+
+    def test_redirect_error_or_permission_failure_does_not_retry(self):
+        for status in (204, 206, 301, 302, 304, 307, 308, 401, 403, 409, 412, 429, 500, 503):
+            with self.subTest(status=status):
+                r = self.reply(code=status)
+                if status in (301, 302, 307, 308):
+                    r.headers['Location'] = 'https://example.invalid'
+                self.rejected()
+                self.assertTrue(r.raw.closed)
+                self.assertEqual(r.raw.tell(), 0)
+
+    def test_ambiguous_not_found_cannot_initialize_state(self):
+        for field in ('Location', 'Content-Range', 'X-Goog-Generation'):
+            self.reply(code=404).headers[field] = 'unexpected'
+            self.rejected()
+
+    def test_read_error_is_redacted_and_does_not_fall_back(self):
+        self.pending.append(TimeoutError('sensitive response'))
+        self.rejected()
+        self.assertFalse(self.bucket.calls)
+
+    def test_invalid_key_or_path_cannot_dispatch(self):
+        from lite_attest_state import AdmissionRejected
+        with self.assertRaises(AdmissionRejected):
+            self.store.load(b'bad')
+        with self.assertRaises(ValueError):
+            self.provider.state(self.bucket, '../other')
+        self.bucket.name = 'example.invalid/other'
+        with self.assertRaises(ValueError):
+            self.provider.state(self.bucket, 'test/state')
+        self.assertFalse(self.sent)
+
+
 class StartupPreflightTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):native.NativeBackendTests.setUpClass()
@@ -283,7 +476,8 @@ class StartupPreflightTests(unittest.TestCase):
         with (patch('google.auth.default',side_effect=AssertionError('no ADC scan')),
               patch('google.auth.compute_engine.Credentials',return_value=credentials) as create,
               patch('google.cloud.storage.Client') as client,
-              patch('google.auth.transport.requests.AuthorizedSession'),
+              patch.object(startup,'AuthorizedSession') as kms,
+              patch.object(startup,'_StateReadSession') as reads,
               patch.object(startup,'verify_attached_identity') as check):
             p=startup.CloudProviders()
             p.identity_checked(self.h.config)
@@ -291,6 +485,10 @@ class StartupPreflightTests(unittest.TestCase):
         check.assert_called_once_with(self.h.config['deployment'])
         create.assert_called_once_with(service_account_email=credentials.service_account_email)
         client.assert_called_once_with(project='synthetic-only',credentials=credentials)
+        kms.assert_called_once_with(credentials)
+        reads.assert_called_once_with(credentials, max_refresh_attempts=0)
+        self.assertIs(p.state_reads, reads.return_value)
+        self.assertIs(p.state_reads.trust_env, False)
 
 
 class StartupHTTPTests(SignedServiceClient, unittest.TestCase):

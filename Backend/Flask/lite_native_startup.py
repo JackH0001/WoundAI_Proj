@@ -5,6 +5,9 @@ Production uses only the named Cloud Run identity, GCS and fixed Apple endpoints
 test providers replace transports/trust roots, never account or quota decisions.
 """
 import base64
+from urllib.parse import quote
+import google_crc32c
+from google.auth.transport.requests import AuthorizedSession
 from dataclasses import asdict
 import hashlib
 from pathlib import Path
@@ -17,7 +20,7 @@ from lite_native_backend import compose_native_backend, STORE_NAMES, overlaps
 from lite_native_inference import LiteNativeInference
 from lite_attest_assertion import AssertionPolicy
 from lite_attest_enrollment import RegistrationService
-from lite_attest_state import GCSStateStore, StateUnavailable
+from lite_attest_state import GCSStateStore, MAX_STATE, StateUnavailable, _decode
 from lite_attest_budget import RequestBudget
 from lite_bucket_policy import validate_bucket_policy
 from lite_run_identity import verify_attached_identity
@@ -178,20 +181,88 @@ class RuntimeKMSSession:
         return self.session.request(method,url,**kw)
 
 
+class _StateReadSession(AuthorizedSession):
+    # requests prepares Response.next even with allow_redirects=False, which
+    # can consume an unbounded redirect body before our stream check.
+    def resolve_redirects(self, *args, **kwargs):
+        return iter(())
+
+
+class NativeStateStore(GCSStateStore):
+    """Read current bytes and their CAS generation from one full GCS response.
+
+    No cache or second read. The inherited conditional writer still uses the
+    bucket client, and other services retain their own transport and budgets.
+    """
+    def __init__(self, bucket, *, prefix, session):
+        super().__init__(bucket, prefix=prefix)
+        name = text(bucket.name, r'[a-z0-9][a-z0-9-]{1,61}[a-z0-9]')
+        self._endpoint = 'https://storage.googleapis.com/download/storage/v1/b/' + name + '/o/'
+        self._reads = session
+
+    @staticmethod
+    def _verified_row(response):
+        headers = response.headers
+        generation = headers.get('x-goog-generation', '')
+        if (not re.fullmatch(r'[1-9][0-9]{0,18}', generation) or int(generation) >= 2**63
+                or 'Content-Range' in headers or 'Location' in headers
+                or headers.get('Content-Encoding', 'identity').lower() != 'identity'
+                or headers.get('x-goog-stored-content-encoding', 'identity').lower() != 'identity'):
+            raise ValueError()
+        lengths = [headers[k] for k in ('Content-Length', 'x-goog-stored-content-length') if k in headers]
+        if any(not re.fullmatch(r'[1-9][0-9]{0,4}', n) or int(n) > MAX_STATE for n in lengths):
+            raise ValueError()
+        if 'Transfer-Encoding' in headers and (
+                headers['Transfer-Encoding'].lower() != 'chunked' or 'Content-Length' in headers):
+            raise ValueError()
+        checks = [s.strip()[7:] for s in headers.get('x-goog-hash', '').split(',')
+                  if s.strip().startswith('crc32c=')]
+        if len(checks) != 1:
+            raise ValueError()
+        data = bytearray()
+        for part in response.iter_content(chunk_size=4096):
+            if type(part) is not bytes or len(data) + len(part) > MAX_STATE:
+                raise ValueError()
+            data.extend(part)
+        if not data or any(len(data) != int(n) for n in lengths):
+            raise ValueError()
+        raw = bytes(data)
+        if checks[0] != base64.b64encode(google_crc32c.value(raw).to_bytes(4, 'big')).decode('ascii'):
+            raise ValueError()
+        return int(generation), _decode(raw)
+
+    def load(self, key_id):
+        url = self._endpoint + quote(self._name(key_id), safe='')
+        try:
+            with self._reads.request('GET', url, params={'alt': 'media'},
+                    headers={'Accept-Encoding': 'identity', 'Cache-Control': 'no-cache'},
+                    timeout=10, stream=True, allow_redirects=False) as response:
+                if (response.status_code == 404 and not any(
+                        h in response.headers for h in ('Location', 'Content-Range', 'x-goog-generation'))):
+                    return None
+                if response.status_code == 200:
+                    return self._verified_row(response)
+        except Exception:
+            pass
+        raise StateUnavailable('native security state read failed')
+
+
 class CloudProviders:
     """Concrete transport creation; never scans local ADC or service key files."""
     def connect(self,c):
         from google.auth.compute_engine import Credentials
-        from google.auth.transport.requests import AuthorizedSession
         from google.cloud.storage import Client
         d=c['deployment']
         self.credentials=Credentials(service_account_email=d['service_account'])
         self.client=Client(project=d['project'],credentials=self.credentials)
         self.kms=RuntimeKMSSession(AuthorizedSession(self.credentials))
+        self.state_reads = _StateReadSession(self.credentials, max_refresh_attempts=0)
+        self.state_reads.trust_env = False
     def bucket(self,name):return self.client.bucket(name)
     def identity_checked(self,c):
         verify_attached_identity(c['deployment'])
-    def state(self,bucket,prefix):return GCSStateStore(bucket,prefix=prefix)
+    def state(self, bucket, prefix):
+        return NativeStateStore(bucket, prefix=prefix, session=self.state_reads)
     def apple(self,policy,roots,raw_key,c):
         from appstoreserverlibrary.api_client import AppStoreServerAPIClient
         from appstoreserverlibrary.models.Environment import Environment
