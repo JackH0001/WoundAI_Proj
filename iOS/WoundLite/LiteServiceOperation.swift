@@ -259,7 +259,23 @@ struct LiteServiceRecord: Codable, Equatable, Sendable {
         if note == "confirmed" { guard next == "none", reply?.state == "completed" else { throw LiteServiceFailure.invalidState } }
     }
 
+    // A status-only check can stop at any of these steps. Do not imply the
+    // client is sending a photo while it is waiting for an explicit tap.
+    var continuationPrompt: String? {
+        switch (note, next) {
+        case ("local", "prepare"), ("ready", "prepare"), ("ready", "run"), ("recovering", "prepare"):
+            return "原照片已保留。要繼續，請點「送出原照片繼續辨識」。"
+        case ("recovering", "recover"):
+            return "已跨日。請點「送出原照片繼續辨識」，重新確認今天的額度。"
+        case ("resubmitting", "resubmit"):
+            return "已保留重送選擇。請點「送出原照片繼續辨識」，重新確認額度。"
+        default:
+            return nil
+        }
+    }
+
     var message: String {
+        if let continuationPrompt { return continuationPrompt }
         switch note {
         case "confirmed": return "辨識結果與回執已核對；尚未存入量測紀錄或研究庫。"
         case "quota":
@@ -271,7 +287,6 @@ struct LiteServiceRecord: Codable, Equatable, Sendable {
             }
         case "capacity": return "服務忙碌，稍後核對原工作；不需重新拍攝。"
         case "pending", "checking": return "正在核對原辨識工作；尚未確認完成，不會另建一筆重複辨識。"
-        case "recovering": return "原工作已核對並保留；正在恢復跨日辨識，不需重新拍攝。"
         case "unavailable":
             if lastRequestFailedAppVerification == true {
                 return LiteAppVerificationFailure.message
@@ -284,7 +299,6 @@ struct LiteServiceRecord: Codable, Equatable, Sendable {
         case "resultTooComplex": return "雲端無法傳回完整輪廓，這次未計入成功辨識次數。可在這張照片上圈選，或重新拍攝。"
         case "rejected": return "本次影像未通過檢查；未執行辨識，原資料保留。"
         case "reservationExpired": return "預留已逾時，尚未執行辨識。原照片保留；按「重新送出」後將重新檢查額度。"
-        case "resubmitting": return "已記錄重新送出的選擇，正在核對原工作與可用額度。"
         case "cancelled": return "原工作已取消，但原因尚未確認；資料保留，請先核對，不會自動重送。"
         case "missingImage": return "找不到相符的原照片，已停止傳送；請保留紀錄待核對。"
         case "review": return "服務回覆或資料不一致，已停止傳送；請保留原紀錄待核對。"

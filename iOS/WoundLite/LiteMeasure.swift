@@ -381,7 +381,7 @@ final class LiteMeasureVM: ObservableObject {
             } else if let journal, journal.lastRequestFailedAppVerification == true || (journal.next == "none" && journal.note != "confirmed") {
                 note = journal.message
             } else {
-                note = "已讀回尚未存入紀錄的拍攝；照片、深度與圈選保留，未重新送出辨識。"
+                note = journal?.continuationPrompt ?? "已讀回尚未存入紀錄的拍攝；照片、深度與圈選保留，未重新送出辨識。"
             }
             if !polys.isEmpty { await runEstimate() }
             if !unreadable, journal?.note == "confirmed" {
@@ -557,7 +557,13 @@ final class LiteMeasureVM: ObservableObject {
               !showRecognitionAccount, !busy, self.draft?.id == draft.id, self.draft?.revision == draft.revision,
               recordStore?.captureCanResume(draft.id) != false, note == initialNote else { return }
         switch access {
-        case .account(.available): note = "可用這張照片繼續雲端辨識，也可以直接在手機圈選。"
+        case .account(.available):
+            if let result = serviceResult, result.next == "status" {
+                note = result.lastRequestFailedAppVerification == true || result.retryAt > native.identity.now().timeIntervalSince1970
+                    ? result.message : "請點「查詢這次辨識結果」查看進度。查詢不會重送照片。"
+            } else {
+                note = serviceResult?.continuationPrompt ?? "可用這張照片繼續雲端辨識，也可以直接在手機圈選。"
+            }
         case .account(.signedOut): note = "照片已保存在手機。可自行圈選，或登入後使用雲端辨識。"
         case .pendingRegistration: note = "裝置登記仍待續接。照片已存在手機，可先圈選，或點辨識返回個人服務。"
         case .unreadableRegistration: note = Self.unreadableRegistrationPrompt

@@ -175,3 +175,7 @@
 "送出此筆照片供服務辨識" = "Send this saved photo for analysis";
 "無法核對這筆服務紀錄。請先重讀本機服務紀錄。" = "The service record could not be verified. Reload the record on this device.";
 "服務無法驗證這部裝置的 App。請確認是否有可用更新，再回到這張照片繼續。" = "The service couldn’t verify the app on this device. Check for an app update, then return to this photo to continue.";
+"原照片已保留。要繼續，請點「送出原照片繼續辨識」。" = "Your photo is saved. To continue, tap “Send the original photo for analysis”.";
+"已跨日。請點「送出原照片繼續辨識」，重新確認今天的額度。" = "It’s a new day. Tap “Send the original photo for analysis” to check today’s allowance and continue.";
+"已保留重送選擇。請點「送出原照片繼續辨識」，重新確認額度。" = "Your choice to resubmit is saved. Tap “Send the original photo for analysis” to check your allowance and continue.";
+"請點「查詢這次辨識結果」查看進度。查詢不會重送照片。" = "Tap “Check the result for this photo” to see the latest status. This won’t resend the photo.";

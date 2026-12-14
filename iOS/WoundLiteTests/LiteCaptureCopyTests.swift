@@ -38,7 +38,7 @@ import SwiftUI
         XCTAssertNotNil(a["無法核對這筆服務紀錄。請先重讀本機服務紀錄。"])
         XCTAssertEqual(a["都不符合，改用手動圈選"], "None of these fit. Draw an outline")
         XCTAssertEqual(b["都不符合，改用手動圈選"], "都不符合，改用手動圈選")
-        XCTAssertEqual(a.count, 176); XCTAssertEqual(Set(a.keys), Set(b.keys))
+        XCTAssertEqual(a.count, 180); XCTAssertEqual(Set(a.keys), Set(b.keys))
         for (key, value) in a {
             XCTAssertEqual(b[key],key); XCTAssertFalse(value.isEmpty)
             XCTAssertEqual(key.components(separatedBy: "%@").count,value.components(separatedBy: "%@").count)
@@ -148,6 +148,33 @@ import SwiftUI
         XCTAssertTrue(en.message("已套用個人服務圈選。請確認邊界後存入紀錄；這次辨識不代表同意研究或已上傳研究資料。").contains("does not imply research consent"))
         XCTAssertTrue(en.message("此操作無法復原，不退還已使用的辨識額度，也不會撤回已傳送的研究資料。服務回執仍保留供核對。").contains("not withdrawn"))
     }
+    func testPausedContinuationNamesTheVisibleActionInBothLanguages() throws {
+        let id = String(repeating: "a", count: 32)
+        var row = LiteServiceRecord(captureID: id, operation: id, origin: "https://service.invalid",
+                                    installation: "synthetic", imageSHA256: String(repeating: "b", count: 64),
+                                    width: 16, height: 16)
+        let button = LiteNativeSession.SavedRecordAction.send.rawValue
+        for (note, next) in [("local", "prepare"), ("ready", "prepare"), ("ready", "run"),
+                             ("recovering", "recover"), ("recovering", "prepare"), ("resubmitting", "resubmit")] {
+            row.note = note
+            row.next = next
+            let before = row
+            XCTAssertEqual(LiteNativeSession.SavedRecordAction(displayed: row), .send)
+            XCTAssertTrue(zh.message(row.message).contains("「" + zh.text(button) + "」"), row.message)
+            XCTAssertTrue(en.message(row.message).contains("“" + en.text(button) + "”"), row.message)
+            XCTAssertEqual(row, before)
+            XCTAssertFalse(row.canResubmit)
+        }
+        for (note, next) in [("quota", "prepare"), ("capacity", "prepare"), ("unavailable", "status"),
+                             ("checking", "status"), ("pending", "status"), ("expired", "none"),
+                             ("rejected", "none"), ("review", "none"), ("reservationExpired", "none")] {
+            row.note = note
+            row.next = next
+            XCTAssertFalse(row.message.contains(button))
+            XCTAssertFalse(en.message(row.message).contains(en.text(button)))
+        }
+    }
+
     func testRenderingServiceStateDoesNotChangeOperationDeadlineOrResubmitEligibility() throws {
         var r = LiteServiceRecord(captureID:String(repeating:"a",count:32),operation:String(repeating:"a",count:32),origin:"https://service.invalid",installation:"synthetic",imageSHA256:String(repeating:"b",count:64),width:16,height:16)
         r.retryAt = 1794379000

@@ -190,6 +190,30 @@ extension LiteServiceOperationTests {
         let r=try await c.stored(f.capture_id);XCTAssertNil(r.resubmitRequested);XCTAssertTrue(r.canResubmit)
         let sent=await w.requests();XCTAssertEqual(sent.count,1)
     }
+    func testCheckingAnInterruptedResubmissionWaitsForAnotherTap() async throws {
+        let (fixture, wire, journal, first) = try await expiredSetup()
+        _ = try await first.requestResubmission(fixture.capture_id)
+        await wire.plan([ServiceStep(action: "resubmit", data: Data(), networkError: .timedOut)])
+        _ = try await first.resume(fixture.capture_id) { _ in XCTFail(); return nil }
+        let client = try client(wire, journal, 1006)
+        await wire.plan([ServiceStep(action: "status", data: try fixture.bytes(fixture.cancelled))])
+        let pending = try await client.resume(fixture.capture_id, statusOnly: true) { _ in XCTFail(); return nil }
+        XCTAssertEqual(pending.next, "resubmit")
+        XCTAssertEqual(pending.message, "已保留重送選擇。請點「送出原照片繼續辨識」，重新確認額度。")
+        XCTAssertEqual(pending.operation, fixture.capture_id)
+        XCTAssertFalse(pending.canResubmit)
+        let checked = try await client.resume(fixture.capture_id, statusOnly: true) { _ in XCTFail(); return nil }
+        XCTAssertEqual(checked, pending)
+        let requests = await wire.requests()
+        XCTAssertEqual(requests.compactMap { $0.url?.lastPathComponent }, ["prepare", "resubmit", "status"])
+        try await wire.plan(resubmitSteps(fixture))
+        let done = try await client.resume(fixture.capture_id) { _ in fixture.image }
+        XCTAssertEqual(done.note, "confirmed")
+        XCTAssertEqual(done.recoveryHistory?.count, 1)
+        let finished = await wire.requests()
+        XCTAssertEqual(finished.filter { $0.url?.lastPathComponent == "run" }.count, 1)
+    }
+
     func testLostResubmitReplyRestartsWithSameExplicitIntent() async throws {
         let (f,w,m,c)=try await expiredSetup(),image=f.image
         _=try await c.requestResubmission(f.capture_id)
@@ -1227,6 +1251,7 @@ extension LiteServiceOperationTests {
         let resumed = try client(wire, journal, 1006)
         let waiting = try await resumed.resume(f.capture_id, statusOnly: true) { _ in XCTFail(); return nil }
         XCTAssertEqual(waiting.next, "prepare")
+        XCTAssertEqual(waiting.message, "原照片已保留。要繼續，請點「送出原照片繼續辨識」。")
         _ = try await resumed.resume(f.capture_id, statusOnly: true) { _ in XCTFail(); return nil }
         let queried = await wire.requests()
         XCTAssertEqual(queried.compactMap { $0.url?.lastPathComponent }, ["prepare", "status"])
@@ -1245,6 +1270,9 @@ extension LiteServiceOperationTests {
         let restarted = try client(wire, journal, 1006)
         let offered = try await restarted.resume(f.capture_id, statusOnly: true) { _ in XCTFail(); return nil }
         XCTAssertEqual(offered.next, "recover"); XCTAssertNil(offered.recoveryHistory)
+        XCTAssertEqual(offered.message, "已跨日。請點「送出原照片繼續辨識」，重新確認今天的額度。")
+        let beforeTap = await wire.requests()
+        XCTAssertEqual(beforeTap.compactMap { $0.url?.lastPathComponent }, ["prepare", "status"])
         XCTAssertEqual(offered.operation, f.capture_id)
         await wire.plan([ServiceStep(action: "recover", data: try f.bytes(f.authorization))] + (try recoveryFinish(f)))
         let done = try await restarted.resume(f.capture_id) { _ in f.image }

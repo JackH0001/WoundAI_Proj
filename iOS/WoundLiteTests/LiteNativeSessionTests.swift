@@ -1585,6 +1585,7 @@ private actor SessionWire: LiteAuthenticatedTransport {
         let reopened = try runtime(wire, journal, time: sessionTime + 10)
         let ready = try await reopened.performSavedRecordAction(recordID: id, displayed: waiting, jpeg: image)
         XCTAssertEqual(LiteNativeSession.SavedRecordAction(displayed: ready), .send)
+        XCTAssertEqual(ready.message, "原照片已保留。要繼續，請點「送出原照片繼續辨識」。")
         XCTAssertEqual(ready.operation, waiting.operation)
         let counts = await wire.counts()
         XCTAssertEqual(counts["service/status"], 1)
@@ -2124,6 +2125,43 @@ extension LiteNativeSessionTests {
         XCTAssertEqual(after, before); XCTAssertEqual(apple.calls, 0); XCTAssertEqual(reloaded, draft)
     }
 
+    func testSignInReturnsToTheDisplayedDraftActionWithoutSending() async throws {
+        for checkOnly in [false, true] {
+            let path = captureFiles(); defer { try? FileManager.default.removeItem(at: path) }
+            let wire = try SessionWire(), files = LiteCaptureDraftStore(directory: path)
+            let draft = try await captureFixture(wire, in: files)
+            let journal = SessionJournal()
+            let initial = try runtime(wire, journal, captures: files)
+            let id = try LiteNativeSession.captureID(recordID: draft.id)
+            _ = try await initial.service.enqueue(captureID: id, jpeg: draft.jpeg)
+            if checkOnly {
+                // A request interrupted before sign-in leaves only the status check pending.
+                let interrupted = try await initial.service.resume(id) { _ in XCTFail(); return nil }
+                XCTAssertEqual(interrupted.next, "status")
+            }
+            let session = try runtime(wire, journal, time: sessionTime + 10, captures: files)
+            let store = LiteStore(fileURL: path.appendingPathComponent("index.json"))
+            let vm = LiteMeasureVM(native: session)
+            await vm.restoreDraft(draft.id, in: store)
+            let before = vm.serviceResult
+            let title = checkOnly ? "查詢這次辨識結果" : "送出原照片繼續辨識"
+            XCTAssertEqual(vm.recognitionButtonTitle, title)
+            await vm.recognizeNative(fromButton: true)
+            XCTAssertTrue(vm.showRecognitionAccount)
+            _ = await session.signInFromSettings(returnToCapture: { vm.showRecognitionAccount = false })
+            await vm.recognitionAccountDismissed()
+            await vm.resumePendingRecognition()
+            let prompt = try XCTUnwrap(vm.note)
+            XCTAssertTrue(prompt.contains("「" + title + "」"), prompt)
+            let en = LiteCaptureCopy(locale: Locale(identifier: "en_US"))
+            XCTAssertTrue(en.message(prompt).contains("“" + en.text(title) + "”"))
+            XCTAssertEqual(vm.draft, draft)
+            XCTAssertEqual(vm.serviceResult, before)
+            let counts = await wire.counts()
+            XCTAssertFalse(counts.keys.contains { $0.hasPrefix("service/") })
+        }
+    }
+
     func testRecognitionTapOpensAccountAndReturnsToOriginalDraftForExplicitSubmission() async throws {
         let path = captureFiles(); defer { try? FileManager.default.removeItem(at: path) }
         let wire = try SessionWire(), files = LiteCaptureDraftStore(directory: path)
@@ -2337,6 +2375,7 @@ extension LiteNativeSessionTests {
         await next.restoreDraft(draft.id, in: store)
         await next.recognizeNative(fromButton: true)
         XCTAssertEqual(next.recognitionButtonTitle, "送出原照片繼續辨識")
+        XCTAssertEqual(next.note, "原照片已保留。要繼續，請點「送出原照片繼續辨識」。")
         let before = await wire.counts()
         XCTAssertEqual(before["service/status"], 1)
         XCTAssertNil(before["service/run"])
@@ -2348,6 +2387,7 @@ extension LiteNativeSessionTests {
         XCTAssertNil(afterOldButton["service/run"])
         await next.resumePendingRecognition()
         await next.restoreDraft(draft.id, in: store)
+        XCTAssertEqual(next.note, "原照片已保留。要繼續，請點「送出原照片繼續辨識」。")
         await next.resumePendingRecognition()
         let stillWaiting = await wire.counts()
         XCTAssertEqual(before, stillWaiting)
