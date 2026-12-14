@@ -12,12 +12,13 @@ struct LiteSandboxPermit: Equatable, Sendable {
 
 @MainActor final class LiteSandboxAccess {
     weak var identity: LiteAccountIdentityStore?
-    func authorize(owner: String, ordinary: Bool) async throws -> LiteSandboxPermit? {
+    func authorize(owner: String, ordinary: Bool, reportBudget: Bool = false) async throws -> LiteSandboxPermit? {
         if !ordinary { return nil }
         guard let identity else { throw LiteAccountFailure.unavailable }
         let generation = identity.generation
         // Fresh remote admission (and renewal if needed) for EACH request.
-        switch await identity.serviceAdmission() {
+        let admission = reportBudget ? try await identity.admissionReportingBudget() : await identity.serviceAdmission()
+        switch admission {
         case .allowed: break
         case .denied: throw LiteAccountFailure.conflict
         case .appVerificationRejected: throw LiteAppVerificationFailure.rejected
@@ -42,6 +43,7 @@ private struct LiteSandboxScopeTransport: LiteAccountBoundServiceTransport {
     let paths: Set<String>
     let access: LiteSandboxAccess
     let ordinary: Bool
+    var balanceBinding: (account: String, generation: Int)?
     func installation() async throws -> String {
         // Reading the already registered installation never enrolls or renews.
         // Admission is checked around HTTP, not repeatedly for local identity reads.
@@ -67,7 +69,11 @@ private struct LiteSandboxScopeTransport: LiteAccountBoundServiceTransport {
         guard let url = request.url, request.httpMethod == "POST", paths.contains(url.path),
               url == origin.appendingPathComponent(String(url.path.dropFirst())),
               try await installation() == owner else { throw LiteAccountFailure.conflict }
-        let permit = try await access.authorize(owner: owner, ordinary: ordinary)
+        let permit = try await access.authorize(owner: owner, ordinary: ordinary, reportBudget: balanceBinding != nil)
+        if let binding = balanceBinding {
+            guard url.path == LitePersonalBalance.path, permit?.generation == binding.generation,
+                  permit?.session.account_sha256 == binding.account else { throw LiteAccountFailure.conflict }
+        }
         if let expectedAccount, permit?.session.account_sha256 != expectedAccount { throw LiteServiceFailure.conflict }
         let reply: (Data, HTTPURLResponse)
         if let permit, let signed = base as? LiteSandboxSignedTransport {
@@ -119,7 +125,7 @@ struct LiteSandboxSignedTransport: LiteAuthenticatedTransport {
         // owner. Asking this same client for its installation here would deadlock.
         let permit = ordinary ? await access.identity?.dispatchSession(for: installation) : nil
         guard !ordinary || permit != nil else { throw LiteAccountFailure.unavailable }
-        return try await client.send(request, installation: installation, requestID: UUID(),
+        return try await client.send(request, installation: installation, requestID: UUID(), reportSessionBudget: true,
             allowSending: {
                 if !ordinary { return true }
                 return await access.identity?.dispatchSession(for: installation) == permit
@@ -136,7 +142,18 @@ struct LiteSandboxSignedTransport: LiteAuthenticatedTransport {
     let captures: LiteCaptureDraftStore
     var researchDelivery: LiteResearchCaptureDelivery?
     let deletionService: LiteAccountDeletionHTTPService
-    private let balanceTransport: any LiteAuthenticatedTransport
+    private let balanceTransport: LiteSandboxScopeTransport
+    private struct BalanceHold {
+        let generation: Int
+        let context: LiteDeletionContext
+        let deadline: Date
+    }
+    @Published private var balanceHold: BalanceHold?
+    var balanceRetryDeadline: Date? {
+        guard let hold = balanceHold, hold.generation == identity.generation, hold.deadline > identity.now()
+        else { return nil }
+        return hold.deadline
+    }
     let woundTransport: any LiteAuthenticatedTransport
     private var researchLink: LiteResearchDeletionLink?
     private var deletingLocalRecords = Set<String>()
@@ -570,12 +587,37 @@ struct LiteSandboxSignedTransport: LiteAuthenticatedTransport {
 
     func personalBalance() async throws -> LitePersonalBalance {
         let generation = identity.generation
-        let context = try await identity.activeServiceContext()
-        let value = try await LitePersonalBalance.fetch(context: context, transport: balanceTransport, now: identity.now)
-        guard try await identity.activeServiceContext() == context, identity.generation == generation else {
-            throw LiteAccountFailure.conflict
+        // Only the scoped transport admits this request. It checks the live account
+        // (including renewal), then matches the exact permit before and after dispatch.
+        let context = try await identity.localServiceContext()
+        guard generation == identity.generation else { throw LiteAccountFailure.conflict }
+        try Task.checkCancellation()
+        if let hold = balanceHold {
+            if hold.context == context, hold.generation == generation,
+               let wait = LiteServiceBudgetWait(until: hold.deadline, now: identity.now()) { throw wait }
+            balanceHold = nil
         }
-        return value
+        var transport = balanceTransport
+        transport.balanceBinding = (context.account, generation)
+        do {
+            let value = try await LitePersonalBalance.fetch(context: context, transport: transport, now: identity.now)
+            try Task.checkCancellation()
+            guard try await identity.localServiceContext() == context, identity.generation == generation else {
+                throw LiteAccountFailure.conflict
+            }
+            return value
+        } catch let wait as LiteServiceBudgetWait {
+            // A failed challenge can precede the transport's normal reply checks.
+            // Never start a new status request to decide whether to keep the wait.
+            let deadline = identity.now().addingTimeInterval(Double(wait.seconds))
+            guard try await identity.localServiceContext() == context, identity.generation == generation else {
+                throw LiteAccountFailure.conflict
+            }
+            if balanceHold?.context != context || (balanceRetryDeadline ?? .distantPast) < deadline {
+                balanceHold = BalanceHold(generation: generation, context: context, deadline: deadline)
+            }
+            throw wait
+        }
     }
 
     func accountView() throws -> LiteAccountManagementView {

@@ -1,4 +1,5 @@
 import XCTest
+import SwiftUI
 @testable import WoundLite
 
 private actor BalanceTransport: LiteAuthenticatedTransport {
@@ -145,6 +146,27 @@ private actor BalanceTransport: LiteAuthenticatedTransport {
             XCTAssertEqual(received, [.checking, expected])
         }
     }
+    func testBalanceWaitOnlyForCurrentInstallationAndExactServiceBudget() async throws {
+        let bytes = Data(#"{"error":"lite_service_budget","retry_after":57}"#.utf8)
+        for changed in [true, false] {
+            let wire = BalanceTransport(bytes, loseOwner: changed)
+            await wire.respond(status: 429)
+            do { _ = try await LitePersonalBalance.fetch(context: context, transport: wire, now: { self.date }); XCTFail() }
+            catch { XCTAssertEqual((error as? LiteServiceBudgetWait)?.seconds, changed ? nil : 57) }
+        }
+    }
+
+    func testBalanceWaitCopyShowsLocalDateAndTimeInBothLanguages() {
+        for language in ["zh_Hant_TW", "en_US"] {
+            let locale = Locale(identifier: language)
+            let time = Date.FormatStyle(date: .numeric, time: .standard).locale(locale).format(date)
+            let message = LiteBalanceRetryNotice<EmptyView>.message(deadline: date, locale: locale)
+            XCTAssertTrue(message.contains(time))
+            XCTAssertTrue(message.contains(language == "en_US" ? "plan and allowance" : "方案與額度"))
+            XCTAssertFalse(message.contains("登入") || message.contains("sign in"))
+        }
+    }
+
     func testForeignAccountOldDayOrResearchQuotaCannotAppearAsPersonalBalance() throws {
         for changes: [String:Any] in [["account_sha256":String(repeating:"4",count:64)],["limit":5],
                                       ["remaining":2],["pending":31],["used":-1],["resets_at":day],

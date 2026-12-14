@@ -159,7 +159,11 @@ struct LiteNativePurchaseView: View {
                             .font(.footnote).accessibilityIdentifier("lite.offer.recheckForPurchase")
                     }
                     TimelineView(.periodic(from: .now, by: 15)) { clock in
-                        if query.account == account {
+                        if query.account == account, let deadline = session.balanceRetryDeadline {
+                            LiteBalanceRetryNotice(deadline: deadline) {
+                                Button(copy("重新查詢方案")) { retry += 1 }.disabled(busy)
+                            }
+                        } else if query.account == account {
                             currentPlan(for: account, at: clock.date)
                         }
                     }

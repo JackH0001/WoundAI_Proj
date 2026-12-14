@@ -359,6 +359,36 @@ final class LiteAttestClientTests: XCTestCase {
         XCTAssertEqual(resumed.2, 2)
     }
 
+    func testBalanceBudgetAtChallengeStopsBeforeAssertionOrDispatch() async throws {
+        let http = AttestHTTPDouble(), device = AttestDeviceDouble()
+        let c = try client(device, AttestMemory(), http)
+        let owner = try await c.registeredInstallation()
+        await http.limitNextRequest(to: "/attest/challenge", header: 57, body: 12)
+        do {
+            _ = try await c.send(request(LitePersonalBalance.path), installation: owner, requestID: UUID()) { true }
+            XCTFail()
+        } catch { XCTAssertEqual((error as? LiteServiceBudgetWait)?.seconds, 57) }
+        let sent = await http.snapshot(), counts = await device.counts()
+        XCTAssertTrue(sent.1.isEmpty)
+        XCTAssertEqual(counts.2, 0)
+    }
+
+    func testNativeBalanceAdmissionBudgetAtSessionChallengeDoesNotSignOrPost() async throws {
+        let http = AttestHTTPDouble(), device = AttestDeviceDouble()
+        let c = try client(device, AttestMemory(), http)
+        let owner = try await c.registeredInstallation()
+        for path in ["/api/v1/lite/account/status", "/api/v1/lite/account/renew"] {
+            await http.limitNextRequest(to: "/attest/challenge", header: 57, body: 4000)
+            do {
+                _ = try await c.send(request(path), installation: owner, requestID: UUID(), reportSessionBudget: true) { true }
+                XCTFail()
+            } catch { XCTAssertEqual((error as? LiteServiceBudgetWait)?.seconds, 4000) }
+        }
+        let sent = await http.snapshot(), counts = await device.counts()
+        XCTAssertTrue(sent.1.isEmpty)
+        XCTAssertEqual(counts.2, 0)
+    }
+
     func testOtherPurchaseChallengeLimitsAndRoutesKeepGenericErrors() async throws {
         let http = AttestHTTPDouble(), device = AttestDeviceDouble()
         let c = try client(device, AttestMemory(), http)

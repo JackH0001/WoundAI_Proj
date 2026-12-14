@@ -58,10 +58,46 @@ struct LitePersonalBalance: Decodable, Equatable {
         guard response.url == url, data.count <= 2048,
               try await transport.installation() == context.installation else { throw LiteAccountFailure.unavailable }
         if LiteAppVerificationFailure.matches(response, body: data) { throw LiteAppVerificationFailure.rejected }
+        if let wait = LiteServiceBudgetWait(response: response, data: data, now: now()) { throw wait }
         guard response.statusCode == 200 else { throw LiteAccountFailure.unavailable }
         let value = try JSONDecoder().decode(Self.self, from: data)
         try value.validate(account: context.account, at: now())
         return value
+    }
+}
+
+/// The timer only reveals the manual retry. It never sends a request itself.
+struct LiteBalanceRetryNotice<Retry: View>: View {
+    let deadline: Date
+    @ViewBuilder let retry: () -> Retry
+    @Environment(\.locale) private var locale
+    @State private var reached: Date?
+
+    static func message(deadline: Date, locale: Locale) -> String {
+        let when = Date.FormatStyle(date: .numeric, time: .standard).locale(locale).format(deadline)
+        return LiteServiceCopy.format("查詢次數較多，請在 %@ 後再查詢方案與額度。", locale: locale, when)
+    }
+
+    var body: some View {
+        Group {
+            if reached == deadline {
+                retry()
+            } else {
+                Text(Self.message(deadline: deadline, locale: locale))
+                    .font(.footnote).accessibilityIdentifier("lite.balance.wait")
+            }
+        }
+        .task(id: deadline) {
+            // A one-shot TimelineView update can be deferred inside the tab.
+            // Re-evaluate the wall clock when waking, including after suspension.
+            do {
+                while !Task.isCancelled {
+                    let remaining = deadline.timeIntervalSinceNow
+                    if remaining <= 0 { reached = deadline; return }
+                    try await Task.sleep(for: .seconds(remaining))
+                }
+            } catch { return }
+        }
     }
 }
 
@@ -142,6 +178,8 @@ struct LiteMeasureAllowanceView: View {
                 }
                 if checked != query {
                     ProgressView(copy.text("正在核對…"))
+                } else if let deadline = session.balanceRetryDeadline {
+                    LiteBalanceRetryNotice(deadline: deadline) { refreshButton }
                 } else if let balance, balance.isFresh(at: Date()) {
                     Text(balance.availabilityMessage(locale: locale))
                         .accessibilityIdentifier("lite.measure.allowance")
@@ -251,7 +289,7 @@ struct LiteMeasureAllowanceView: View {
 struct LitePersonalBalanceView: View {
     @Environment(\.locale) private var locale
     private var copy: LiteResearchCopy { LiteResearchCopy(locale: locale) }
-    let session: LiteNativeSession
+    @ObservedObject private var session: LiteNativeSession
     @ObservedObject private var identity: LiteAccountIdentityStore
     @Environment(\.scenePhase) private var phase
     @State private var value: LitePersonalBalance?
@@ -267,29 +305,45 @@ struct LitePersonalBalanceView: View {
     var body: some View {
         Form {
             Section(copy.text("今日個人辨識額度")) {
-                TimelineView(.periodic(from: .now, by: 15)) { clock in
-                    if phase == .active, let value, verifiedGeneration == identity.generation, value.isFresh(at: clock.date) {
-                        LabeledContent(copy.text("可用次數"), value: value.attempt_limit_reached ? copy.text("今日嘗試已達上限") : copy.format("%@ 次", String(value.remaining)))
-                        LabeledContent(copy.text("每日方案總額"), value: copy.format("%@ 次", String(value.limit)))
-                        LabeledContent(copy.text("已完成"), value: copy.format("%@ 次", String(value.used)))
-                        if value.pending > 0 { LabeledContent(copy.text("處理中或已預留"), value: copy.format("%@ 次", String(value.pending))) }
-                        Text(copy.format("核對於 %@；%@ 重置。", copy.date(Date(timeIntervalSince1970: Double(value.as_of)), includesDate: false), copy.date(Date(timeIntervalSince1970: Double(value.resets_at)))))
-                            .font(.footnote).foregroundStyle(.secondary)
-                    } else if value != nil {
-                        Text(copy.text("請重新核對目前帳號的今日額度。"))
-                    } else {
-                        Text(copy.text(message))
-                    }
+                if let deadline = session.balanceRetryDeadline {
+                    LiteBalanceRetryNotice(deadline: deadline) { checkButton }
+                } else {
+                    balanceDetails
+                    checkButton
                 }
-                Button(copy.text(busy ? "正在核對…" : "核對今日額度")) { Task { await refresh() } }
-                    .disabled(busy || phase != .active).accessibilityIdentifier("personalQuotaCheck")
                 Text(copy.text("個人服務與研究上傳分開計算。核對額度不傳照片，也不會預留或扣除辨識次數。"))
                     .font(.footnote).foregroundStyle(.secondary)
             }
         }
         .navigationTitle(copy.text("個人辨識額度"))
-        .onChange(of: identity.generation) { _, _ in value = nil; verifiedGeneration = nil }
+        .onChange(of: identity.generation) { _, _ in
+            value = nil
+            verifiedGeneration = nil
+            message = "登入個人帳號後，可核對今天還能辨識幾次。"
+        }
         .onChange(of: phase) { _, state in if state != .active { value = nil; verifiedGeneration = nil } }
+    }
+
+    private var balanceDetails: some View {
+        TimelineView(.periodic(from: .now, by: 15)) { clock in
+            if phase == .active, let value, verifiedGeneration == identity.generation, value.isFresh(at: clock.date) {
+                LabeledContent(copy.text("可用次數"), value: value.attempt_limit_reached ? copy.text("今日嘗試已達上限") : copy.format("%@ 次", String(value.remaining)))
+                LabeledContent(copy.text("每日方案總額"), value: copy.format("%@ 次", String(value.limit)))
+                LabeledContent(copy.text("已完成"), value: copy.format("%@ 次", String(value.used)))
+                if value.pending > 0 { LabeledContent(copy.text("處理中或已預留"), value: copy.format("%@ 次", String(value.pending))) }
+                Text(copy.format("核對於 %@；%@ 重置。", copy.date(Date(timeIntervalSince1970: Double(value.as_of)), includesDate: false), copy.date(Date(timeIntervalSince1970: Double(value.resets_at)))))
+                    .font(.footnote).foregroundStyle(.secondary)
+            } else if value != nil {
+                Text(copy.text("請重新核對目前帳號的今日額度。"))
+            } else {
+                Text(copy.text(message))
+            }
+        }
+    }
+
+    private var checkButton: some View {
+        Button(copy.text(busy ? "正在核對…" : "核對今日額度")) { Task { await refresh() } }
+            .disabled(busy || phase != .active).accessibilityIdentifier("personalQuotaCheck")
     }
 
     @MainActor private func refresh() async {
@@ -303,7 +357,11 @@ struct LitePersonalBalanceView: View {
             guard phase == .active, identity.generation == start else { throw LiteAccountFailure.conflict }
             value = balance
             verifiedGeneration = start
+        } catch is LiteServiceBudgetWait {
+            guard identity.generation == start else { return }
+            message = "今日額度尚未確認。"
         } catch {
+            guard identity.generation == start else { return }
             message = "今日額度尚未確認。請先核對個人服務登入，或稍後再試。"
         }
     }

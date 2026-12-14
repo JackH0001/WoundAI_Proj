@@ -241,6 +241,7 @@
 "服務無法驗證這部裝置的 App。請檢查是否有更新，再回到 Plus 方案繼續。" = "The service couldn’t verify the app on this device. Check for an app update, then return to the Plus plan.";
 "服務無法驗證這部裝置的 App，訂閱關聯仍待確認。請檢查是否有更新，再用原服務帳號按「恢復購買」。" = "The service couldn’t verify the app on this device. Your subscription still needs to be linked. Check for an app update, then use Restore Purchases with the original service account.";
 
+"查詢次數較多，請在 %@ 後再查詢方案與額度。" = "Too many requests. Check your plan and allowance again after %@.";
 "登入服務忙碌，請等 1 秒。" = "The sign-in service is busy. Wait 1 second.";
 "登入服務忙碌，請等 %@ 秒。" = "The sign-in service is busy. Wait %@ seconds.";
 "再按「恢復購買」開始登入。" = "Then tap Restore Purchases to sign in.";

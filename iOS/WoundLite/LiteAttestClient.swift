@@ -39,9 +39,15 @@ enum LiteAttestFailure: Error, Equatable {
     }
 }
 
-/// The personal service may exhaust its minute or daily admission budget during registration, sign-in, or purchase.
+/// Personal request limits are independent of the user's daily recognition allowance.
 struct LiteServiceBudgetWait: Error {
     let seconds: Int
+
+    init?(until deadline: Date, now: Date) {
+        let delay = deadline.timeIntervalSince(now)
+        guard delay.isFinite, delay > 0 else { return nil }
+        seconds = Int(ceil(min(delay, 86_400)))
+    }
 
     init?(response: HTTPURLResponse, data: Data, now: Date = Date()) {
         guard response.statusCode == 429, data.count <= 100_000,
@@ -50,9 +56,7 @@ struct LiteServiceBudgetWait: Error {
         let deadline = ResearchCapacityWait.deadline(retryAfter: response.value(forHTTPHeaderField: "Retry-After"),
             serverDate: response.value(forHTTPHeaderField: "Date"), data: data, now: now,
             minimum: 0, jitter: 0, maximum: 86_400)
-        let delay = deadline.timeIntervalSince(now)
-        guard delay.isFinite, delay > 0 else { return nil }
-        seconds = Int(ceil(delay))
+        self.init(until: deadline, now: now)
     }
 }
 
@@ -351,6 +355,7 @@ actor LiteAttestClient {
         return .preparedFreshRegistration
     }
     func send(_ original: URLRequest, installation: String, requestID: UUID,
+              reportSessionBudget: Bool = false,
               allowSending: @Sendable () async -> Bool) async throws -> (Data, HTTPURLResponse) {
         try await acquire(); defer { release() }; try Task.checkCancellation()
         guard await allowSending() else { throw LiteAttestFailure.consentRequired }
@@ -368,8 +373,11 @@ actor LiteAttestClient {
         let capacity: CapacityHandling
         if method == "POST" && LiteSignedServiceTransport.recognizes(url) {
             capacity = .recognition
+        } else if method == "POST" && reportSessionBudget &&
+                    ["/api/v1/lite/account/status", "/api/v1/lite/account/renew"].contains(url.path) {
+            capacity = .personalAccount
         } else if method == "POST" && [
-            "/api/v1/lite/account/challenge", "/api/v1/lite/account/confirm",
+            "/api/v1/lite/account/challenge", "/api/v1/lite/account/confirm", LitePersonalBalance.path,
             "/api/v1/lite/purchase/context", "/api/v1/lite/purchase/confirm"
         ].contains(url.path) {
             capacity = .personalAccount

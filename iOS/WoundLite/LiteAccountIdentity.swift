@@ -123,7 +123,8 @@ struct LiteSignedAccountTransport:LiteAuthenticatedTransport {
         let(data,response)=try await transport.send(r,installation:owner)
         guard try await installation()==owner,data.count<=20000,
               response.url==r.url else {throw LiteAccountFailure.unavailable}
-        if ["challenge", "confirm"].contains(kind), let wait = LiteServiceBudgetWait(response: response, data: data) {
+        if ["challenge", "confirm", "status", "renew"].contains(kind),
+           let wait = LiteServiceBudgetWait(response: response, data: data) {
             throw wait
         }
         if ["challenge", "confirm", "renew", "status"].contains(kind), LiteAppVerificationFailure.matches(response, body: data) {
@@ -392,6 +393,11 @@ struct LiteOwnerReviewReference: Encodable, Equatable {
     /// Pin the signed-in account at capture time without an Apple or service request.
     /// Transport authorization is checked again immediately before later dispatch.
     func savedResearchContext() async throws -> LiteDeletionContext {
+        try await localServiceContext()
+    }
+
+    /// Local identity pin only. Never authorizes a network request.
+    func localServiceContext() async throws -> LiteDeletionContext {
         let start = generation
         let owner = try await service.installation()
         guard !blocked, try await !hasDeletionIntent(owner),
@@ -710,6 +716,10 @@ struct LiteOwnerReviewReference: Encodable, Equatable {
     }
 
     func serviceAdmission() async -> ServiceAdmission {
+        (try? await admissionReportingBudget()) ?? .denied
+    }
+
+    func admissionReportingBudget() async throws -> ServiceAdmission {
         guard !blocked,!busy else{return .denied}
         busy=true;defer{busy=false};let started=generation
         do {
@@ -743,6 +753,9 @@ struct LiteOwnerReviewReference: Encodable, Equatable {
             return admission
         } catch LiteAppVerificationFailure.rejected {
             return !blocked && generation == started ? .appVerificationRejected : .denied
+        } catch let wait as LiteServiceBudgetWait {
+            guard !blocked, generation == started else { return .denied }
+            throw wait
         } catch {return .denied}
     }
 }

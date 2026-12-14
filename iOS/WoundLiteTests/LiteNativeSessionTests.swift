@@ -174,6 +174,12 @@ private actor SessionWire: LiteAuthenticatedTransport {
                 result = current
             }
         case "account/logout": ended = true; result = ["v": 1, "state": "signed_out", "installation": owner, "operation": operation]
+        case "service/balance":
+            XCTAssertEqual(body["account_sha256"] as? String, loginAccount)
+            XCTAssertEqual(body["anon_id"] as? String, owner)
+            result = ["v":1, "account_sha256":loginAccount, "as_of":sessionTime,
+                      "resets_at":(sessionTime / 86400 + 1) * 86400, "used":0, "pending":0,
+                      "limit":2, "remaining":2, "attempt_limit_reached":false]
         case "service/wounds":
             code = woundResponseCode
             XCTAssertEqual(body["account_sha256"] as? String, sessionHash)
@@ -3491,6 +3497,115 @@ private struct AttestedSessionServer: LiteAttestTransport {
 }
 
 extension LiteNativeSessionTests {
+    func testBalanceUsesOneFreshStatusAndTwoSignedRequestsPerCheck() async throws {
+        let api = try SessionWire(), control = AttestHTTPDouble(), device = AttestDeviceDouble()
+        await api.useRegistration(control.owner)
+        let client = try LiteAttestClient(origin: origin, audience: "lite-test", device: device,
+            persistence: AttestMemory(), transport: AttestedSessionServer(registration: control, business: api),
+            now: { Date(timeIntervalSince1970: 1000) })
+        _ = try await client.registeredInstallation()
+        let access = LiteSandboxAccess()
+        let signed = LiteSandboxSignedTransport(client: client, access: access)
+        let session = try LiteNativeSession(origin: origin, transport: signed, identityProvider: SessionApple(),
+            purchaseProvider: SessionStoreKit(), journal: SessionJournal(), register: { try await client.registeredInstallation() },
+            now: { Date(timeIntervalSince1970: Double(sessionTime)) })
+        access.identity = session.identity
+        await session.identity.signIn()
+        for _ in 0..<2 {
+            let before = await api.counts(), challenges = await control.challenges
+            let value = try await session.personalBalance()
+            let after = await api.counts(), final = await control.challenges
+            XCTAssertEqual(value.remaining, 2)
+            XCTAssertEqual(after["account/status", default: 0] - before["account/status", default: 0], 1)
+            XCTAssertEqual(after["service/balance", default: 0] - before["service/balance", default: 0], 1)
+            XCTAssertEqual(final - challenges, 2)
+            XCTAssertNil(after["service/prepare"])
+            XCTAssertNil(after["purchase/context"])
+        }
+    }
+
+    func testBalanceBudgetAtAdmissionOrBalanceStopsRepeatRequests() async throws {
+        for path in ["account/status", "account/renew", "service/balance"] {
+            let api = try SessionWire(), kit = SessionStoreKit(), journal = SessionJournal()
+            await api.useRenewableSession()
+            let original = try runtime(api, journal, storeKit: kit)
+            await original.identity.signIn()
+            let time = path == "account/renew" ? sessionTime + 850 : sessionTime
+            let session = try runtime(api, journal, storeKit: kit, time: time)
+            await api.budget(path, seconds: 57)
+            for _ in 0..<2 {
+                do { _ = try await session.personalBalance(); XCTFail(path) }
+                catch { XCTAssertEqual((error as? LiteServiceBudgetWait)?.seconds, 57, path) }
+            }
+            let calls = await api.counts()
+            XCTAssertEqual(calls["account/renew", default: 0], path == "account/renew" ? 1 : 0, path)
+            XCTAssertEqual(calls["account/status", default: 0], path == "account/renew" ? 0 : 1, path)
+            XCTAssertEqual(calls["service/balance", default: 0], path == "service/balance" ? 1 : 0)
+            XCTAssertEqual(kit.buys + kit.restores, 0)
+        }
+    }
+
+    func testBalanceWaitExpiresWithoutPollingOrSpendingAllowance() async throws {
+        final class Clock: @unchecked Sendable {
+            private let lock = NSLock()
+            private var elapsed = 0
+            func set(_ value: Int) { lock.withLock { elapsed = value } }
+            func now() -> Date { lock.withLock { Date(timeIntervalSince1970: Double(sessionTime + elapsed)) } }
+        }
+        let clock = Clock(), api = try SessionWire(), journal = SessionJournal()
+        let session = try LiteNativeSession(origin: origin, transport: api, identityProvider: SessionApple(),
+            purchaseProvider: SessionStoreKit(), journal: journal, register: { await api.register() },
+            now: { clock.now() })
+        await session.identity.signIn()
+        let original = await journal.snapshot()
+        await api.budget("service/balance", seconds: 57)
+        for t in [0, 56] {
+            clock.set(t)
+            do { _ = try await session.personalBalance(); XCTFail() }
+            catch let wait as LiteServiceBudgetWait { XCTAssertEqual(wait.seconds, 57 - t) }
+            XCTAssertEqual(session.balanceRetryDeadline, Date(timeIntervalSince1970: Double(sessionTime + 57)))
+        }
+        clock.set(57)
+        XCTAssertNil(session.balanceRetryDeadline)
+        let paused = await api.counts()
+        XCTAssertEqual(paused["service/balance"], 1)
+        await api.budget(nil)
+        let result = try await session.personalBalance()
+        XCTAssertEqual(result.remaining, 2)
+        let finished = await api.counts(), final = await journal.snapshot()
+        XCTAssertEqual(finished["service/balance"], 2)
+        XCTAssertEqual(finished["account/status"], 2)
+        XCTAssertNil(finished["service/run"])
+        XCTAssertEqual(final, original)
+    }
+
+    func testBalanceWaitDoesNotFollowAnotherSignedInAccount() async throws {
+        let api = try SessionWire(), session = try runtime(api, SessionJournal())
+        await session.identity.signIn()
+        await api.budget("service/balance", seconds: 86400)
+        do { _ = try await session.personalBalance(); XCTFail() }
+        catch let wait as LiteServiceBudgetWait { XCTAssertEqual(wait.seconds, 86400) }
+        XCTAssertNotNil(session.balanceRetryDeadline)
+        await session.identity.signOut()
+        XCTAssertNil(session.balanceRetryDeadline)
+        let next = String(repeating: "c", count: 64)
+        await api.budget(nil)
+        await api.setLoginAccount(next)
+        await session.identity.signIn()
+        let balance = try await session.personalBalance()
+        XCTAssertEqual(balance.account_sha256, next)
+        XCTAssertNil(session.balanceRetryDeadline)
+    }
+
+    func testBalanceUnrelatedLimitDoesNotStartWait() async throws {
+        let api = try SessionWire(), session = try runtime(api, SessionJournal())
+        await session.identity.signIn()
+        await api.budget("service/balance", reason: "lite_usage_limit")
+        do { _ = try await session.personalBalance(); XCTFail() }
+        catch { XCTAssertFalse(error is LiteServiceBudgetWait) }
+        XCTAssertNil(session.balanceRetryDeadline)
+    }
+
     func testRealSigningLaneCanCompleteRecognitionAndStopsAfterLogout() async throws {
         let api = try SessionWire(), control = AttestHTTPDouble()
         await api.useRegistration(control.owner)
