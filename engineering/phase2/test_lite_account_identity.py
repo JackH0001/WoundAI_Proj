@@ -113,6 +113,88 @@ class IdentityTests(unittest.TestCase):
         c=self.f.challenge();t=self.f.token(c)
         with self.assertRaises(IdentityRejected):self.b.confirm('new-device',c['operation'],t,'bad')
         with self.assertRaises(IdentityRejected):self.b.confirm('different',c['operation'],t,c['state'])
+    def _confirm_during_new_sign_in(self, *, before_status, replay=False):
+        f,b=self.f,self.b
+        original=f.challenge()
+        token=f.token(original)
+        if replay:
+            f.confirm(original,token)
+        read_status=b.status
+        replacement=[]
+        def interleave(device):
+            if replacement:
+                return read_status(device)
+            if not before_status:
+                result=read_status(device)
+            newer=f.challenge(device)
+            replacement.append(newer['operation'])
+            f.confirm(newer)
+            return read_status(device) if before_status else result
+        with patch.object(b,'status',side_effect=interleave),self.assertRaises(IdentityRejected):
+            f.confirm(original,token)
+        self.assertEqual(len(replacement),1)
+        self.assertNotEqual(replacement[0],original['operation'])
+        self.assertEqual(b.status(original['installation'])['operation'],replacement[0])
+
+    def test_confirmation_cannot_return_newer_login(self):
+        self._confirm_during_new_sign_in(before_status=True)
+
+    def test_replayed_confirmation_cannot_return_newer_login(self):
+        self._confirm_during_new_sign_in(before_status=True,replay=True)
+
+    def test_superseded_confirmation_cannot_return_old_status(self):
+        self._confirm_during_new_sign_in(before_status=False)
+
+    def test_confirmation_rechecks_logout_after_status(self):
+        f,b=self.f,self.b
+        c=f.challenge()
+        read_status=b.status
+        def interleave(device):
+            result=read_status(device)
+            b.logout(device,c['operation'])
+            return result
+        with patch.object(b,'status',side_effect=interleave),self.assertRaises(IdentityRejected):
+            f.confirm(c)
+        with self.assertRaises(IdentityRejected):
+            b.status(c['installation'])
+
+    def test_confirmation_honors_logout_receipt_before_phase_change(self):
+        f,b=self.f,self.b
+        c=f.challenge()
+        read_status=b.status
+        def interleave(device):
+            result=read_status(device)
+            with patch.object(b.store,'compare_exchange',side_effect=StateUnavailable('offline')),self.assertRaises(StateUnavailable):
+                b.logout(device,c['operation'])
+            return result
+        with patch.object(b,'status',side_effect=interleave),self.assertRaises(IdentityRejected):
+            f.confirm(c)
+        self.assertEqual(b._read(c['installation'])[1]['phase'],'active')
+        with self.assertRaises(IdentityRejected):
+            b.status(c['installation'])
+
+    def test_confirmation_expired_while_finishing_status(self):
+        f,b=self.f,self.b
+        c=f.challenge()
+        read_status=b.status
+        def interleave(device):
+            result=read_status(device)
+            f.h.a.now=result['expires_at']
+            return result
+        with patch.object(b,'status',side_effect=interleave),self.assertRaises(IdentityRejected):
+            f.confirm(c)
+
+    def test_confirmation_checks_one_live_session_per_attempt(self):
+        f,b=self.f,self.b
+        c=f.challenge()
+        token=f.token(c)
+        with patch.object(b,'require_session',wraps=b.require_session) as live:
+            result=f.confirm(c,token)
+            live.assert_called_once_with(c['installation'])
+            live.reset_mock()
+            self.assertEqual(f.confirm(c,token),result)
+            live.assert_called_once_with(c['installation'])
+
     def test_repeat_confirmation_lost_reply_keeps_receipt_and_usage(self):
         c=self.f.challenge();t=self.f.token(c);r=self.f.confirm(c,t)
         before=rows(self.b.store),rows(self.b.audit),rows(self.f.h.f.ledger.store)
@@ -212,6 +294,25 @@ class IdentityHTTPTests(unittest.TestCase):
         path='/api/v1/lite/data/'+self.h.owner
         x=self.h.client.delete(path,headers=self.h.headers(path,b'','',method='DELETE',purpose='withdraw'))
         self.assertEqual(x.status_code,200,x.json)
+    def test_superseded_confirmation_never_sends_replacement_details(self):
+        c=self.post(PREFIX+'challenge',dict(operation='1'*32)).json
+        b=self.f.b
+        read_status=b.status
+        pending=[True]
+        def interleave(device):
+            if pending:
+                pending.pop()
+                newer=b.challenge(device,'2'*32)
+                self.f.confirm(newer)
+            return read_status(device)
+        with patch.object(b,'status',side_effect=interleave):
+            r=self.post(PREFIX+'confirm',dict(operation=c['operation'],state=c['state'],identity_token=self.f.token(c)))
+        self.assertEqual(r.status_code,401)
+        self.assertEqual(r.json,dict(error='lite_sign_in_required',keep_local=True))
+        self.assertEqual(r.headers['Cache-Control'],'no-store')
+        self.assertEqual(read_status(self.h.owner)['operation'],'2'*32)
+        self.assertEqual(self.h.model_calls,0)
+
     def test_status_is_no_store_and_has_no_paid_or_quota_flag(self):
         self.login();r=self.post(PREFIX+'status',{})
         self.assertEqual(r.status_code,200);self.assertEqual(r.headers['Cache-Control'],'no-store')

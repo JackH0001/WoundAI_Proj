@@ -454,9 +454,20 @@ class AccountIdentityBridge:
             # mapping may remain, but it cannot authorize an ended session.
             if c['phase']=='verified':
                 if not self.store.compare_exchange(self._key(installation),rev,dict(c,phase='active')): continue
-            self.require_session(installation)
-            if self._read(installation)[1]['operation']!=operation: raise IdentityRejected('session changed')
-            return self.status(installation)
+            # status() validates the live grant, lifecycle and effective expiry.
+            # Bind that exact response to this attempt, including on replay. A
+            # newer sign-in can win either side of the status read. Logout may
+            # already have a durable receipt even if its phase update failed.
+            result = self.status(installation)
+            current = self._read(installation)
+            if (result['operation'] != operation or current is None
+                    or current[1] != dict(c, phase='active')
+                    or result['account_sha256'] != evidence['account_sha256']
+                    or result['app_account_token'] != a['token']
+                    or self.audit.load(key('human-logout', digest([self.namespace, installation, operation]))) is not None
+                    or self.now() >= result['expires_at']):
+                raise IdentityRejected('session changed')
+            return result
         raise StateUnavailable('sign-in confirmation raced; keep local evidence')
 
     def _lifecycle_required(self):
