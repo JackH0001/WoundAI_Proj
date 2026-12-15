@@ -237,8 +237,22 @@ private struct PrivacyReadback: Decodable, Equatable {
             register: { await wire.installation() }, now: clock ?? { Date(timeIntervalSince1970: Double(time)) })
     }
     private func finish(_ config: WireConfig, _ name: String) async throws -> WireSnapshot {
-        try JSONDecoder().decode(WireSnapshot.self, from: await NativeWire.control(config, "finish",
+        let final = try JSONDecoder().decode(WireSnapshot.self, from: await NativeWire.control(config, "finish",
             JSONEncoder().encode(["name":name])))
+        // These scenarios use an active account or explicitly renew it before reading the balance.
+        // Check the actual server trace, including denied reads and multi-installation tests.
+        for (index, route) in final.routes.enumerated() where route.path == "/api/v1/lite/service/balance" {
+            guard index > 0 else {
+                XCTFail("Balance without account check in " + name)
+                continue
+            }
+            let admission = final.routes[index - 1]
+            XCTAssertEqual(admission.path, "/api/v1/lite/account/status", name)
+            XCTAssertEqual(admission.status, 200, name)
+            XCTAssertEqual(admission.installation_sha256.count, 64, name)
+            XCTAssertEqual(admission.installation_sha256, route.installation_sha256, name)
+        }
+        return final
     }
     func testDeletionLostAcceptanceResumesSameIntentAndPreservesLocalRecords() async throws {
         let cfg = try config()
@@ -719,7 +733,9 @@ private struct PrivacyReadback: Decodable, Equatable {
         XCTAssertEqual(final.model_calls, 3); XCTAssertEqual(final.used, 3); XCTAssertEqual(final.attempts, 3)
         XCTAssertEqual(final.routes.filter { $0.path.hasSuffix("purchase/confirm") }.count,
                        beforeWrongAccount.routes.filter { $0.path.hasSuffix("purchase/confirm") }.count)
-        XCTAssertEqual(final.routes.filter { $0.path.hasSuffix("account/status") }.count, 25)
+        // Four reads each need one live check. The two local identity snapshots make no requests.
+        XCTAssertEqual(final.routes.filter { $0.path.hasSuffix("service/balance") }.count, 4)
+        XCTAssertEqual(final.routes.filter { $0.path.hasSuffix("account/status") }.count, 17)
         XCTAssertTrue(final.research_unchanged); XCTAssertTrue(final.image_unchanged)
     }
 
@@ -945,9 +961,9 @@ private struct PrivacyReadback: Decodable, Equatable {
         XCTAssertEqual(final.routes.filter { $0.path.hasSuffix("service/run") }.count, 1)
         XCTAssertEqual(final.routes.filter { $0.path.hasSuffix("service/status") }.count, 1)
         XCTAssertEqual(final.routes.filter { $0.path.hasSuffix("account/renew") && $0.status == 200 }.count, 1)
-        // The lost run response never reached the old post-response check, so
-        // this scenario eliminates three status calls (nine -> six), not four.
-        XCTAssertEqual(final.routes.filter { $0.path.hasSuffix("account/status") }.count, 6)
+        // Prepare, run, result lookup and one balance read each require one live check.
+        XCTAssertEqual(final.routes.filter { $0.path.hasSuffix("service/balance") }.count, 1)
+        XCTAssertEqual(final.routes.filter { $0.path.hasSuffix("account/status") }.count, 4)
         XCTAssertTrue(final.research_unchanged); XCTAssertTrue(final.image_unchanged)
     }
 
