@@ -120,6 +120,49 @@ private actor PurchaseJournal:LiteServiceJournal {
         return(s,p,j,LiteNativePurchaseStore(service:s,provider:p,journal:j,accountGeneration:{s.generation},now:{Date(timeIntervalSince1970:Double(purchaseNow))}))
     }
 
+    private func assertScopedPurchaseFeedback(_ outcome: LitePurchaseOutcome, hint: String,
+                                               confirmFails: Bool = false, invalidContext: Bool = false) async throws {
+        let (service, provider, _, store) = setup()
+        let accountA = LiteNativeSession.PurchaseAccount(generation: service.generation, token: service.token)
+        service.fail = confirmFails
+        service.expired = invalidContext
+        provider.outcome = outcome
+        await store.loadOffer()
+        try await store.purchase(accepting: XCTUnwrap(store.offer), for: accountA)
+        XCTAssertTrue(store.message(for: accountA)?.contains(hint) == true, store.message)
+        let other = "20000000-0000-4000-8000-000000000001"
+        XCTAssertNil(store.message(for: .init(generation: accountA.generation, token: other)))
+        XCTAssertNil(store.message(for: .init(generation: accountA.generation + 1, token: accountA.token)))
+        service.generation += 1
+        service.token = other
+        let accountB = LiteNativeSession.PurchaseAccount(generation: service.generation, token: other)
+        await store.observePurchases(accountToken: accountB.token)
+        defer { store.stopObserving() }
+        for locale in ["zh-Hant", "en"] {
+            XCTAssertNil(store.presentedMessage(for: accountB, at: Date(), locale: Locale(identifier: locale)))
+        }
+        XCTAssertEqual(service.calls, confirmFails ? 1 : 0)
+        XCTAssertEqual(provider.purchases, invalidContext ? 0 : 1)
+        XCTAssertEqual(provider.finishes, 0)
+        XCTAssertEqual(provider.pending.count, confirmFails ? 1 : 0)
+    }
+
+    func testPendingMessageIsScopedToInitiatingAccount() async throws {
+        try await assertScopedPurchaseFeedback(.pending, hint: "等待核准")
+    }
+
+    func testCancellationMessageIsScopedToInitiatingAccount() async throws {
+        try await assertScopedPurchaseFeedback(.cancelled, hint: "已取消購買")
+    }
+
+    func testAssociationFailureStaysWithPurchaserAndRetainsUnfinishedTransaction() async throws {
+        try await assertScopedPurchaseFeedback(.completed(event()), hint: "購買關聯尚未確認", confirmFails: true)
+    }
+
+    func testContextFailureDoesNotFollowAnotherAccountOrStartPayment() async throws {
+        try await assertScopedPurchaseFeedback(.pending, hint: "尚未向 Apple 發起購買", invalidContext: true)
+    }
+
     func testProgressSeparatesPurchaseRestoreExplicitCheckAndBackgroundObservation() async {
         let (_, provider, _, store) = setup()
         var seen: [String?] = []

@@ -445,14 +445,16 @@ extension LitePurchaseProvider {
                             "購買與服務帳號關聯已確認；可用次數依伺服器核對，不會重設今日已用額度。")
         await persistRetry(nil, original: event.original, context: record.context)
     }
-    private func deviceRejected(for account: LiteNativeSession.PurchaseAccount?, hasTransaction: Bool) {
-        let text = hasTransaction ? Self.transactionUpdateMessage : Self.appUpdateMessage
+    private func show(_ text: String, for account: LiteNativeSession.PurchaseAccount?) {
         if let account {
             guard accountGeneration() == account.generation else { return }
             feedback = .account(account, text)
         } else {
             message = text
         }
+    }
+    private func deviceRejected(for account: LiteNativeSession.PurchaseAccount?, hasTransaction: Bool) {
+        show(hasTransaction ? Self.transactionUpdateMessage : Self.appUpdateMessage, for: account)
     }
     private func failed(_ e:Error, recoveryMessage: String = "購買關聯尚未確認，原紀錄與交易保留。請按「核對未完成購買」，不要重複購買。",
                         account: LiteNativeSession.PurchaseAccount? = nil) {
@@ -465,8 +467,9 @@ extension LitePurchaseProvider {
             message = "服務帳號已變更。請登入原帳號後核對訂閱狀態。"
             return
         }
-        message = (e as? LitePurchaseFailure) == .accountMismatch ?
+        let text = (e as? LitePurchaseFailure) == .accountMismatch ?
             "購買與目前服務帳號不符，未移轉訂閱或增加額度；請保留原紀錄並核對帳號。" : recoveryMessage
+        show(text, for: account)
     }
     private func reconcileKnown(_ events: [LitePurchaseEvent], using context: LitePurchaseContext, generation: Int,
                                 snapshotRevision: Int) async {
@@ -600,7 +603,7 @@ extension LitePurchaseProvider {
             try checkAccount(generation)
             offer = current
             guard current == displayed else {
-                message = "Apple 的訂閱方案已變更。請確認畫面上的新方案後再決定是否訂閱。"
+                show("Apple 的訂閱方案已變更。請確認畫面上的新方案後再決定是否訂閱。", for: account)
                 return
             }
         } catch LitePurchaseFailure.accountChanged {
@@ -608,14 +611,14 @@ extension LitePurchaseProvider {
             return
         } catch {
             offer = nil
-            message = "目前無法核對 Apple 的商品與價格，尚未開始購買。"
+            show("目前無法核對 Apple 的商品與價格，尚未開始購買。", for: account)
             return
         }
         let known: [LitePurchaseEvent]
         let snapshotRevision = revocationRevision
         do { known = try await provider.knownPurchases() }
         catch {
-            message = "無法核對 Apple 的既有訂閱，尚未發起新的購買。請稍後再試。"
+            show("無法核對 Apple 的既有訂閱，尚未發起新的購買。請稍後再試。", for: account)
             return
         }
         let c: LitePurchaseContext
@@ -631,10 +634,10 @@ extension LitePurchaseProvider {
         }
         catch LiteAppVerificationFailure.rejected { deviceRejected(for: account, hasTransaction: false); return }
         catch LitePurchaseFailure.contextServiceUnavailable {
-            message = "訂閱服務暫時無法使用。這次未開啟 Apple 付款，請稍後回到方案頁查看。"
+            show("訂閱服務暫時無法使用。這次未開啟 Apple 付款，請稍後回到方案頁查看。", for: account)
             return
         } catch {
-            message = "服務帳號尚未核對，尚未向 Apple 發起購買。請確認連線並登入原服務帳號後再試。"
+            show("服務帳號尚未核對，尚未向 Apple 發起購買。請確認連線並登入原服務帳號後再試。", for: account)
             return
         }
         if !known.isEmpty {
@@ -642,6 +645,7 @@ extension LitePurchaseProvider {
             await reconcileKnown(known, using: c, generation: generation, snapshotRevision: snapshotRevision)
             return
         }
+        let purchaser = LiteNativeSession.PurchaseAccount(generation: generation, token: c.app_account_token)
         do {
             let outcome = try await provider.purchase(offer: displayed, token: UUID(uuidString:c.app_account_token)!) {
                 try self.checkAccount(generation)
@@ -650,17 +654,19 @@ extension LitePurchaseProvider {
             try checkAccount(generation)
             switch outcome {
             case .completed(let e):try await process(e,using:c,generation:generation)
-            case .pending:message="購買等待核准，尚未增加額度；核准後會核對原交易。"
-            case .cancelled:message="已取消購買；原紀錄、額度與研究同意不變。"
+            case .pending:
+                feedback = .account(purchaser, "購買等待核准，尚未增加額度；核准後會核對原交易。")
+            case .cancelled:
+                feedback = .account(purchaser, "已取消購買；原紀錄、額度與研究同意不變。")
             }
         } catch LitePurchaseFailure.contextExpired {
-            message = "購買前的帳號核對已逾時。請再按一次訂閱，重新核對帳號與月費。"
+            show("購買前的帳號核對已逾時。請再按一次訂閱，重新核對帳號與月費。", for: purchaser)
         } catch LitePurchaseFailure.purchaseDistributionUnavailable {
-            message = "此版本目前無法開始新的訂閱。您仍可查看方案或恢復既有購買。"
+            show("此版本目前無法開始新的訂閱。您仍可查看方案或恢復既有購買。", for: purchaser)
         } catch LitePurchaseFailure.offerChanged {
             offer = nil
-            message = "商店或商品資料已變更。請重新讀取價格後再決定是否訂閱。"
-        } catch { failed(error, account: .init(generation: generation, token: c.app_account_token)) }
+            show("商店或商品資料已變更。請重新讀取價格後再決定是否訂閱。", for: purchaser)
+        } catch { failed(error, account: purchaser) }
     }
     func restore(for account: LiteNativeSession.PurchaseAccount? = nil,
                  currentAccount: (() async -> LiteNativeSession.PurchaseAccount?)? = nil) async {
@@ -785,7 +791,7 @@ extension LitePurchaseProvider {
         }
         catch {
             if !Task.isCancelled, account == nil || accountGeneration() == generation {
-                failed(error, account: eventAccount)
+                failed(error, account: eventAccount ?? requested)
             }
         }
     }
