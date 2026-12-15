@@ -275,9 +275,38 @@ class NativeStateReadTests(unittest.TestCase):
                 self.assertEqual(r.raw.tell(), 0)
 
     def test_ambiguous_not_found_cannot_initialize_state(self):
-        for field in ('Location', 'Content-Range', 'X-Goog-Generation'):
+        for field in ('Location', 'Content-Range', 'X-Goog-Generation', 'X-Goog-Metageneration',
+                      'X-Goog-Hash', 'X-Goog-Stored-Content-Length', 'X-Goog-Stored-Content-Encoding'):
             self.reply(code=404).headers[field] = 'unexpected'
             self.rejected()
+
+    def test_bounded_not_found_releases_connection_for_reuse(self):
+        from urllib3.response import HTTPResponse
+        for size in (0, 128, 4096):
+            with self.subTest(size=size):
+                pool, conn = MagicMock(), MagicMock()
+                r = self.reply(code=404)
+                r.headers['Content-Length'] = str(size)
+                r.raw = HTTPResponse(body=io.BytesIO(b'x' * size), preload_content=False,
+                                     connection=conn, pool=pool)
+                self.assertIsNone(self.store.load(self.key))
+                self.assertEqual(r.raw.tell(), size)
+                pool._put_conn.assert_called_once_with(conn)
+                conn.close.assert_not_called()
+
+    def test_unbounded_or_truncated_error_is_never_missing_state(self):
+        for data, length in ((b'bad', '5'), (b'bad', '4097'), (b'x' * 4097, None)):
+            r = self.reply(data, code=404)
+            if length:
+                r.headers['Content-Length'] = length
+            self.rejected()
+            self.assertTrue(r.raw.closed)
+
+    def test_chunked_not_found_is_read_to_eof(self):
+        r = self.reply(b'missing', code=404)
+        r.headers['Transfer-Encoding'] = 'chunked'
+        self.assertIsNone(self.store.load(self.key))
+        self.assertEqual(r.raw.tell(), len(b'missing'))
 
     def test_read_error_is_redacted_and_does_not_fall_back(self):
         self.pending.append(TimeoutError('sensitive response'))

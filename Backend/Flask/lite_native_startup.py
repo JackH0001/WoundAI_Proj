@@ -201,33 +201,38 @@ class NativeStateStore(GCSStateStore):
         self._reads = session
 
     @staticmethod
-    def _verified_row(response):
+    def _body(response, limit):
         headers = response.headers
-        generation = headers.get('x-goog-generation', '')
-        if (not re.fullmatch(r'[1-9][0-9]{0,18}', generation) or int(generation) >= 2**63
-                or 'Content-Range' in headers or 'Location' in headers
+        if ('Content-Range' in headers or 'Location' in headers
                 or headers.get('Content-Encoding', 'identity').lower() != 'identity'
                 or headers.get('x-goog-stored-content-encoding', 'identity').lower() != 'identity'):
             raise ValueError()
         lengths = [headers[k] for k in ('Content-Length', 'x-goog-stored-content-length') if k in headers]
-        if any(not re.fullmatch(r'[1-9][0-9]{0,4}', n) or int(n) > MAX_STATE for n in lengths):
+        if any(not re.fullmatch(r'0|[1-9][0-9]{0,4}', n) or int(n) > limit for n in lengths):
             raise ValueError()
         if 'Transfer-Encoding' in headers and (
                 headers['Transfer-Encoding'].lower() != 'chunked' or 'Content-Length' in headers):
             raise ValueError()
-        checks = [s.strip()[7:] for s in headers.get('x-goog-hash', '').split(',')
-                  if s.strip().startswith('crc32c=')]
-        if len(checks) != 1:
-            raise ValueError()
         data = bytearray()
         for part in response.iter_content(chunk_size=4096):
-            if type(part) is not bytes or len(data) + len(part) > MAX_STATE:
+            if type(part) is not bytes or len(data) + len(part) > limit:
                 raise ValueError()
             data.extend(part)
-        if not data or any(len(data) != int(n) for n in lengths):
+        if any(len(data) != int(n) for n in lengths):
             raise ValueError()
-        raw = bytes(data)
-        if checks[0] != base64.b64encode(google_crc32c.value(raw).to_bytes(4, 'big')).decode('ascii'):
+        return bytes(data)
+
+    def _verified_row(self, response):
+        headers = response.headers
+        generation = headers.get('x-goog-generation', '')
+        if not re.fullmatch(r'[1-9][0-9]{0,18}', generation) or int(generation) >= 2**63:
+            raise ValueError()
+        hashes = (part.strip().partition('=') for part in headers.get('x-goog-hash', '').split(','))
+        checks = [value for method, _, value in hashes if method == 'crc32c']
+        if len(checks) != 1:
+            raise ValueError()
+        raw = self._body(response, MAX_STATE)
+        if not raw or checks[0] != base64.b64encode(google_crc32c.value(raw).to_bytes(4, 'big')).decode('ascii'):
             raise ValueError()
         return int(generation), _decode(raw)
 
@@ -237,8 +242,14 @@ class NativeStateStore(GCSStateStore):
             with self._reads.request('GET', url, params={'alt': 'media'},
                     headers={'Accept-Encoding': 'identity', 'Cache-Control': 'no-cache'},
                     timeout=10, stream=True, allow_redirects=False) as response:
-                if (response.status_code == 404 and not any(
-                        h in response.headers for h in ('Location', 'Content-Range', 'x-goog-generation'))):
+                if response.status_code == 404:
+                    if any(h in response.headers for h in (
+                            'x-goog-generation', 'x-goog-metageneration', 'x-goog-hash',
+                            'x-goog-stored-content-length', 'x-goog-stored-content-encoding')):
+                        raise ValueError()
+                    # A missing row is common on first login. Finish the small
+                    # error response so the TLS connection can be reused.
+                    self._body(response, 4096)
                     return None
                 if response.status_code == 200:
                     return self._verified_row(response)
