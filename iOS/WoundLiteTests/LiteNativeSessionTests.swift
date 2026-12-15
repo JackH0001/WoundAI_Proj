@@ -86,6 +86,10 @@ private actor SessionWire: LiteAuthenticatedTransport {
     func budget(_ path: String?, seconds: Int = 60, reason: String = "lite_service_budget") {
         budgetPath = path; budgetSeconds = seconds; budgetReason = reason
     }
+    private var testDenial: (path: String?, reason: String, keep: Bool, status: Int)?
+    func denyTestAccess(_ path: String?, reason: String, keep: Bool = true, status: Int = 403) {
+        testDenial = (path, reason, keep, status)
+    }
     private var appDeniedOnAccountPath: String?
     func denyAppOnAccountPath(_ path: String?) { appDeniedOnAccountPath = path }
     var loginAccount = sessionHash
@@ -150,6 +154,9 @@ private actor SessionWire: LiteAuthenticatedTransport {
         case _ where path == budgetPath:
             code = 429
             result = ["error": budgetReason, "retry_after": budgetSeconds]
+        case _ where path == testDenial?.path:
+            code = testDenial!.status
+            result = ["error": testDenial!.reason, "keep_local": testDenial!.keep]
         case _ where path == appDeniedOnAccountPath:
             code = 401
             result = ["error": "lite_attestation_required"]
@@ -810,6 +817,111 @@ private actor SessionWire: LiteAuthenticatedTransport {
         XCTAssertEqual(Set(counts.keys), ["registration", "account/challenge", "account/confirm"])
         XCTAssertFalse(r.preparingAccount)
         XCTAssertTrue(r.purchasePreparationMessage.contains("再按訂閱"))
+    }
+
+    func testOfferClearsConfirmedPurchaseInstructionsOnLogoutOrExpiry() async throws {
+        for logout in [true, false] {
+            let wire = try SessionWire(), apple = SessionApple(), kit = SessionStoreKit()
+            var now = Date(timeIntervalSince1970: Double(sessionTime))
+            let session = try LiteNativeSession(origin: origin, transport: wire, identityProvider: apple,
+                purchaseProvider: kit, journal: SessionJournal(), register: { await wire.register() }, now: { now })
+            let locales = ["zh-Hant", "en"].map { Locale(identifier: $0) }
+            let initial = locales.map { session.presentationPurchasePreparation(locale: $0) }
+            await session.prepareForPurchase()
+            try await observeCurrentSlotAccount(session)
+            now.addTimeInterval(899)
+            XCTAssertNotNil(session.purchaseObservationAccount)
+            XCTAssertTrue(session.presentationPurchasePreparation(locale: locales[1]).contains("Service account confirmed"))
+            if logout { await session.identity.signOut() } else { now.addTimeInterval(1) }
+            XCTAssertNil(session.purchaseObservationAccount)
+            XCTAssertEqual(locales.map { session.presentationPurchasePreparation(locale: $0) }, initial)
+            XCTAssertEqual(apple.calls, 1)
+            XCTAssertEqual(kit.buys + kit.restores, 0)
+        }
+    }
+
+    func testOfferAndCaptureDistinguishClosedTestFromUnreachableServiceBeforeApple() async throws {
+        for (code, zh, en) in [
+            ("lite_owner_review_closed", "測試時段已結束", "test window has closed"),
+            ("lite_internal_owner_required", "尚未對這部裝置開放", "not open to this device")
+        ] {
+            let wire = try SessionWire(), apple = SessionApple(), kit = SessionStoreKit()
+            let session = try runtime(wire, SessionJournal(), apple: apple, storeKit: kit)
+            await wire.denyTestAccess("account/challenge", reason: code)
+            let feedback = await session.signInFromSettings(returnToCapture: { XCTFail("No authenticated return") })
+            XCTAssertTrue(try XCTUnwrap(feedback).contains(zh))
+            await session.prepareForPurchase(.restore)
+            XCTAssertTrue(session.presentationPurchasePreparation(locale: Locale(identifier: "en")).contains(en))
+            XCTAssertTrue(session.presentationPurchasePreparation(locale: Locale(identifier: "zh-Hant")).contains(zh))
+            let calls = await wire.counts()
+            XCTAssertEqual(calls, ["registration": 0, "account/challenge": 2])
+            XCTAssertEqual(apple.calls + kit.buys + kit.restores, 0)
+        }
+    }
+
+    func testTestWindowClosingAfterAppleDoesNotReuseCodeOrStartStoreKit() async throws {
+        let wire = try SessionWire(), apple = SessionApple(), kit = SessionStoreKit(), journal = SessionJournal()
+        let session = try runtime(wire, journal, apple: apple, storeKit: kit)
+        await wire.denyTestAccess("account/confirm", reason: "lite_owner_review_closed")
+        await session.prepareForPurchase(.restore)
+        XCTAssertTrue(session.presentationPurchasePreparation(locale: Locale(identifier: "en")).contains("test window has closed"))
+        let stored = await journal.snapshot()
+        let checkpoint = try JSONDecoder().decode(LiteAccountCheckpoint.self, from: XCTUnwrap(stored.values.first))
+        XCTAssertEqual(checkpoint.phase, "reauthenticate")
+        XCTAssertNil(checkpoint.credential)
+        XCTAssertNil(checkpoint.session)
+        XCTAssertEqual(apple.calls, 1)
+        await wire.denyTestAccess(nil, reason: "")
+        await session.prepareForPurchase()
+        let calls = await wire.counts()
+        XCTAssertEqual(calls["account/challenge"], 2)
+        XCTAssertEqual(apple.calls, 2)
+        XCTAssertNil(calls["purchase/context"])
+        XCTAssertEqual(kit.buys + kit.restores, 0)
+    }
+
+    func testUnrelatedOrMalformedDenialsNeverClaimTestWindowClosure() async throws {
+        for (reason, keep, status) in [("other", true, 403), ("lite_owner_review_closed", false, 403),
+                                       ("lite_internal_owner_required", true, 503)] {
+            let wire = try SessionWire(), apple = SessionApple(), kit = SessionStoreKit()
+            let session = try runtime(wire, SessionJournal(), apple: apple, storeKit: kit)
+            await wire.denyTestAccess("account/challenge", reason: reason, keep: keep, status: status)
+            await session.prepareForPurchase()
+            XCTAssertEqual(session.purchasePreparationMessage, "目前無法連上訂閱服務。請稍後再試。")
+            XCTAssertEqual(apple.calls + kit.buys + kit.restores, 0)
+        }
+    }
+
+    func testFirstDeviceVerificationCanRetryWithTheSameKeyAfterAppleInterruption() async throws {
+        for supported in [true, false] {
+            let http = AttestHTTPDouble(), device = AttestDeviceDouble()
+            await device.options(supported: supported, unavailableOnce: true)
+            let attest = try LiteAttestClient(origin: origin, audience: "lite-test", device: device,
+                persistence: AttestMemory(), transport: http, now: { Date(timeIntervalSince1970: 1000) })
+            let wire = try SessionWire(owner: http.owner), apple = SessionApple(), kit = SessionStoreKit()
+            let session = try LiteNativeSession(origin: origin, transport: wire, identityProvider: apple,
+                purchaseProvider: kit, journal: SessionJournal(),
+                register: { try await attest.registeredInstallation(personalServiceBudget: true) },
+                existing: { try await attest.existingInstallation() }, resumableEnrollment: attest,
+                now: { Date(timeIntervalSince1970: Double(sessionTime)) })
+            await session.prepareForPurchase(.restore)
+            XCTAssertEqual(session.registration, .required)
+            let feedback = session.presentationPurchasePreparation(locale: Locale(identifier: "en"))
+            XCTAssertTrue(feedback.contains(supported ? "temporarily unavailable" : "does not support"), feedback)
+            XCTAssertFalse(feedback.contains("storage"))
+            XCTAssertEqual(apple.calls + kit.buys + kit.restores, 0)
+            let initial = await device.counts()
+            XCTAssertEqual(initial.0, supported ? 1 : 0)
+            if supported {
+                await session.prepareForPurchase()
+                let final = await device.counts()
+                XCTAssertEqual(final.0, 1)
+                XCTAssertEqual(final.1, 2)
+                XCTAssertEqual(session.registration, .confirmed)
+                XCTAssertEqual(apple.calls, 1)
+                XCTAssertEqual(kit.buys + kit.restores, 0)
+            }
+        }
     }
 
     func testSettingsSignInRegistersOnceAndSharesThePurchasePreparationLock() async throws {

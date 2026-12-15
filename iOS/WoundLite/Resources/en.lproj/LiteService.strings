@@ -259,3 +259,7 @@
 "再按「核對未完成購買」接續原交易。" = "Tap Check pending purchase to continue with the original transaction.";
 "訂閱服務忙碌，請等 %@ 小時。" = "The subscription service is busy. Wait %@ hours.";
 "目前服務帳號沒有待完成的交易。若已訂閱，請按「恢復購買」。" = "No pending purchases for this service account. If you already subscribe, tap Restore Purchases.";
+"測試時段已結束。請等候下一次開放通知再登入。" = "The test window has closed. Sign in when you receive the next opening notice.";
+"個人服務尚未對這部裝置開放。請等候測試邀請再登入。" = "Personal service is not open to this device yet. Wait for a test invitation before signing in.";
+"這部裝置不支援個人服務所需的驗證。仍可查看手機上的紀錄。" = "This device does not support the verification required for personal service. You can still view records saved on this device.";
+"Apple 裝置驗證暫時無法使用。請稍後再試。" = "Apple device verification is temporarily unavailable. Please try again later.";

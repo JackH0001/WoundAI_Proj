@@ -253,8 +253,13 @@ struct LiteSandboxSignedTransport: LiteAuthenticatedTransport {
     }
 
     private var preparationCopy: LiteServiceCopy.Message?
+    private var preparedPurchaseAccount: PurchaseAccount?
     func presentationPurchasePreparation(locale: Locale) -> String {
-        preparationCopy?.render(matching: purchasePreparationMessage, locale: locale)
+        // A completed sign-in belongs only to the currently observed, unexpired account.
+        if let preparedPurchaseAccount, purchaseObservationAccount != preparedPurchaseAccount {
+            return LiteServiceCopy.text(Self.initialPurchasePrompt, locale: locale)
+        }
+        return preparationCopy?.render(matching: purchasePreparationMessage, locale: locale)
             ?? LiteServiceCopy.text(purchasePreparationMessage, locale: locale)
     }
     @Published private(set) var message = "內部 Sandbox 驗收；服務登入、訂閱與研究同意分開處理。"
@@ -454,6 +459,13 @@ struct LiteSandboxSignedTransport: LiteAuthenticatedTransport {
             let detail = LiteSignInBudgetNotice(seconds: wait.seconds, action: .signIn).copy()
             registrationBudgetCopy = detail
             message = detail.source
+        } catch let failure as LiteAttestFailure where !resumePending && registration == .required &&
+                    (failure == .appleTemporarilyUnavailable || failure == .unsupported) {
+            // This device check failed before a registration proof could be sent.
+            // Keep the original key for a later explicit retry.
+            message = failure == .unsupported
+                ? "這部裝置不支援個人服務所需的驗證。仍可查看手機上的紀錄。"
+                : "Apple 裝置驗證暫時無法使用。請稍後再試。"
         } catch {
             if (try? await resumableEnrollment?.canResumePendingRegistration()) == true {
                 showPendingRegistration()
@@ -468,7 +480,7 @@ struct LiteSandboxSignedTransport: LiteAuthenticatedTransport {
     private enum SignInPreparation {
         case ready(PurchaseAccount)
         case registrationWait(LiteSignInBudgetNotice)
-        case changed, unreadable, pending, unavailable, unconfirmed
+        case changed, unreadable, pending, deviceVerification, unavailable, unconfirmed
     }
 
     // Both entry points use the same installation and identity checks. A pending
@@ -488,6 +500,7 @@ struct LiteSandboxSignedTransport: LiteAuthenticatedTransport {
         } else if registration == .required {
             guard allowFreshRegistration else { return .unavailable }
             await registerDevice()
+            if registration == .required, registrationWait == nil { return .deviceVerification }
         }
         if registration != .confirmed, let wait = registrationWait { return .registrationWait(wait) }
         if registration == .pending { return .pending }
@@ -521,7 +534,7 @@ struct LiteSandboxSignedTransport: LiteAuthenticatedTransport {
             registrationBudgetCopy = wait.copy()
             return wait.copy().source
         case .changed: return "帳號已變更，請再登入一次。"
-        case .unreadable, .pending: return message
+        case .unreadable, .pending, .deviceVerification: return message
         case .unavailable: return "目前無法連上個人服務。請稍後再試。"
         case .unconfirmed:
             return identity.message == "目前無法連上訂閱服務。請稍後再試。" ? "目前無法連上個人服務。請稍後再試。" : identity.message
@@ -556,6 +569,7 @@ struct LiteSandboxSignedTransport: LiteAuthenticatedTransport {
         purchases.clearRestoreSignInHint()
         preparingAccount = true
         defer { preparingAccount = false }
+        preparedPurchaseAccount = nil
         preparationCopy = nil
         let restoring = action == .restore || action == .resumeRegistrationAndRestore
         let resuming = action == .resumeRegistrationAndSignIn || action == .resumeRegistrationAndRestore
@@ -570,6 +584,7 @@ struct LiteSandboxSignedTransport: LiteAuthenticatedTransport {
                 await restorePurchases(for: account)
                 purchasePreparationMessage = Self.initialPurchasePrompt
             } else {
+                preparedPurchaseAccount = account
                 purchasePreparationMessage = "服務帳號已確認。請核對月費，再按訂閱並在 Apple 確認；已有訂閱請使用恢復購買。"
             }
         case .registrationWait(let wait):
@@ -582,7 +597,7 @@ struct LiteSandboxSignedTransport: LiteAuthenticatedTransport {
             let detail = LiteServiceCopy.Message(pieces: [.init(message), .init(" 尚未付款。")])
             preparationCopy = detail
             purchasePreparationMessage = detail.source
-        case .pending:
+        case .pending, .deviceVerification:
             purchasePreparationMessage = message
         case .unavailable:
             purchasePreparationMessage = "目前無法連上訂閱服務。請稍後再試。"

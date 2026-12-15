@@ -108,6 +108,18 @@ struct LiteSignedAccountTransport:LiteAuthenticatedTransport {
     }
 }
 
+private enum LiteTestAccessDenial: String, Error, Decodable {
+    case closed = "lite_owner_review_closed"
+    case restricted = "lite_internal_owner_required"
+
+    var message: String {
+        switch self {
+        case .closed: return "測試時段已結束。請等候下一次開放通知再登入。"
+        case .restricted: return "個人服務尚未對這部裝置開放。請等候測試邀請再登入。"
+        }
+    }
+}
+
 @MainActor final class LiteAccountHTTPService:LiteAccountIdentityService {
     let origin:URL, transport:any LiteAuthenticatedTransport
     init(origin:URL,transport:any LiteAuthenticatedTransport) throws {
@@ -129,6 +141,12 @@ struct LiteSignedAccountTransport:LiteAuthenticatedTransport {
         }
         if ["challenge", "confirm", "renew", "status"].contains(kind), LiteAppVerificationFailure.matches(response, body: data) {
             throw LiteAppVerificationFailure.rejected
+        }
+        if (kind == "challenge" || kind == "confirm"), response.statusCode == 403 {
+            struct Denial: Decodable { let error: LiteTestAccessDenial, keep_local: Bool }
+            if let denial = try? JSONDecoder().decode(Denial.self, from: data), denial.keep_local {
+                throw denial.error
+            }
         }
         if kind=="confirm",response.statusCode==202 {
             struct Review:Decodable {let error:String,keep_local:Bool,operation:String,explicit_sign_in_required:Bool,retry_saved_code:Bool}
@@ -483,12 +501,14 @@ struct LiteOwnerReviewReference: Encodable, Equatable {
         message = notice.copy().source
     }
 
-    private func requireFreshSignIn(_ owner: String, _ old: Data, _ record: LiteAccountCheckpoint, restoring: Bool = false) async throws {
+    private func requireFreshSignIn(_ owner: String, _ old: Data, _ record: LiteAccountCheckpoint, restoring: Bool = false,
+                                    denial: LiteTestAccessDenial? = nil) async throws {
         let started = generation
         var next = record
         next.phase = "reauthenticate"; next.credential = nil; next.session = nil; next.confirmationWait = nil
         _ = try await save(owner, old, next)
         guard generation == started else { throw LiteAccountFailure.conflict }
+        if let denial { message = denial.message; return }
         message = restoring ? "請重新登入原服務帳號，再按「恢復購買」。"
             : "請按重新登入以取得新的 Apple 授權；不會重送舊授權碼。"
     }
@@ -538,6 +558,13 @@ struct LiteOwnerReviewReference: Encodable, Equatable {
             guard generation == started, try await !hasDeletionIntent(owner),
                   try await journal.load(key(owner)) == old, generation == started else { throw LiteAccountFailure.conflict }
             message = Self.pendingSignInVerificationHint
+            return
+        }
+        catch let denial as LiteTestAccessDenial {
+            // Access may close while the Apple sheet is open. A new login must use a fresh code.
+            guard generation == started, try await !hasDeletionIntent(owner),
+                  generation == started else { throw LiteAccountFailure.conflict }
+            try await requireFreshSignIn(owner, old, record, denial: denial)
             return
         }
         catch LiteAccountFailure.ownerReviewRequired {
@@ -599,6 +626,9 @@ struct LiteOwnerReviewReference: Encodable, Equatable {
                 let until = timestamp + wait.seconds
                 challengeWait = (owner, until)
                 showBudgetWait(until: until)
+                return
+            } catch let denial as LiteTestAccessDenial {
+                if generation == started { message = denial.message }
                 return
             } catch LiteAppVerificationFailure.rejected {
                 if generation == started { message = Self.appVerificationHint }
