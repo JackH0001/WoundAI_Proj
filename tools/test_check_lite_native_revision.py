@@ -111,6 +111,20 @@ class RevisionTests(unittest.TestCase):
                     self.verify()
                 self.container["env"].pop()
 
+    def test_mount_only_allows_default_or_explicit_sandbox_without_readiness(self):
+        self.assertNotIn("serving", self.verify())
+        self.container["env"].append({"name": "LITE_NATIVE_IAP_ENVIRONMENT", "value": "Sandbox"})
+        self.assertNotIn("serving", self.verify())
+
+    def test_mount_only_rejects_ambiguous_or_conflicting_purchase_environment(self):
+        entry = {"name": "LITE_NATIVE_IAP_ENVIRONMENT"}
+        self.container["env"].append(entry)
+        for value in (None, "", "Production", "sandbox", "Sandbox ", False):
+            if value is not None:
+                entry["value"] = value
+            with self.subTest(value=value), self.assertRaisesRegex(Mismatch, "Sandbox"):
+                self.verify()
+
     def test_key_role_and_version(self):
         sec = self.rev["volumes"][1]["secret"]
         original = copy.deepcopy(sec)
@@ -276,6 +290,8 @@ class RevisionTests(unittest.TestCase):
 class ServingFixture:
     def setUp(self):
         self.plan, self.rev, self.raw = example()
+        self.rev.update(generation="4", observedGeneration="4",
+                        conditions=[{"type": "Ready", "state": "CONDITION_SUCCEEDED"}])
         self.revision = self.rev["name"]
         self.origin = "https://woundai-lite-native-sandbox-987654321.asia-east1.run.app"
         self.plan["serving_origin"] = self.origin
@@ -296,6 +312,45 @@ class ServingTests(ServingFixture, unittest.TestCase):
         self.assertEqual(result["origin"], self.origin)
         self.assertEqual(result["generation"], "15")
         self.assertEqual(result["percent"], 100)
+
+    def test_serving_requires_matching_sandbox_environment(self):
+        entry = {"name": "LITE_NATIVE_IAP_ENVIRONMENT", "value": "Sandbox"}
+        self.rev["containers"][0]["env"].append(entry)
+        self.assertEqual(self.verify()["percent"], 100)
+        entry["value"] = "Production"
+        with self.assertRaisesRegex(Mismatch, "Sandbox"):
+            self.verify()
+
+    def test_service_success_does_not_replace_revision_readiness(self):
+        ready = self.rev["conditions"][0]
+        other = dict(ready, type="ContainerHealthy")
+        self.rev.update(conditions=[other, ready], reconciling=False)
+        self.assertEqual(self.verify()["percent"], 100)
+        for conditions in ([], [other], None, [None], [ready, ready],
+                           [dict(ready, state="CONDITION_RECONCILING")],
+                           [dict(ready, state="CONDITION_FAILED")]):
+            with self.subTest(conditions=conditions), self.assertRaisesRegex(Mismatch, "revision"):
+                check(self.plan, dict(self.rev, conditions=conditions), self.raw, service=self.service)
+
+    def test_revision_generation_is_checked_independently_of_service_generation(self):
+        for delta in ({"generation": "5"}, {"observedGeneration": None}, {"reconciling": True},
+                      {"generation": "0", "observedGeneration": "0"}, {"generation": 4, "observedGeneration": 4}):
+            with self.subTest(delta=delta), self.assertRaisesRegex(Mismatch, "revision"):
+                check(self.plan, dict(self.rev, **delta), self.raw, service=self.service)
+
+    def test_historical_probe_exception_does_not_override_serving_checks(self):
+        del self.plan["worker_startup"]
+        del self.rev["containers"][0]["startupProbe"]
+        def audit():
+            return check(self.plan, self.rev, self.raw, service=self.service, historical=True)
+        self.assertEqual(audit()["worker_startup"], "unverified-historical")
+        conditions = self.rev.pop("conditions")
+        with self.assertRaisesRegex(Mismatch, "revision"):
+            audit()
+        self.rev["conditions"] = conditions
+        self.rev["containers"][0]["env"].append({"name": "LITE_NATIVE_IAP_ENVIRONMENT", "value": "Production"})
+        with self.assertRaisesRegex(Mismatch, "Sandbox"):
+            audit()
 
     def test_revision_only_cannot_certify_plan_with_serving_origin(self):
         with self.assertRaisesRegex(Mismatch, "service readback required"):
@@ -391,8 +446,6 @@ class ServingTests(ServingFixture, unittest.TestCase):
 class OwnerServingTests(ServingFixture, unittest.TestCase):
     def setUp(self):
         super().setUp()
-        self.rev.update(generation="4", observedGeneration="4",
-                        conditions=[{"type": "Ready", "state": "CONDITION_SUCCEEDED"}])
         self.owner = {"mode": "owner-review", "installation_sha256": "c" * 64, "starts": 100, "until": 3700}
         self.plan["owner"] = self.owner
         self.env = self.rev["containers"][0]["env"]

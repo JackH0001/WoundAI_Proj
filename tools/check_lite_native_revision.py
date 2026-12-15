@@ -97,6 +97,18 @@ def serving_route(service, settings, revision, origin):
     return {"origin": origin, "generation": generation, "percent": 100}
 
 
+def require_ready_revision(revision):
+    """Cloud Run v2 Service and Revision generations reconcile independently."""
+    generation = revision.get("generation")
+    conditions = revision.get("conditions")
+    need(isinstance(conditions, list) and all(isinstance(row, dict) for row in conditions),
+         "invalid revision conditions")
+    ready = [row for row in conditions if row.get("type") == "Ready"]
+    need(isinstance(generation, str) and re.fullmatch(r"[1-9][0-9]*", generation)
+         and generation == revision.get("observedGeneration") and revision.get("reconciling", False) is False
+         and len(ready) == 1 and ready[0].get("state") == "CONDITION_SUCCEEDED", "revision is not ready")
+
+
 def check_owner(plan_raw, expected_sha256, revision, settings_raw, service, *, clock=time.time, historical=False):
     need(hashlib.sha256(plan_raw).hexdigest() == expected_sha256, "reviewed owner plan bytes differ")
     plan = parse(plan_raw)
@@ -120,11 +132,6 @@ def check_owner(plan_raw, expected_sha256, revision, settings_raw, service, *, c
         account = owner["account_sha256"]
         need(isinstance(account, str) and re.fullmatch(r"[0-9a-f]{64}", account), "invalid account pin")
         internal["LITE_INTERNAL_ACCOUNT_SHA256"] = account
-    generation = revision.get("generation")
-    ready = [row for row in revision.get("conditions", []) if row.get("type") == "Ready"]
-    need(isinstance(generation, str) and re.fullmatch(r"[1-9][0-9]*", generation)
-         and generation == revision.get("observedGeneration") and revision.get("reconciling", False) is False
-         and len(ready) == 1 and ready[0].get("state") == "CONDITION_SUCCEEDED", "owner revision is not ready")
     need(not any(row.get("tag") for field in ("traffic", "trafficStatuses") for row in service.get(field, [])),
          "unexpected tagged route on owner service")
     result = _check(plan, revision, settings_raw, service=service, internal=internal, historical=historical)
@@ -185,6 +192,10 @@ def _check(plan, revision, settings_raw, *, service, internal, historical):
     startup = worker_probe(plan.get("worker_startup"), container, historical)
     env = index(container["env"], "name")
     need(not any("valueSource" in entry for entry in env.values()), "unexpected environment secret")
+    # The worker defaults to Sandbox only when the variable is absent.
+    need("LITE_NATIVE_IAP_ENVIRONMENT" not in env
+         or env["LITE_NATIVE_IAP_ENVIRONMENT"].get("value") == "Sandbox",
+         "worker purchase environment differs from Sandbox")
     if internal is None:
         need(not any(k.startswith("LITE_INTERNAL_") or k.startswith("LITE_OWNER_ENROLLMENT_") for k in env),
              "owner-only settings present on external service")
@@ -268,6 +279,7 @@ def _check(plan, revision, settings_raw, *, service, internal, historical):
                                    "secret_version": additional[research["file"]], "sha256": research["sha256"]}
     if service is not None or "serving_origin" in plan:
         need(isinstance(service, dict) and "serving_origin" in plan, "serving origin and service readback required")
+        require_ready_revision(revision)
         result["serving"] = serving_route(service, settings, name, plan["serving_origin"])
     return result
 
