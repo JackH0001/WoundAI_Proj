@@ -59,6 +59,70 @@ class GrantTests(unittest.TestCase):
         g=self.g;r=g.capture();before=rows(g.store)
         self.assertEqual(g.capture(g.clone()),r);self.assertEqual(g.calls,[TOKEN_URL]);self.assertEqual(rows(g.store),before)
 
+    def _forget(self,store,k):
+        # Fault injection against this test's temporary SQLite fixture only.
+        self.assertIsInstance(store,SQLiteStateStore)
+        with store._connect() as db:
+            self.assertEqual(db.execute('DELETE FROM attest_state WHERE key_id=?',(k.hex(),)).rowcount,1)
+
+    def _check_missing_grant(self,phase):
+        g=self.g;b=g.bridge();cas=b.store.compare_exchange
+        def stop(k,rev,value):
+            if phase=='challenge' and value.get('phase')=='verified':raise StateUnavailable('before commit')
+            result=cas(k,rev,value)
+            if phase=='verified' and value.get('phase')=='verified':raise StateUnavailable('reply lost')
+            return result
+        if phase=='active':g.confirm()
+        else:
+            with patch.object(b.store,'compare_exchange',side_effect=stop),self.assertRaises(StateUnavailable):g.confirm()
+        self.assertEqual(b._read(g.c['installation'])[1]['phase'],phase)
+        self._forget(g.store,g.grant_key())
+        before=rows(g.audit),rows(b.store),rows(g.f.h.accounts.store)
+        for code in (g.code,'synthetic-replacement-code'):
+            g.code=code
+            with self.assertRaises(GrantUncertain):g.confirm()
+            self.assertEqual(g.calls,[TOKEN_URL])
+            self.assertIsNone(g.store.load(g.grant_key()))
+            self.assertEqual((rows(g.audit),rows(b.store),rows(g.f.h.accounts.store)),before)
+
+    def test_active_login_never_recreates_a_missing_grant(self):
+        self._check_missing_grant('active')
+
+    def test_verified_login_never_recreates_a_missing_grant(self):
+        self._check_missing_grant('verified')
+
+    def test_challenge_with_ready_receipt_never_recreates_a_missing_grant(self):
+        self._check_missing_grant('challenge')
+
+    def test_uncertain_grant_lost_rejects_replacement_code_without_exchange(self):
+        g=self.g;g.hook=lambda _:(_ for _ in ()).throw(OSError('reply lost'))
+        with self.assertRaises(GrantUncertain):g.capture()
+        self._forget(g.store,g.grant_key())
+        g.hook=lambda _:None;g.code='synthetic-replacement-code'
+        with self.assertRaises(GrantUncertain):g.capture()
+        self.assertEqual(g.calls,[TOKEN_URL])
+        self.assertIsNone(g.store.load(g.grant_key()))
+
+    def test_legacy_code_claim_alone_cannot_authorize_another_exchange(self):
+        g=self.g;cas=g.audit.compare_exchange
+        claim=key('apple-code-claim',digest([g.a.namespace,digest(g.code)]))
+        def lost(k,rev,value):
+            won=cas(k,rev,value)
+            if k==claim:raise StateUnavailable('reply lost')
+            return won
+        with patch.object(g.audit,'compare_exchange',side_effect=lost),self.assertRaises(StateUnavailable):g.capture()
+        self.assertIsNotNone(g.audit.load(claim))
+        with self.assertRaises(GrantUncertain):g.capture()
+        self.assertEqual(g.calls,[])
+        self.assertIsNone(g.store.load(g.grant_key()))
+
+    def test_uncertain_grant_cas_conflict_never_recursively_dispatches(self):
+        g=self.g
+        with patch.object(g.store,'compare_exchange',return_value=False) as cas,self.assertRaises(GrantUncertain):
+            g.capture()
+        self.assertEqual(cas.call_count,1)
+        self.assertEqual(g.calls,[])
+
     def test_plain_tokens_code_subject_never_appear_in_state_or_audit(self):
         g=self.g;g.capture();raw=repr(rows(g.store)+rows(g.audit))
         for secret in [g.signed,g.code,'private-access-token','private-refresh-token','apple-human-1']:

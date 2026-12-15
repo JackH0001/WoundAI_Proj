@@ -203,7 +203,7 @@ class AppleGrantAuthority:
         if self._revoking(identity): raise IdentityRejected('Apple grant revocation pending')
         return receipt
 
-    def capture(self, installation, operation, nonce, signed, authorization_code):
+    def capture(self, installation, operation, nonce, signed, authorization_code, *, existing_only=False):
         """Called only after App Attest/nonce/state checks by the identity bridge.
 
         Only the process that durably creates the claim may use the code. A
@@ -216,7 +216,7 @@ class AppleGrantAuthority:
         person = hmac.new(self._identity_key,
             (self.namespace+'\0'+self.verifier.issuer+'\0'+claims['sub']).encode(), hashlib.sha256).hexdigest()
         self._lifecycle_required()
-        if self.lifecycle is not None:
+        if self.lifecycle is not None and not existing_only:
             if self._row(identity) is not None and self.lifecycle.member(person,identity) is None:
                 raise StateUnavailable('existing grant requires reviewed inventory backfill')
             self.lifecycle.reserve_grant(person,installation,operation)
@@ -228,17 +228,30 @@ class AppleGrantAuthority:
             if old[1]['context'] != context: raise IdentityRejected('saved Apple grant differs')
             if old[1]['phase'] == 'ready': return self._receipt(identity, old)
             raise GrantUncertain('saved code cannot be replayed; explicit Apple sign-in required')
+        # A durable login, a ready receipt or dispatch intent forbids recreating
+        # a missing credential, even when a different one-use code is supplied.
+        dispatch_key = key('apple-grant-dispatch', identity)
+        if (existing_only or self.audit.load(key('apple-grant-ready', identity)) is not None
+                or self.audit.load(dispatch_key) is not None):
+            raise GrantUncertain('saved Apple grant missing; explicit sign-in required')
         if hasattr(self.cipher,'prepare'):
             # Provisioning is external to this runtime. Never consume Apple's
             # one-use code when its account key has not been safely established.
             self.cipher.prepare(context)
-        # A code cannot be consumed under two different login operations/devices.
-        self.immutable(self.audit, key('apple-code-claim', digest([self.namespace, digest(authorization_code)])),
-            dict(v=1, grant_id=identity, context_sha256=digest(context)))
+        # Both the code and this grant's dispatch must be claimed before I/O.
+        # Matching pre-existing claims are not evidence that no exchange ran.
+        code_key = key('apple-code-claim', digest([self.namespace, digest(authorization_code)]))
+        claim = dict(v=1, grant_id=identity, context_sha256=digest(context))
+        for marker in (code_key, dispatch_key):
+            if not self.audit.compare_exchange(marker, 0, claim):
+                raise GrantUncertain('Apple exchange already claimed; explicit sign-in required')
+            proof = self.audit.load(marker)
+            if proof is None or digest(proof[1]) != digest(claim):
+                raise GrantUncertain('Apple dispatch claim unavailable; explicit sign-in required')
         claimed = dict(v=1, context=context, phase='claimed', envelope=None)
         k = key('apple-grant', identity)
         if not self.store.compare_exchange(k, 0, claimed):
-            return self.capture(installation, operation, nonce, signed, authorization_code)
+            raise GrantUncertain('Apple grant concurrently claimed; explicit sign-in required')
         # Do not dispatch if a revocation won after the claim.
         if self._revoking(identity): raise IdentityRejected('Apple grant revocation pending')
         self._active(person,identity)

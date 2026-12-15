@@ -438,7 +438,9 @@ class AccountIdentityBridge:
                 raise IdentityRejected('not eligible for this internal service')
             if self.lifecycle is not None: self.lifecycle.require_active(c['account']['identity_sha256'])
             if self.grants is not None:
-                self.grants.capture(installation, operation, c['nonce'], signed, authorization_code)
+                # A verified or active operation must already have its grant.
+                self.grants.capture(installation, operation, c['nonce'], signed, authorization_code,
+                                    existing_only=True)
             a=c['account'];proof=digest(['apple-device-binding/1',self.namespace,installation,a])
             if existing is not None:
                 if existing['subject']!=a['subject'] or existing['token']!=a['token']:
