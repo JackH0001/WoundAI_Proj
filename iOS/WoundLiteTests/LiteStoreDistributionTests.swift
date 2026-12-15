@@ -145,6 +145,98 @@ import XCTest
         XCTAssertFalse(LiteNativeBuild.showsOwnerReview)
         XCTAssertFalse(LiteNativeBuild.showsSavedRecordTest)
     }
+
+    func testExternalProfileDoesNotQueueFreshResearchMediaEvenWithPriorConsent() async throws {
+        XCTAssertEqual(Bundle.main.object(forInfoDictionaryKey: "LiteResearchCaptureEnabled") as? String, "NO")
+        XCTAssertNotNil(LiteResearchCopy.limitedCaptureNotice)
+        let support = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: support) }
+        let http = AttestHTTPDouble()
+        let route = try binding(.sandbox, production: nil)
+        let client = try LiteAttestClient(origin: route.origin, audience: route.environment.audience,
+            device: AttestDeviceDouble(), persistence: AttestMemory(), transport: http, now: { Date() })
+        let session = try LiteNativeSession.bound(client: client, scope: route, window: { nil }, support: support)
+        guard session.researchDelivery == nil else {
+            XCTFail("This external build must not create a research media sender")
+            return
+        }
+        let journal = LiteWithdrawalJournal(url: support.appendingPathComponent("research/withdrawal.json"))
+        let scope = try XCTUnwrap(LiteCaptureResearchScope.capture(server: "https://study.example",
+            consent: true, journal: journal))
+        let vm = LiteMeasureVM(native: session, captureParticipation: { scope })
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        let picture = UIGraphicsImageRenderer(size: CGSize(width: 64, height: 64), format: format)
+            .image { ctx in ctx.fill(CGRect(x: 0, y: 0, width: 64, height: 64)) }
+        var depth = DepthCapture(map: Array(repeating: 0.3, count: 64), width: 8, height: 8,
+            fx: 50, fy: 50, cx: 32, cy: 32, refWidth: 64, refHeight: 64,
+            accuracy: "absolute", filtered: false, rgbWidth: 64, rgbHeight: 64, sourceExifOrientation: 1)
+        depth.captureProvenance = .init(observedAt: Date(timeIntervalSince1970: 1_800_000_000))
+        _ = await vm.ingest(picture, depth: depth)
+        let draft = try XCTUnwrap(vm.draft)
+        XCTAssertNil(draft.researchPin)
+        let onDisk = try await session.captures.load(draft.id)
+        XCTAssertNil(onDisk.researchPin)
+        await vm.applyManual([[[5, 5], [5, 55], [55, 55], [55, 5]]], correctionIoU: 0.7)
+        let store = LiteStore(fileURL: support.appendingPathComponent("index.json"))
+        let saved = try XCTUnwrap(vm.saveCapture(in: store, selectedWoundID: store.localTrackingID ?? "",
+            location: .init(side: "right", site: "heel")))
+        defer {
+            store.images.delete(saved.imageName)
+            if let depthName = saved.depthName { store.images.delete(depthName) }
+        }
+        XCTAssertTrue(store.reload())
+        let persisted = try XCTUnwrap(store.records.first { $0.id == draft.id })
+        XCTAssertNil(persisted.researchCapture)
+        XCTAssertNil(persisted.cloudSync)
+        XCTAssertNotNil(store.loadDepth(try XCTUnwrap(persisted.depthName), matchingImage: persisted.imageName))
+        XCTAssertNil(try journal.load())
+        let traffic = await http.snapshot()
+        XCTAssertEqual(traffic.0.count + traffic.1.count + traffic.2, 0)
+    }
+
+    func testExternalProfileResumesPendingWithdrawalOnlyOnOriginalResearchIdentity() async throws {
+        XCTAssertNotNil(LiteResearchCopy.limitedCaptureNotice)
+        let support = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: support) }
+        let journal = LiteWithdrawalJournal(url: support.appendingPathComponent("withdrawal.json"))
+        let origin = "https://study.example"
+        let owner = String(repeating: "a", count: 32)
+        let prior = LiteWithdrawalRecord(server: origin, owner: owner)
+        try journal.save(prior)
+        var calls = 0
+        func reopen() -> LiteWithdrawalModel {
+            LiteWithdrawalModel(journal: journal, accountPaused: { _ in false }, stopUploads: {},
+                owner: { _ in XCTFail("Must keep the saved identity"); return nil },
+                send: { host, installation in
+                    XCTAssertEqual(host, origin)
+                    XCTAssertEqual(installation, owner)
+                    calls += 1
+                    if calls == 1 { throw URLError(.timedOut) }
+                    return .liveMediaRemoved
+                },
+                sendScoped: { _, _, _ in XCTFail("Cannot invent a new consent epoch"); throw URLError(.badURL) })
+        }
+        await reopen().request(server: "https://changed.invalid")
+        var waiting = try XCTUnwrap(journal.load())
+        XCTAssertEqual(waiting.phase, .pending)
+        XCTAssertEqual(waiting.owner, owner)
+        XCTAssertEqual(waiting.requestedAt, prior.requestedAt)
+        XCTAssertTrue(journal.blocksUploads)
+        // Simulate expiry of the persisted retry interval in this synthetic journal.
+        waiting.retryAt = Date().addingTimeInterval(-1)
+        try journal.save(waiting)
+        await reopen().request(server: "https://other.invalid")
+        XCTAssertTrue(reopen().finished)
+        XCTAssertTrue(journal.blocksUploads)
+        await reopen().request(server: origin)
+        XCTAssertEqual(calls, 2)
+        let end = try XCTUnwrap(journal.load())
+        XCTAssertEqual(end.phase, .liveMediaRemoved)
+        XCTAssertEqual(end.server, origin)
+        XCTAssertEqual(end.owner, owner)
+        XCTAssertEqual(end.requestedAt, prior.requestedAt)
+    }
     #endif
 }
 #endif
