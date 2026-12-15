@@ -425,4 +425,108 @@ class ClosureHTTPTests(unittest.TestCase):
         r=h.h.client.delete(path,headers=h.h.headers(path,b'','',method='DELETE',purpose='withdraw'))
         self.assertEqual(r.status_code,200,r.json)
 
+
+class ServiceLifecycleRestartTests(unittest.TestCase):
+    """Create-only binding. A warm restart must not send a second create."""
+    def setUp(self):
+        import hashlib
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from lite_service_operations import ServiceAccounts
+        d = TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        def store(name):
+            return SQLiteStateStore(Path(d.name) / (name + ".sqlite"))
+        self.accounts = store("accounts")
+        self.key = hashlib.sha256(b"lite/service-accounts/lifecycle/1").digest()
+        self.new = lambda: ServiceAccounts(self.accounts)
+        self.lifecycle = AccountLifecycle(store=store("life"), audit_store=store("audit"),
+            binding=dict(namespace="synthetic", issuer="https://appleid.apple.com",
+                         audience="com.example.test", identity_key_sha256="a"*64),
+            clock=lambda: 1)
+        self.expected = dict(v=1, binding=self.lifecycle.binding)
+
+    def test_restart_reads_current_binding_without_any_write(self):
+        self.new().attach_lifecycle(self.lifecycle)
+        self.assertEqual(self.accounts.load(self.key), (1, self.expected))
+        with patch.object(self.accounts, "compare_exchange", side_effect=StateUnavailable("403")) as write:
+            service = self.new()
+            service.attach_lifecycle(self.lifecycle)
+            self.assertIs(service.lifecycle, self.lifecycle)
+            write.assert_not_called()
+
+    def test_catalog_restart_needs_no_write(self):
+        catalog = copy.copy(self.lifecycle)
+        catalog.service_catalog = True
+        self.new().attach_lifecycle(catalog)
+        with patch.object(self.accounts, "compare_exchange", side_effect=StateUnavailable("403")) as write:
+            self.new().attach_lifecycle(catalog)
+            with self.assertRaises(StateUnavailable):
+                self.new().attach_lifecycle(self.lifecycle)
+            write.assert_not_called()
+
+    def test_wrong_binding_or_wrong_version_type_cannot_be_repaired_in_place(self):
+        for row in (dict(self.expected, v=True), dict(self.expected, v=1.0),
+                    dict(v=1, binding=dict(self.lifecycle.binding, namespace="other"))):
+            s = self.new()
+            with patch.object(self.accounts, "load", return_value=(4,row)), patch.object(self.accounts, "compare_exchange") as write:
+                with self.assertRaises(StateUnavailable):
+                    s.attach_lifecycle(self.lifecycle)
+                write.assert_not_called()
+                self.assertIsNone(s.lifecycle)
+
+    def test_missing_binding_requires_one_create_and_readback(self):
+        with patch.object(self.accounts, "compare_exchange", wraps=self.accounts.compare_exchange) as write, \
+                patch.object(self.accounts, "load", wraps=self.accounts.load) as read:
+            self.new().attach_lifecycle(self.lifecycle)
+            write.assert_called_once_with(self.key, 0, self.expected)
+            self.assertEqual(read.call_count, 2)
+
+    def test_unavailable_initial_read_never_attempts_create(self):
+        s = self.new()
+        with patch.object(self.accounts, "load", side_effect=StateUnavailable("read")), \
+                patch.object(self.accounts, "compare_exchange") as write:
+            with self.assertRaises(StateUnavailable):
+                s.attach_lifecycle(self.lifecycle)
+            self.assertIsNone(s.lifecycle)
+            write.assert_not_called()
+
+    def test_unconfirmed_create_or_denied_create_fails_closed(self):
+        for effect in (StateUnavailable("403"), True, False):
+            s = self.new()
+            with patch.object(self.accounts, "compare_exchange", side_effect=[effect]) as write:
+                with self.assertRaises(StateUnavailable):
+                    s.attach_lifecycle(self.lifecycle)
+                write.assert_called_once_with(self.key, 0, self.expected)
+                self.assertIsNone(s.lifecycle)
+
+    def test_competing_creation_only_accepted_after_matching_readback(self):
+        for match in (True, False):
+            s = self.new()
+            installed = self.expected if match else dict(self.expected, v=2)
+            with patch.object(self.accounts, "load", side_effect=[None,(1,installed)]) as read, \
+                    patch.object(self.accounts, "compare_exchange", return_value=False) as write:
+                if match:
+                    s.attach_lifecycle(self.lifecycle)
+                    self.assertIs(s.lifecycle, self.lifecycle)
+                else:
+                    with self.assertRaises(StateUnavailable):
+                        s.attach_lifecycle(self.lifecycle)
+                    self.assertIsNone(s.lifecycle)
+                write.assert_called_once_with(self.key, 0, self.expected)
+                self.assertEqual(read.call_count, 2)
+
+    def test_two_simultaneous_boots_share_one_new_binding(self):
+        gate = threading.Barrier(2, timeout=10)
+        original = self.accounts.compare_exchange
+        def competing(*args):
+            gate.wait()
+            return original(*args)
+        services = (self.new(), self.new())
+        with patch.object(self.accounts, "compare_exchange", side_effect=competing):
+            with ThreadPoolExecutor(max_workers=2) as executor:
+                list(executor.map(lambda s: s.attach_lifecycle(self.lifecycle), services))
+        self.assertTrue(all(s.lifecycle is self.lifecycle for s in services))
+        self.assertEqual(self.accounts.load(self.key), (1, self.expected))
+
 if __name__=='__main__':unittest.main()

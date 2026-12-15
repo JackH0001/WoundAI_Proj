@@ -91,9 +91,9 @@ class ServiceAccounts:
         k=hashlib.sha256(b'lite/service-accounts/lifecycle/1').digest()
         expected=dict(v=1,binding=lifecycle.binding)
         if lifecycle.service_catalog: expected.update(v=2,service_catalog='linked-operations/1')
-        self.store.compare_exchange(k,0,expected)
-        row=self.store.load(k)
-        if row is None or row[1]!=expected:raise StateUnavailable('service lifecycle binding differs')
+        # Reuse a verified binding on restart. Only a missing binding needs a
+        # create-only write. A concurrent creator must pass the same readback.
+        AccountLifecycle.immutable(self.store, k, expected)
         self.lifecycle=lifecycle
 
     def require_active(self,account):
