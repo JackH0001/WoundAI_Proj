@@ -134,7 +134,8 @@ enum LiteTimelinePDF {
       }
       (shown as NSString).draw(in: rect, withAttributes: attributes())
     }
-    return try LitePDFShare(directory: directory) { output in
+    var missingPhotos = 0
+    var file = try LitePDFShare(directory: directory) { output in
       var sourceChanged = false
       try renderer.writePDF(to: output) { context in
         for (number, range) in ranges.enumerated() {
@@ -211,6 +212,7 @@ enum LiteTimelinePDF {
                     LitePDFReport.drawMask(polygons, pixels: cg, in: rect, context: context.cgContext)
                   }
                 } else {
+                  missingPhotos += 1
                   text(copy.text("本機照片無法讀取"), frame, size: 12)
                 }
               }
@@ -287,6 +289,8 @@ enum LiteTimelinePDF {
       try Task.checkCancellation() // LitePDFShare removes any partial PDF on failure.
       if sourceChanged { throw LiteTimelineError.invalidSelection }
     }
+    file.missingTimelinePhotos = missingPhotos
+    return file
   }
 }
 
@@ -415,6 +419,7 @@ struct LiteTimelineExportRequest {
 final class LiteTimelineExportFlow: ObservableObject {
   @Published private(set) var active: LiteTimelineExportRequest?
   @Published private(set) var problem: String?
+  @Published private(set) var photoNotice: String?
   @Published var share: LitePDFShare?
   private var file: LitePDFShare?
   private var worker: Task<LitePDFShare, Error>?
@@ -447,7 +452,15 @@ final class LiteTimelineExportFlow: ObservableObject {
           return
         }
         file = item
-        share = item
+        if request.photos && item.missingTimelinePhotos > 0 {
+          let total = request.selection.rows.count
+          let missing = item.missingTimelinePhotos
+          photoNotice = request.selection.copy.format(
+            "共 %@ 筆紀錄，PDF 已附 %@ 張照片。另有 %@ 張無法讀取，仍要分享嗎？",
+            String(total), String(total - missing), String(missing))
+        } else {
+          share = item
+        }
       } catch {
         if !task.isCancelled && !Task.isCancelled {
           problem = "時間軸 PDF 暫時無法產生。原紀錄已保留，請稍後重試。"
@@ -456,7 +469,20 @@ final class LiteTimelineExportFlow: ObservableObject {
     }
   }
 
+  // The selection and local index may have changed while the user was deciding.
+  func confirmPartial(stillCurrent: (LiteTimelineExportRequest) -> Bool) {
+    guard photoNotice != nil, let active, let file else { return }
+    guard stillCurrent(active) else {
+      finishSharing()
+      problem = "報告內容已變更，請重新確認後再產生 PDF。"
+      return
+    }
+    photoNotice = nil
+    share = file
+  }
+
   func cancel() {
+    if photoNotice != nil { finishSharing(); return }
     guard let worker else { return }
     cancelled = true
     worker.cancel()
@@ -466,6 +492,7 @@ final class LiteTimelineExportFlow: ObservableObject {
     guard let file else { return }
     file.remove()
     self.file = nil
+    photoNotice = nil
     share = nil
     active = nil
   }
@@ -509,15 +536,27 @@ struct LiteTimelineExportView: View {
             Text(copy.text("請核對日期範圍與傷口分組。無法核對時仍可查看個別紀錄。")).font(.footnote)
           }
         }
-        Button(flow.creating ? copy.text("正在產生 PDF…") : (request?.shareTitle ?? copy.text("產生並分享 PDF"))) {
-          guard let request, !store.needsReload, scenePhase == .active else { return }
-          flow.begin(request, stillCurrent: {
-            scenePhase == .active && store.confirmCaptureIndex()
-              && request.matches(selection, photos: photos)
-          })
+        if let notice = flow.photoNotice {
+          Text(notice).accessibilityIdentifier("lite.timeline.photoNotice")
+          Button(copy.text("繼續分享 PDF")) {
+            flow.confirmPartial { current in
+              scenePhase == .active && !store.needsReload && store.confirmCaptureIndex()
+                && current.matches(selection, photos: photos)
+            }
+          }.accessibilityIdentifier("lite.timeline.sharePartial")
+          Button(copy.text("取消分享"), role: .cancel) { flow.cancel() }
+            .accessibilityIdentifier("lite.timeline.cancelPartial")
+        } else {
+          Button(flow.creating ? copy.text("正在產生 PDF…") : (request?.shareTitle ?? copy.text("產生並分享 PDF"))) {
+            guard let request, !store.needsReload, scenePhase == .active else { return }
+            flow.begin(request, stillCurrent: {
+              scenePhase == .active && store.confirmCaptureIndex()
+                && request.matches(selection, photos: photos)
+            })
+          }
+          .accessibilityIdentifier("lite.timeline.share")
+          .disabled(flow.locked || request?.selection.rows.isEmpty != false || store.needsReload)
         }
-        .accessibilityIdentifier("lite.timeline.share")
-        .disabled(flow.locked || request?.selection.rows.isEmpty != false || store.needsReload)
         if flow.creating {
           Button(copy.text("取消製作"), role: .cancel) { flow.cancel() }
         }

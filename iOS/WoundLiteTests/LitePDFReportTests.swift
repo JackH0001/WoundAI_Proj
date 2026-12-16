@@ -13,7 +13,7 @@ final class LitePDFReportTests: XCTestCase {
             return try XCTUnwrap(PropertyListSerialization.propertyList(from: Data(contentsOf: url), format: nil) as? [String: String])
         }
         let en = try table("en"), zh = try table("zh-Hant")
-        XCTAssertEqual(Set(en.keys), Set(zh.keys)); XCTAssertEqual(en.count, 143)
+        XCTAssertEqual(Set(en.keys), Set(zh.keys)); XCTAssertEqual(en.count, 146)
         for (key,value) in zh { XCTAssertEqual(key,value) }
         for (key,value) in en {
             XCTAssertFalse(value.isEmpty)
@@ -767,5 +767,69 @@ extension LitePDFReportTests {
         flow.finishSharing()
         XCTAssertFalse(flow.locked)
         XCTAssertFalse(FileManager.default.fileExists(atPath: item.url.path))
+    }
+}
+
+extension LitePDFReportTests {
+    @MainActor
+    func testTimelineMissingPhotosRequireOneDecisionUsingTheCompletedReport() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let flow = LiteTimelineExportFlow()
+        for locale in [english, LiteReportCopy.originalLocale] {
+            var one = record()
+            one.woundID = "sample"
+            var two = one
+            two.id = "second"; two.imageName = "another-photo"
+            let selection = try LiteTimelineSelection(group: .init(id: "sample", name: "Paper"),
+                                                       records: [one, two], locale: locale)
+            let request = LiteTimelineExportRequest(selection: selection, photos: true)
+            let file = try LiteTimelinePDF.export(selection, photos: true, image: { row in
+                row.id == one.id ? self.image() : nil
+            }, directory: directory)
+            XCTAssertEqual(file.missingTimelinePhotos, 1)
+            let task = try XCTUnwrap(flow.begin(request, stillCurrent: { true }, render: { _ in file }))
+            await task.value
+            XCTAssertTrue(flow.locked)
+            XCTAssertFalse(flow.creating)
+            XCTAssertNil(flow.share)
+            XCTAssertEqual(flow.photoNotice, locale == english
+                ? "Records: 2. Photos included: 1. Unreadable photos: 1. Share this PDF anyway?"
+                : "共 2 筆紀錄，PDF 已附 1 張照片。另有 1 張無法讀取，仍要分享嗎？")
+            XCTAssertNil(flow.begin(request, stillCurrent: { true }))
+            flow.confirmPartial { $0.matches(selection, photos: true) }
+            XCTAssertNil(flow.photoNotice)
+            XCTAssertEqual(flow.share?.id, file.id)
+            flow.confirmPartial { _ in XCTFail("duplicate confirmation"); return false }
+            flow.finishSharing()
+            XCTAssertFalse(FileManager.default.fileExists(atPath: file.url.path))
+        }
+    }
+
+    @MainActor
+    func testTimelineMissingAllPhotosCancelOrSelectionChangeCleansFileAndAllowsCompleteRetry() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let flow = LiteTimelineExportFlow()
+        let request = try timelineRequest()
+        for cancel in [true, false] {
+            let file = try LiteTimelinePDF.export(request.selection, photos: true, image: { _ in nil }, directory: directory)
+            let task = try XCTUnwrap(flow.begin(request, stillCurrent: { true }, render: { _ in file }))
+            await task.value
+            XCTAssertEqual(flow.photoNotice, "共 1 筆紀錄，PDF 已附 0 張照片。另有 1 張無法讀取，仍要分享嗎？")
+            if cancel { flow.cancel() } else { flow.confirmPartial { _ in false } }
+            XCTAssertNil(flow.share)
+            XCTAssertNil(flow.photoNotice)
+            XCTAssertFalse(flow.locked)
+            XCTAssertEqual(flow.problem == nil, cancel)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: file.url.path))
+        }
+        let complete = try LiteTimelinePDF.export(request.selection, photos: true, image: { _ in self.image() }, directory: directory)
+        let task = try XCTUnwrap(flow.begin(request, stillCurrent: { true }, render: { _ in complete }))
+        await task.value
+        XCTAssertNil(flow.photoNotice)
+        XCTAssertNil(flow.problem)
+        XCTAssertEqual(flow.share?.id, complete.id)
+        flow.finishSharing()
     }
 }

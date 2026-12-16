@@ -169,6 +169,8 @@ enum LitePDFReport {
 struct LitePDFShare: Identifiable {
     let id = UUID()
     let url: URL
+    // Counts only placeholders actually drawn for requested timeline photos.
+    var missingTimelinePhotos = 0
     static var directory: URL {
         FileManager.default.temporaryDirectory.appendingPathComponent("woundailite-pdf-share", isDirectory: true)
     }
