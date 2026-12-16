@@ -45,6 +45,7 @@ struct LitePurchaseObservation: View {
 }
 
 enum LiteOfferPlanStatus: Equatable {
+    case accessDenied(LiteTestAccessDenial)
     case checking, available(LitePersonalBalance), appleStatusUnknown(LitePersonalBalance), unavailable, appVerificationRequired, expired
 
     /// The purchase tap may arrive just after the displayed plan expires. Refreshing
@@ -86,6 +87,9 @@ enum LiteOfferPlanStatus: Equatable {
                     publish(.available(balance))
                 }
                 try await waitUntil(balance.expiresAt)
+            } catch let denial as LiteTestAccessDenial {
+                if !Task.isCancelled { publish(.accessDenied(denial)) }
+                return
             } catch LiteAppVerificationFailure.rejected {
                 if !Task.isCancelled { publish(.appVerificationRequired) }
                 return
@@ -349,6 +353,9 @@ struct LiteNativePurchaseView: View {
             Button(copy("重新查詢方案")) { retry += 1 }.disabled(busy)
         case .checking, .available, .appleStatusUnknown:
             ProgressView(copy("正在讀取目前方案…"))
+        case .accessDenied(let denial):
+            Text(copy(denial.balanceMessage)).accessibilityIdentifier("lite.offer.accessDenied")
+            Button(copy("重新查詢方案")) { retry += 1 }.disabled(busy)
         case .appVerificationRequired:
             Text(copy(LiteNativePurchaseStore.appUpdateMessage))
             Button(copy("重新查詢方案")) { retry += 1 }.disabled(busy)

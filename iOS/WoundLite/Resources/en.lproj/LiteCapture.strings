@@ -186,3 +186,7 @@
 "檢查圈選與面積" = "Review outline and area";
 "先在手機開啟，不會送出照片。" = "Opens on this device without sending a photo.";
 "拍新照片" = "Take a new photo";
+
+"測試時段已結束。原照片已保留，可先在手機圈選，或等下次開放再查詢。" = "This test window has closed. Your photo is saved. Outline it on this device or check again when testing reopens.";
+
+"個人服務尚未對這部裝置開放。原照片已保留，可先在手機圈選。" = "Personal services are not open to this device yet. Your photo is saved. You can draw an outline on this device.";

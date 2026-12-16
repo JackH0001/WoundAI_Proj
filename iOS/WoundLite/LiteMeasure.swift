@@ -399,7 +399,7 @@ final class LiteMeasureVM: ObservableObject {
                 note = "照片、深度與圈選已讀回；辨識回執無法核對，已停止雲端續傳。可繼續自行圈選並存入手機，原回執保留。"
             } else if let journal, journal.next == "none", journal.note == "review" {
                 note = "這筆辨識已停止續傳。可在原照片上圈選傷口，再存入紀錄。"
-            } else if let journal, journal.lastRequestFailedAppVerification == true || (journal.next == "none" && journal.note != "confirmed") {
+            } else if let journal, journal.requiresManualStatusCheck || (journal.next == "none" && journal.note != "confirmed") {
                 note = journal.message
             } else {
                 note = journal?.continuationPrompt ?? "已讀回尚未存入紀錄的拍攝；照片、深度與圈選保留，未重新送出辨識。"
@@ -543,7 +543,7 @@ final class LiteMeasureVM: ObservableObject {
                 serviceResult = saved
                 if saved?.note != "confirmed" {
                     if error is LiteAppVerificationFailure { note = LiteAppVerificationFailure.message }
-                    else if let saved, saved.next == "none" || saved.lastRequestFailedAppVerification == true { note = saved.message }
+                    else if let saved, saved.next == "none" || saved.requiresManualStatusCheck { note = saved.message }
                     else { note = Self.serviceUnavailableHint }
                     return
                 }
@@ -586,7 +586,7 @@ final class LiteMeasureVM: ObservableObject {
         switch access {
         case .account(.available):
             if let result = serviceResult, result.next == "status" {
-                note = result.lastRequestFailedAppVerification == true || result.retryAt > native.identity.now().timeIntervalSince1970
+                note = result.requiresManualStatusCheck || result.retryAt > native.identity.now().timeIntervalSince1970
                     ? result.message : "請點「查詢這次辨識結果」查看進度。查詢不會重送照片。"
             } else {
                 note = serviceResult?.continuationPrompt ?? "可用這張照片繼續雲端辨識，也可以直接在手機圈選。"
@@ -603,7 +603,7 @@ final class LiteMeasureVM: ObservableObject {
     /// creates a first job or a successor, and honors the durable retry deadline.
     func resumePendingRecognition() async {
         guard let native, !busy, manualEditor == nil, recognitionAwaitingTap != gen, let result = serviceResult, !serviceUnreadable,
-              result.next == "status", result.lastRequestFailedAppVerification != true,
+              result.next == "status", !result.requiresManualStatusCheck,
               result.retryAt <= native.identity.now().timeIntervalSince1970 else { return }
         // An unauthenticated poll would fail locally and keep postponing the user's first query.
         // Do not touch the receipt or disable the button while reading the local account.

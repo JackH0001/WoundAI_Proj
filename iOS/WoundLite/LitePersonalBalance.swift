@@ -69,6 +69,7 @@ struct LitePersonalBalance: Decodable, Equatable {
               try await transport.installation() == context.installation else { throw LiteAccountFailure.unavailable }
         if LiteAppVerificationFailure.matches(response, body: data) { throw LiteAppVerificationFailure.rejected }
         if let wait = LiteServiceBudgetWait(response: response, data: data, now: now()) { throw wait }
+        if let denial = LiteTestAccessDenial.match(response, body: data) { throw denial }
         guard response.statusCode == 200 else { throw LiteAccountFailure.unavailable }
         let value = try JSONDecoder().decode(Self.self, from: data)
         try value.validate(account: context.account, at: now())
@@ -149,7 +150,7 @@ extension LiteServiceRecord {
     /// a hold or an ambiguous result needs a fresh read, even on a foreground return.
     func permitsRecentAllowance(at date: Date) -> Bool {
         guard retryAt <= date.timeIntervalSince1970, attemptLimitReached != true, successQuotaState != .pending,
-              lastRequestFailedAppVerification != true, lastRequestWasOffline != true,
+              !requiresManualStatusCheck, lastRequestWasOffline != true,
               resubmitRequested != true else { return false }
         switch (note, next) {
         case ("local", "prepare"):
@@ -206,6 +207,7 @@ struct LiteMeasureAllowanceView: View {
     @State private var reused = false
     @State private var balance: LitePersonalBalance?
     @State private var captureChanged = false
+    @State private var accessDenial: LiteTestAccessDenial?
     private var query: Query {
         Query(account: phase == .active ? session.purchaseObservationAccount : nil,
               operation: operation, revision: operationRevision, purchases: purchases.confirmedUpdates, refresh: refresh)
@@ -228,6 +230,10 @@ struct LiteMeasureAllowanceView: View {
                     ProgressView(copy.text("正在核對…"))
                 } else if let deadline = refreshDeadline {
                     LiteBalanceRetryNotice(deadline: deadline) { refreshButton }
+                } else if let accessDenial {
+                    Text(LiteServiceCopy.text(accessDenial.balanceMessage, locale: locale)).font(.footnote)
+                        .accessibilityIdentifier("lite.measure.accessDenied")
+                    refreshButton
                 } else if let balance, balance.isFresh(at: Date()) {
                     Text(balance.availabilityMessage(locale: locale))
                         .accessibilityIdentifier("lite.measure.allowance")
@@ -261,6 +267,7 @@ struct LiteMeasureAllowanceView: View {
             let request = query
             balance = nil
             checked = nil
+            accessDenial = nil
             guard request.account != nil, request.account?.generation == identity.generation else { return }
             if captureWait != nil {
                 checked = request
@@ -272,12 +279,19 @@ struct LiteMeasureAllowanceView: View {
                 && record?.operation == request.operation && record?.revision == request.revision
                 && (record?.permitsRecentAllowance(at: identity.now()) ?? true)
             requestedRefresh = request.refresh
-            let reply = try? await session.measurementBalance(automatic: automatic)
+            let reply: (value: LitePersonalBalance, reused: Bool)
+            do { reply = try await session.measurementBalance(automatic: automatic) }
+            catch {
+                guard !Task.isCancelled, query == request else { return }
+                accessDenial = error as? LiteTestAccessDenial
+                checked = request
+                return
+            }
             guard !Task.isCancelled, query == request else { return }
             checked = request
-            reused = reply?.reused == true
-            balance = reply?.value
-            guard let result = reply?.value else { return }
+            reused = reply.reused
+            let result = reply.value
+            balance = result
             // Expire on the UTC boundary or at the snapshot's freshness limit, without polling.
             do { try await Task.sleep(for: .seconds(max(0, result.expiresAt.timeIntervalSinceNow))) }
             catch { return }
@@ -359,6 +373,7 @@ struct LitePersonalBalanceView: View {
     @Environment(\.scenePhase) private var phase
     @State private var value: LitePersonalBalance?
     @State private var verifiedGeneration: Int?
+    @State private var denial: LiteTestAccessDenial?
     @State private var busy = false
     @State private var message = "登入個人帳號後，可核對今天還能辨識幾次。"
 
@@ -384,6 +399,7 @@ struct LitePersonalBalanceView: View {
         .onChange(of: identity.generation) { _, _ in
             value = nil
             verifiedGeneration = nil
+            denial = nil
             message = "登入個人帳號後，可核對今天還能辨識幾次。"
         }
         .onChange(of: phase) { _, state in if state != .active { value = nil; verifiedGeneration = nil } }
@@ -400,6 +416,8 @@ struct LitePersonalBalanceView: View {
                     .font(.footnote).foregroundStyle(.secondary)
             } else if value != nil {
                 Text(copy.text("請重新核對目前帳號的今日額度。"))
+            } else if let denial {
+                Text(LiteServiceCopy.text(denial.balanceMessage, locale: locale))
             } else {
                 Text(copy.text(message))
             }
@@ -414,6 +432,7 @@ struct LitePersonalBalanceView: View {
     @MainActor private func refresh() async {
         guard !busy else { return }
         value = nil
+        denial = nil
         busy = true
         defer { busy = false }
         let start = identity.generation
@@ -422,6 +441,9 @@ struct LitePersonalBalanceView: View {
             guard phase == .active, identity.generation == start else { throw LiteAccountFailure.conflict }
             value = balance
             verifiedGeneration = start
+        } catch let denial as LiteTestAccessDenial {
+            guard phase == .active, identity.generation == start else { return }
+            self.denial = denial
         } catch is LiteServiceBudgetWait {
             guard identity.generation == start else { return }
             message = "今日額度尚未確認。"

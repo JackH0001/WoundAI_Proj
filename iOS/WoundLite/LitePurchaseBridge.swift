@@ -116,6 +116,7 @@ struct LiteSignedPurchaseTransport: LiteAuthenticatedTransport {
               response.url?.query == nil, response.url?.fragment == nil, response.url?.user == nil,
               response.url?.password == nil else { throw LitePurchaseFailure.unavailable }
         if LiteAppVerificationFailure.matches(response, body: data) { throw LiteAppVerificationFailure.rejected }
+        if response.url == request.url, let denial = LiteTestAccessDenial.match(response, body: data) { throw denial }
         if let wait = LiteServiceBudgetWait(response: response, data: data) { throw wait }
         if response.statusCode == 503, response.mimeType == "application/json",
            let problem = try? JSONDecoder().decode(ServiceOutage.self, from: data),
@@ -465,6 +466,10 @@ extension LitePurchaseProvider {
     private func failed(_ e:Error, recoveryMessage: String = "購買關聯尚未確認，原紀錄與交易保留。請按「核對未完成購買」，不要重複購買。",
                         account: LiteNativeSession.PurchaseAccount? = nil) {
         if e is LiteServiceBudgetWait { return }
+        if let denial = e as? LiteTestAccessDenial {
+            show(denial.transactionMessage, for: account)
+            return
+        }
         if e is LiteAppVerificationFailure {
             deviceRejected(for: account, hasTransaction: true)
             return
@@ -494,7 +499,8 @@ extension LitePurchaseProvider {
             for event in events {
                 do {
                     try await process(event, using: context, generation: generation)
-                } catch let error where (error as? LitePurchaseFailure) == .associationServiceUnavailable || error is LiteAppVerificationFailure || error is LiteServiceBudgetWait {
+                } catch let error where (error as? LitePurchaseFailure) == .associationServiceUnavailable ||
+                        error is LiteAppVerificationFailure || error is LiteServiceBudgetWait || error is LiteTestAccessDenial {
                     if !Task.isCancelled, accountGeneration() == generation, revocationRevision == snapshotRevision,
                        context.isCurrent(at: now()),
                        let deadline = provider.finishedEntitlementDeadline(for: event), now() < deadline {
@@ -637,6 +643,15 @@ extension LitePurchaseProvider {
         let c: LitePurchaseContext
         do { c = try await context(for: account, generation: generation) }
         catch LitePurchaseFailure.accountChanged { failed(LitePurchaseFailure.accountChanged); return }
+        catch let denial as LiteTestAccessDenial {
+            guard generation == accountGeneration() else { return }
+            // StoreKit may already have a transaction before this attempt to buy.
+            // Never present another service account's transaction as the caller's.
+            let existing = known.contains { account == nil || $0.token == account?.token }
+                || account.map { awaitsAssociation(for: $0, at: now()) } == true
+            show(existing ? denial.transactionMessage : denial.beforePaymentMessage, for: account)
+            return
+        }
         catch let wait as LiteServiceBudgetWait {
             let existing = known.first { $0.token == account?.token }
             let action: BudgetHold.Action = existing.map {
@@ -711,6 +726,11 @@ extension LitePurchaseProvider {
         let generation = account?.generation ?? accountGeneration()
         let c: LitePurchaseContext
         do { c = try await context(for: account, generation: generation) }
+        catch let denial as LiteTestAccessDenial {
+            guard generation == accountGeneration() else { return }
+            show(denial.beforeRestoreMessage, for: account)
+            return
+        }
         catch let wait as LiteServiceBudgetWait {
             await remember(wait, for: account, action: .restore)
             return

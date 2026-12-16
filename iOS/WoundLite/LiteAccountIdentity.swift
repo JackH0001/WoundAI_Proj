@@ -108,9 +108,65 @@ struct LiteSignedAccountTransport:LiteAuthenticatedTransport {
     }
 }
 
-private enum LiteTestAccessDenial: String, Error, Decodable {
+enum LiteTestAccessDenial: String, Error, Codable, Sendable {
     case closed = "lite_owner_review_closed"
     case restricted = "lite_internal_owner_required"
+
+    /// Registration and an existing login can survive a change in the permitted test audience.
+    /// Only classify either exact two-field response. Leave other 403s to their original handling.
+    static func match(_ response: HTTPURLResponse, body: Data) -> Self? {
+        guard response.statusCode == 403, body.count <= 2048,
+              response.mimeType == nil || response.mimeType == "application/json",
+              let text = String(data: body, encoding: .utf8) else { return nil }
+        for reason in [Self.closed, Self.restricted] {
+            let error = ["\"error\"", ":", "\"\(reason.rawValue)\""]
+            let keep = ["\"keep_local\"", ":", "true"]
+            for fields in [error + [","] + keep, keep + [","] + error] {
+                let scanner = Scanner(string: text)
+                scanner.caseSensitive = true
+                scanner.charactersToBeSkipped = CharacterSet(charactersIn: " \t\r\n")
+                if (["{"] + fields + ["}"]).allSatisfy({ scanner.scanString($0) != nil }), scanner.isAtEnd {
+                    return reason
+                }
+            }
+        }
+        return nil
+    }
+
+    var balanceMessage: String {
+        switch self {
+        case .closed: return "測試時段已結束。下次開放後可再查看方案與額度。"
+        case .restricted: return "個人服務尚未對這部裝置開放。收到開放通知後可再查看方案與額度。"
+        }
+    }
+
+    var photoMessage: String {
+        switch self {
+        case .closed: return "測試時段已結束。原照片已保留，可先在手機圈選，或等下次開放再查詢。"
+        case .restricted: return "個人服務尚未對這部裝置開放。原照片已保留，可先在手機圈選。"
+        }
+    }
+
+    var beforePaymentMessage: String {
+        switch self {
+        case .closed: return "測試時段已結束。這次未開啟 Apple 付款。"
+        case .restricted: return "個人服務尚未對這部裝置開放。這次未開啟 Apple 付款。"
+        }
+    }
+
+    var beforeRestoreMessage: String {
+        switch self {
+        case .closed: return "測試時段已結束。下次開放後可再恢復購買。"
+        case .restricted: return "個人服務尚未對這部裝置開放。收到開放通知後可再恢復購買。"
+        }
+    }
+
+    var transactionMessage: String {
+        switch self {
+        case .closed: return "測試時段已結束。請保留原交易，待下次開放再確認，請勿重複購買。"
+        case .restricted: return "個人服務尚未對這部裝置開放。請保留原交易，待開放後再確認，請勿重複購買。"
+        }
+    }
 
     var message: String {
         switch self {
@@ -142,12 +198,8 @@ private enum LiteTestAccessDenial: String, Error, Decodable {
         if ["challenge", "confirm", "renew", "status"].contains(kind), LiteAppVerificationFailure.matches(response, body: data) {
             throw LiteAppVerificationFailure.rejected
         }
-        if (kind == "challenge" || kind == "confirm"), response.statusCode == 403 {
-            struct Denial: Decodable { let error: LiteTestAccessDenial, keep_local: Bool }
-            if let denial = try? JSONDecoder().decode(Denial.self, from: data), denial.keep_local {
-                throw denial.error
-            }
-        }
+        if (kind == "challenge" || kind == "confirm"),
+           let denial = LiteTestAccessDenial.match(response, body: data) { throw denial }
         if kind=="confirm",response.statusCode==202 {
             struct Review:Decodable {let error:String,keep_local:Bool,operation:String,explicit_sign_in_required:Bool,retry_saved_code:Bool}
             if let r=try? JSONDecoder().decode(Review.self,from:data),r.error=="lite_owner_review_pending",

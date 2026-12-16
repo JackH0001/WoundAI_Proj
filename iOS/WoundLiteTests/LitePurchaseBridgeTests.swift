@@ -1689,6 +1689,10 @@ private actor DeviceVerificationPurchaseWire: LiteAuthenticatedTransport {
     var refused: String?
     var limited: String?
     var allRoutes: [String] = []
+    private var accessDenial: (route: String, error: LiteTestAccessDenial)?
+    func block(_ route: String, _ error: LiteTestAccessDenial?) {
+        accessDenial = error.map { (route, $0) }
+    }
     func limit(_ route: String?) { limited = route }
     var confirmedOperations: [String] = []
     init(_ service: PurchaseService) { self.service = service }
@@ -1700,6 +1704,12 @@ private actor DeviceVerificationPurchaseWire: LiteAuthenticatedTransport {
         let operation = try XCTUnwrap(body["operation"])
         allRoutes.append(route)
         if route == "confirm" { confirmedOperations.append(operation) }
+        if let denial = accessDenial, route == denial.route {
+            let reply = try XCTUnwrap(HTTPURLResponse(url: url, statusCode: 403, httpVersion: nil,
+                headerFields: ["Content-Type":"application/json"]))
+            let data = try JSONSerialization.data(withJSONObject: ["error":denial.error.rawValue, "keep_local":true])
+            return (data, reply)
+        }
         if route == limited {
             let seconds = route == "context" ? 43 : 19
             let reply = try XCTUnwrap(HTTPURLResponse(url: url, statusCode: 429, httpVersion: nil,
@@ -1831,6 +1841,172 @@ private actor DeviceVerificationPurchaseWire: LiteAuthenticatedTransport {
         XCTAssertEqual(provider.purchases, 0)
         XCTAssertEqual(reopened.confirmedUpdates, 1)
         XCTAssertFalse(reopened.awaitsAssociation(for: account, at: clock))
+    }
+
+    func testAccessDenialBeforePaymentAndRestoreNeverOpensAppleFlows() async throws {
+        for denial in [LiteTestAccessDenial.closed, .restricted] {
+            let service = PurchaseService(), wire = DeviceVerificationPurchaseWire(service)
+            await wire.block("context", denial)
+            let http = try LitePurchaseHTTPService(origin: service.origin, environment: "Sandbox", transport: wire)
+            let account = LiteNativeSession.PurchaseAccount(generation: 7, token: purchaseToken)
+            let provider = PurchaseProvider(), journal = PurchaseJournal()
+            let store = LiteNativePurchaseStore(service: http, provider: provider, journal: journal, accountGeneration: { 7 })
+            await store.loadOffer()
+            let displayed = try XCTUnwrap(store.offer)
+            await store.purchase(accepting: displayed, for: account)
+            XCTAssertEqual(store.message(for: account), denial.beforePaymentMessage)
+            XCTAssertNil(store.message(for: .init(generation: 7, token: "other")))
+            await store.restore(for: account, currentAccount: { account })
+            XCTAssertEqual(store.message(for: account), denial.beforeRestoreMessage)
+            XCTAssertNil(store.message(for: .init(generation: 8, token: purchaseToken)))
+            XCTAssertNil(store.budgetDeadline(for: account))
+            XCTAssertEqual(provider.purchases, 0)
+            XCTAssertEqual(provider.restoreCalls, 0)
+            XCTAssertEqual(provider.finishes, 0)
+            let rows = await journal.values()
+            XCTAssertTrue(rows.isEmpty)
+            let routes = await wire.allRoutes
+            XCTAssertEqual(routes, ["context", "context"])
+        }
+    }
+
+    func testAccessDenialDuringPurchaseLookupDistinguishesOwnTransactionFromAnotherAccount() async throws {
+        let service = PurchaseService(), wire = DeviceVerificationPurchaseWire(service)
+        await wire.block("context", .restricted)
+        let http = try LitePurchaseHTTPService(origin: service.origin, environment: "Sandbox", transport: wire)
+        let account = LiteNativeSession.PurchaseAccount(generation: 7, token: purchaseToken)
+        let provider = PurchaseProvider()
+        let store = LiteNativePurchaseStore(service: http, provider: provider, journal: PurchaseJournal(), accountGeneration: { 7 })
+        await store.loadOffer()
+        let displayed = try XCTUnwrap(store.offer)
+        provider.pending = [event("20000000-0000-4000-8000-000000000002")]
+        await store.purchase(accepting: displayed, for: account)
+        XCTAssertEqual(store.message(for: account), LiteTestAccessDenial.restricted.beforePaymentMessage)
+        provider.pending.append(event())
+        await store.purchase(accepting: displayed, for: account)
+        XCTAssertEqual(store.message(for: account), LiteTestAccessDenial.restricted.transactionMessage)
+        XCTAssertEqual(provider.purchases, 0)
+        XCTAssertEqual(provider.pending.count, 2)
+        XCTAssertEqual(provider.finishes, 0)
+    }
+
+    func testAccessDenialAfterPurchaseReconcilesOriginalTransactionOnly() async throws {
+        for denial in [LiteTestAccessDenial.closed, .restricted] {
+            let service = PurchaseService(), wire = DeviceVerificationPurchaseWire(service)
+            await wire.block("confirm", denial)
+            let http = try LitePurchaseHTTPService(origin: service.origin, environment: "Sandbox", transport: wire)
+            let account = LiteNativeSession.PurchaseAccount(generation: 7, token: purchaseToken)
+            let provider = PurchaseProvider(), journal = PurchaseJournal()
+            func openStore() -> LiteNativePurchaseStore {
+                LiteNativePurchaseStore(service: http, provider: provider, journal: journal, accountGeneration: { 7 },
+                                        now: { Date(timeIntervalSince1970: Double(purchaseNow)) })
+            }
+            let store = openStore()
+            await store.loadOffer()
+            let displayed = try XCTUnwrap(store.offer)
+            await store.purchase(accepting: displayed, for: account)
+            XCTAssertEqual(store.message(for: account), denial.transactionMessage)
+            XCTAssertNotEqual(store.message(for: account), denial.beforePaymentMessage)
+            XCTAssertNil(store.message(for: .init(generation: 8, token: purchaseToken)))
+            XCTAssertEqual(store.confirmedUpdates, 0)
+            XCTAssertEqual(provider.pending, [event()])
+            XCTAssertEqual(provider.finishes, 0)
+            let rows = try await journal.values().map { try JSONDecoder().decode(LitePurchaseCheckpoint.self, from: $0) }
+            let pending = try XCTUnwrap(rows.first { $0.event != nil })
+            XCTAssertNil(pending.acknowledgment)
+            XCTAssertFalse(pending.finished)
+            let next = openStore()
+            await next.reconcile(for: .init(generation: 7, token: "other"))
+            XCTAssertEqual(provider.finishes, 0)
+            await wire.block("confirm", nil)
+            await next.reconcile(for: account)
+            let operations = await wire.confirmedOperations
+            XCTAssertEqual(operations, [pending.context.operation, pending.context.operation])
+            XCTAssertEqual(provider.purchases, 1)
+            XCTAssertEqual(provider.finishes, 1)
+            XCTAssertEqual(next.confirmedUpdates, 1)
+        }
+    }
+
+    func testAccessDenialAtRestoreRetainsFinishedEntitlementForRetryAcrossRestart() async throws {
+        let service = PurchaseService(), wire = DeviceVerificationPurchaseWire(service)
+        await wire.block("confirm", .closed)
+        let http = try LitePurchaseHTTPService(origin: service.origin, environment: "Sandbox", transport: wire)
+        let account = LiteNativeSession.PurchaseAccount(generation: 7, token: purchaseToken)
+        let date = Date(timeIntervalSince1970: Double(purchaseNow))
+        let provider = PurchaseProvider(), journal = PurchaseJournal()
+        provider.restored = [event()]
+        provider.finishedExpiry = date.addingTimeInterval(60)
+        func openStore() -> LiteNativePurchaseStore {
+            LiteNativePurchaseStore(service: http, provider: provider, journal: journal, accountGeneration: { 7 }, now: { date })
+        }
+        let store = openStore()
+        await store.restore(for: account, currentAccount: { account })
+        XCTAssertEqual(store.message(for: account), LiteTestAccessDenial.closed.transactionMessage)
+        XCTAssertTrue(store.awaitsAssociation(for: account, at: date))
+        XCTAssertEqual(provider.finishes, 0)
+        let next = openStore()
+        try await next.checkSavedAssociation(for: account)
+        XCTAssertTrue(next.awaitsAssociation(for: account, at: date))
+        XCTAssertFalse(next.awaitsAssociation(for: .init(generation: 7, token: "other"), at: date))
+        await wire.block("confirm", nil)
+        await next.restore(for: account, currentAccount: { account })
+        XCTAssertFalse(next.awaitsAssociation(for: account, at: date))
+        XCTAssertEqual(next.confirmedUpdates, 1)
+        XCTAssertEqual(provider.purchases, 0)
+        XCTAssertEqual(provider.restoreCalls, 2)
+        let operations = await wire.confirmedOperations
+        XCTAssertEqual(operations.count, 2)
+        XCTAssertEqual(Set(operations).count, 1)
+    }
+
+    func testAccessDenialBeforeFinishingCachedAcknowledgmentRequiresOriginalAccountLookup() async throws {
+        let service = PurchaseService(), wire = DeviceVerificationPurchaseWire(service)
+        let http = try LitePurchaseHTTPService(origin: service.origin, environment: "Sandbox", transport: wire)
+        let account = LiteNativeSession.PurchaseAccount(generation: 7, token: purchaseToken)
+        let provider = PurchaseProvider(), journal = PurchaseJournal()
+        let store = LiteNativePurchaseStore(service: http, provider: provider, journal: journal, accountGeneration: { 7 },
+                                             now: { Date(timeIntervalSince1970: Double(purchaseNow)) })
+        provider.failFinish = true
+        await store.loadOffer()
+        let offer = try XCTUnwrap(store.offer)
+        await store.purchase(accepting: offer, for: account)
+        XCTAssertEqual(service.calls, 1)
+        provider.failFinish = false
+        await wire.block("context", .restricted)
+        await store.reconcile(for: account)
+        XCTAssertEqual(store.message(for: account), LiteTestAccessDenial.restricted.transactionMessage)
+        XCTAssertEqual(provider.finishes, 0)
+        XCTAssertEqual(provider.pending.count, 1)
+        await wire.block("context", nil)
+        await store.reconcile(for: account)
+        XCTAssertEqual(service.calls, 1)
+        XCTAssertEqual(provider.finishes, 1)
+        XCTAssertEqual(provider.purchases, 1)
+    }
+
+    func testUnrelatedHTTPFailuresNeverClaimOwnerAccessDenial() async throws {
+        let service = PurchaseService(), wire = PurchaseWire()
+        let http = try LitePurchaseHTTPService(origin: service.origin, environment: "Sandbox", transport: wire)
+        let operation = String(repeating: "7", count: 32)
+        let body = #"{"error":"lite_internal_owner_required","keep_local":true}"#
+        let alternate = service.origin.appendingPathComponent("api/v1/lite/purchase/confirm")
+        let cases: [(String, Int, URL?)] = [
+            (body, 401, nil), (body, 503, nil), (body, 403, alternate),
+            (#"{"error":"lite_internal_owner_required","keep_local":false}"#, 403, nil),
+            (#"{"error":"lite_owner_review_closed"}"#, 403, nil),
+            (#"{"error":"lite_owner_review_closed","keep_local":"true"}"#, 403, nil),
+            (#"{"error":"other","keep_local":true}"#, 403, nil)
+        ]
+        for (text, code, url) in cases {
+            await wire.plan(Data(text.utf8), code: code, url: url)
+            do {
+                _ = try await http.context(operation: operation)
+                XCTFail("Unexpectedly received a purchase context")
+            } catch {
+                XCTAssertEqual(error as? LitePurchaseFailure, .unavailable)
+            }
+        }
     }
 
     func testContextDeviceRejectionLeavesPaymentAndRestoreUntouched() async throws {

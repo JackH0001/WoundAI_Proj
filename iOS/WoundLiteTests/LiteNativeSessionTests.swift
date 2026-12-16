@@ -3918,6 +3918,106 @@ extension LiteNativeSessionTests {
         }
     }
 
+    func testSignedInDeviceRestrictionStopsAutoRetryAndKeepsTheOriginalPhoto() async throws {
+        let api = try SessionWire(), journal = SessionJournal()
+        let session = try runtime(api, journal)
+        await session.identity.signIn()
+        let id = await api.capture(), jpeg = await api.image()
+        _ = try await session.service.enqueue(captureID: id, jpeg: jpeg)
+        await api.denyTestAccess("service/prepare", reason: "lite_internal_owner_required")
+        let r = try await session.service.resume(id) { _ in XCTFail("Must not send image"); return nil }
+        XCTAssertEqual(r.note, "unavailable")
+        XCTAssertTrue(r.message.contains("尚未對這部裝置開放"), r.message)
+        XCTAssertTrue(r.message.contains("圈選"))
+        let counts = await api.counts()
+        XCTAssertNil(counts["service/run"])
+    }
+
+
+
+    func testScopedDenialSurvivesRestartWithoutPollingUntilExplicitCheck() async throws {
+        let path = captureFiles(); defer { try? FileManager.default.removeItem(at: path) }
+        let api = try SessionWire(), journal = SessionJournal(), files = LiteCaptureDraftStore(directory: path)
+        let draft = try await captureFixture(api, in: files)
+        let session = try runtime(api, journal, captures: files)
+        await session.identity.signIn()
+        let store = LiteStore(fileURL: path.appendingPathComponent("index.json"))
+        let vm = LiteMeasureVM(native: session)
+        await vm.restoreDraft(draft.id, in: store)
+        await api.denyTestAccess("service/prepare", reason: "lite_internal_owner_required")
+        await vm.recognizeNative(fromButton: true)
+        let record = try XCTUnwrap(vm.serviceResult)
+        XCTAssertEqual(record.accessDenial, .restricted)
+        XCTAssertFalse(record.permitsRecentAllowance(at: Date(timeIntervalSince1970: record.retryAt)))
+        let restarted = try runtime(api, journal, time: sessionTime + 10, captures: files)
+        let next = LiteMeasureVM(native: restarted)
+        await next.restoreDraft(draft.id, in: store)
+        XCTAssertEqual(next.note, LiteTestAccessDenial.restricted.photoMessage)
+        let previous = await api.counts()
+        await next.resumePendingRecognition()
+        await next.resumePendingRecognition()
+        let later = await api.counts()
+        XCTAssertEqual(later, previous)
+        await api.denyTestAccess(nil, reason: "")
+        await api.replyToPhotoStatus(#"{"error":"lite_operation_unknown","retry_action":"prepare","keep_local":true}"#)
+        await next.recognizeNative(fromButton: true)
+        let after = await api.counts()
+        XCTAssertEqual(after["service/status"], 1)
+        XCTAssertEqual(after["service/prepare"], 1)
+        XCTAssertNil(after["service/run"])
+        XCTAssertEqual(next.serviceResult?.operation, record.operation)
+        XCTAssertEqual(next.serviceResult?.imageSHA256, record.imageSHA256)
+        XCTAssertNil(next.serviceResult?.accessDenial)
+        XCTAssertEqual(next.recognitionButtonTitle, "送出原照片繼續辨識")
+    }
+
+    func testOfferAndAllowanceExplainAccessRestrictionAndClearWhenReadmitted() async throws {
+        for denial in [LiteTestAccessDenial.closed, .restricted] {
+            let wire = try SessionWire(), kit = SessionStoreKit()
+            let session = try runtime(wire, SessionJournal(), storeKit: kit)
+            await session.identity.signIn()
+            await wire.denyTestAccess("service/balance", reason: denial.rawValue)
+            var statuses = [LiteOfferPlanStatus]()
+            await LiteOfferPlanStatus.observe(fetch: { try await session.personalBalance() },
+                checkSavedPurchase: { XCTFail("Should not request Apple status") },
+                waitUntil: { _ in XCTFail("Do not poll a restriction") },
+                publish: { statuses.append($0) })
+            XCTAssertEqual(statuses, [.checking, .accessDenied(denial)])
+            do {
+                _ = try await session.measurementBalance(automatic: true)
+                XCTFail("Do not display a stale balance")
+            } catch { XCTAssertEqual(error as? LiteTestAccessDenial, denial) }
+            await wire.denyTestAccess(nil, reason: "")
+            let readmitted = try await session.personalBalance()
+            XCTAssertEqual(readmitted.limit, 2)
+            XCTAssertEqual(kit.buys + kit.restores, 0)
+        }
+    }
+
+    func testOnlyExactAccessDenialsUseTestMessagesInBothLanguages() throws {
+        let url = try XCTUnwrap(URL(string: "https://example.invalid/api/v1/lite/service/balance"))
+        func reason(_ body: String, _ status: Int = 403, _ mime: String = "application/json") -> LiteTestAccessDenial? {
+            LiteTestAccessDenial.match(HTTPURLResponse(url: url, statusCode: status, httpVersion: nil,
+                headerFields: ["Content-Type": mime])!, body: Data(body.utf8))
+        }
+        let en = Locale(identifier: "en")
+        for d in [LiteTestAccessDenial.restricted, .closed] {
+            let ok = #"{"keep_local":true, "error":"\#(d.rawValue)"}"#
+            XCTAssertEqual(reason(ok+"\n"), d)
+            XCTAssertNil(reason(ok,503))
+            XCTAssertNil(reason(ok,403,"text/html"))
+            XCTAssertNil(reason(ok.replacingOccurrences(of: "true", with: "false")))
+            XCTAssertNil(reason(ok.replacingOccurrences(of: "true", with: "true, \"keep_local\":true")))
+            XCTAssertNil(reason(ok.replacingOccurrences(of: "true", with: "1")))
+            XCTAssertNil(reason(ok + String(repeating: " ", count: 2049)))
+            let english = LiteCaptureCopy(locale: en).message(d.photoMessage)
+            XCTAssertTrue(english.contains("photo"))
+            for text in [d.balanceMessage,d.beforeRestoreMessage,d.beforePaymentMessage,d.transactionMessage] {
+                XCTAssertNotEqual(LiteServiceCopy.text(text, locale: en), text)
+            }
+        }
+    }
+
     func testRecognitionBudgetPreservesPrepareUntilAdmissionWaitEnds() async throws {
         for path in ["account/status", "account/renew", "service/prepare"] {
             let api = try SessionWire(), journal = SessionJournal()

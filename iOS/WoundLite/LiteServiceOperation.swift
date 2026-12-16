@@ -195,6 +195,8 @@ struct LiteServiceRecord: Codable, Equatable, Sendable {
     var lastRequestWasOffline: Bool?
     // Optional detail on the existing "unavailable" state keeps old and new journals readable.
     var lastRequestFailedAppVerification: Bool?
+    var accessDenial: LiteTestAccessDenial?
+    var requiresManualStatusCheck: Bool { lastRequestFailedAppVerification == true || accessDenial != nil }
     var attemptLimitReached: Bool?
     enum SuccessQuotaState: String, Codable { case pending, used }
     var successQuotaState: SuccessQuotaState?
@@ -261,7 +263,10 @@ struct LiteServiceRecord: Codable, Equatable, Sendable {
                 throw LiteServiceFailure.invalidState
             }
         }
-        if lastRequestFailedAppVerification == true {
+        if accessDenial != nil {
+            guard lastRequestFailedAppVerification != true, serviceBudget != true else { throw LiteServiceFailure.invalidState }
+        }
+        if requiresManualStatusCheck {
             guard note == "unavailable", next == "status", lastRequestWasOffline != true else { throw LiteServiceFailure.invalidState }
         }
         if note == "resultTooComplex" {
@@ -299,6 +304,7 @@ struct LiteServiceRecord: Codable, Equatable, Sendable {
         case "capacity": return "服務忙碌，稍後核對原工作；不需重新拍攝。"
         case "pending", "checking": return "正在核對原辨識工作；尚未確認完成，不會另建一筆重複辨識。"
         case "unavailable":
+            if let accessDenial { return accessDenial.photoMessage }
             if lastRequestFailedAppVerification == true {
                 return LiteAppVerificationFailure.message
             }
@@ -526,6 +532,7 @@ actor LiteServiceClient {
             r.serviceBudget = nil
             r.lastRequestWasOffline = nil
             r.lastRequestFailedAppVerification = nil
+            r.accessDenial = nil
             r.next="status";r.note="checking";try await save(&r,previous:&previous)
             let data: Data, http: HTTPURLResponse, account: String?
             do {
@@ -605,6 +612,7 @@ actor LiteServiceClient {
                 r.serviceBudget = budget == nil ? nil : true
                 r.note=http.statusCode == 429 ? (error?["error"] as? String == "lite_usage_limit" ? "quota":"capacity") : "unavailable"
                 r.retryAt = current.timeIntervalSince1970 + min(r.maximumRetryDelay, max(1, wait.isFinite ? wait : 5))
+                r.accessDenial = LiteTestAccessDenial.match(http, body: data)
                 if LiteAppVerificationFailure.matches(http, body: data) { r.lastRequestFailedAppVerification = true }
                 r.attemptLimitReached = r.note == "quota" && error?["reason"] as? String == "attempt_quota" ? true : nil
                 if r.note == "quota", error?["reason"] as? String == "success_quota",
