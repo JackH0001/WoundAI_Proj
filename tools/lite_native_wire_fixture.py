@@ -145,7 +145,13 @@ class WireFixture:
             quota = h.h.release.ledger.snapshot(subject, h.h.clock() // 86400, free_grant(subject, h.h.clock()))
         else:
             quota = {}
-        return dict(model_calls=h.h.model_calls, used=quota.get('used', 0),
+        # Inspect the original UTC day with a current read grant, even on rollover.
+        original = quota
+        if registration is not None and self.initial_time // 86400 != h.h.clock() // 86400:
+            original = h.h.release.ledger.snapshot(subject, self.initial_time // 86400,
+                                                   free_grant(subject, h.h.clock()))
+        return dict(original_day_used=original.get('used', 0), original_day_attempts=original.get('attempts', 0),
+                    model_calls=h.h.model_calls, used=quota.get('used', 0),
                     attempts=quota.get('attempts', 0),
                     research_unchanged=rows(h.h.privacy.store) == self.privacy,
                     image_unchanged=hashlib.sha256(h.f.jpeg).hexdigest() == self.image_hash,
@@ -258,6 +264,8 @@ class WireFixture:
                 self.h.setUp()
             else:
                 self.h = NativeBackendTests(); self.h.setUp()
+            self.single_login = None
+            self.initial_time = self.h.h.clock()
             self.privacy = rows(self.h.h.privacy.store)
             self.image_hash = hashlib.sha256(self.h.f.jpeg).hexdigest()
             self.events = []
@@ -293,6 +301,7 @@ class WireFixture:
             person = h.backend.identity.events.identity(sub)
             version = h.backend.identity.grants.cipher.provider.version(h.backend.identity.lifecycle.scope, person)
             if version not in h.h.kms.states: h.h.kms.provision(version)
+            self.single_login = (c, sub)
             signed = h.h.identity.token(c, sub=sub); h.h.grant.token = signed
             return dict(identityToken=signed, state=c['state'], user=sub,
                         authorizationCode='synthetic-code-' + c['operation'])
@@ -306,6 +315,19 @@ class WireFixture:
             h.h.release.n.a.now += seconds
             h.e.now = h.h.clock()
             return dict(now=h.h.clock())
+        if kind == 'next-day-provider':
+            # Match RenewalFixture.advance. Yesterday's synthetic signing-key cache
+            # and ID token expire before a real 24 h status lookup. Refresh only
+            # the fake provider. Keep the app session and the verifier checks.
+            if (body or len(self.clients) != 1 or self.single_login is None
+                    or h.h.clock() - self.initial_time != 86400):
+                raise ValueError('one synthetic installation at the exact next day only')
+            challenge, subject = self.single_login
+            identity = h.h.identity
+            identity.verifier.fetched_at = identity.now() - 1
+            identity.verifier.expires_at = identity.now() + 3599
+            h.h.grant.token = identity.token(challenge, sub=subject)
+            return dict(ready=True)
         if kind == 'restart':
             h.backend = h.h.compose(); h.app = h.backend.create_app(); h.client = h.app.test_client()
             for client in self.clients.values():

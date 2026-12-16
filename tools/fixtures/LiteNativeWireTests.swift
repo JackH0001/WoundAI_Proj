@@ -29,6 +29,7 @@ private final class WireClock: @unchecked Sendable {
 }
 private struct WireSnapshot: Decodable {
     let model_calls, used, attempts: Int
+    let original_day_used, original_day_attempts: Int
     let registered_installations: Int
     let research_unchanged, image_unchanged: Bool
     struct Route: Decodable {
@@ -915,6 +916,144 @@ private struct PrivacyReadback: Decodable, Equatable {
         XCTAssertEqual(final.model_calls, 3)
         XCTAssertTrue(final.research_unchanged)
         XCTAssertTrue(final.image_unchanged)
+    }
+
+    func testDraftLoginLostResponseReopensOnceWithSameReceipt() async throws {
+        try await verifyOriginalDraft(expired: false)
+    }
+
+    func testDraftLoginExpiredResponsePreservesManualOutlineAndOriginalPair() async throws {
+        try await verifyOriginalDraft(expired: true)
+    }
+
+    private func verifyOriginalDraft(expired: Bool) async throws {
+        let cfg = try config()
+        let seed = try JSONDecoder().decode(WireSeed.self, from: await NativeWire.control(cfg, "reset"))
+        let image = try XCTUnwrap(Data(base64Encoded: seed.jpeg))
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let wire = NativeWire(cfg, owner: seed.owner), apple = WireApple(cfg), kit = WireStoreKit(cfg)
+        let index = directory.appendingPathComponent("index.json")
+        let depth = DepthCapture(map: Array(repeating: 0.3, count: 64), width: 8, height: 8,
+            fx: 50, fy: 50, cx: 32, cy: 32, refWidth: 64, refHeight: 64,
+            accuracy: "absolute", filtered: false, rgbWidth: 64, rgbHeight: 64, sourceExifOrientation: 1)
+        let original: LiteCaptureDraft
+        let waiting: LiteServiceRecord
+        let scenario = expired ? "original-photo-expired-manual" : "original-photo-receipt"
+        func snapshot() async throws -> WireSnapshot {
+            try JSONDecoder().decode(WireSnapshot.self, from: await NativeWire.control(cfg, "snapshot"))
+        }
+        func check(_ state: WireSnapshot, _ stage: String, calls: Int, used: Int, status: [Int]) {
+            func codes(_ verb: String) -> [Int] {
+                state.routes.filter { $0.path == "/api/v1/lite/service/" + verb }.map(\.status)
+            }
+            XCTAssertEqual(state.model_calls, calls, stage)
+            XCTAssertEqual(state.used, used, stage)
+            XCTAssertEqual(state.original_day_used, calls, stage)
+            XCTAssertEqual(state.original_day_attempts, calls, stage)
+            XCTAssertEqual(state.attempts, used, stage)
+            XCTAssertEqual(codes("prepare"), calls == 0 ? [] : [200], stage)
+            XCTAssertEqual(codes("run"), calls == 0 ? [] : [200], stage)
+            XCTAssertEqual(codes("status"), status, stage)
+            XCTAssertTrue(state.image_unchanged && state.research_unchanged, stage)
+            print("DRAFT_WIRE originalDayUsed=\(state.original_day_used) originalDayAttempts=\(state.original_day_attempts) \(scenario) \(stage) model=\(state.model_calls) debit=\(state.used) attempts=\(state.attempts) run=\(codes("run").count) status=\(codes("status").first ?? 0)")
+        }
+        do {
+            let first = try session(wire, apple, kit, directory, seed.now)
+            original = try await first.captures.create(jpeg: image, depth: depth, id: UUID(),
+                                                      now: Date(timeIntervalSince1970: Double(seed.now)))
+            let store = LiteStore(fileURL: index), vm = LiteMeasureVM(native: first)
+            let opened = await vm.restoreDraft(original.id, in: store)
+            XCTAssertTrue(opened)
+            await vm.recognizeNative(fromButton: true)
+            XCTAssertTrue(vm.showRecognitionAccount)
+            XCTAssertNil(vm.serviceResult)
+            let signIn = await first.signInFromSettings(returnToCapture: { vm.showRecognitionAccount = false })
+            XCTAssertFalse(vm.showRecognitionAccount, signIn ?? "no message")
+            await vm.recognitionAccountDismissed()
+            await vm.resumePendingRecognition()
+            XCTAssertEqual(vm.draft, original)
+            XCTAssertNil(vm.serviceResult)
+            let before = try await first.personalBalance()
+            XCTAssertEqual([before.limit, before.used, before.remaining], [2, 0, 2])
+            check(try await snapshot(), "after-login", calls: 0, used: 0, status: [])
+            await wire.loseRunResponse()
+            await vm.recognizeNative(fromButton: true)
+            waiting = try XCTUnwrap(vm.serviceResult)
+            XCTAssertEqual(waiting.note, "unavailable")
+            XCTAssertEqual(waiting.next, "status")
+            XCTAssertEqual(waiting.captureID, try LiteNativeSession.captureID(recordID: original.id))
+            let after = try await first.personalBalance()
+            XCTAssertEqual([after.limit, after.used, after.remaining], [2, 1, 1])
+            check(try await snapshot(), "lost-response", calls: 1, used: 1, status: [])
+        }
+
+        // Respect the fixture's bounded advance. Only the expired case crosses a quota day.
+        let seconds = expired ? 86_400 : 1201
+        for step in stride(from: 0, to: seconds, by: 1800) {
+            _ = try await NativeWire.control(cfg, "advance", JSONEncoder().encode(["seconds": min(1800, seconds - step)]))
+        }
+        if expired { _ = try await NativeWire.control(cfg, "next-day-provider") }
+        _ = try await NativeWire.control(cfg, "restart")
+        let saved: LiteServiceRecord
+        let drawing = [[[5,5],[5,55],[55,55],[55,5]]]
+        let statuses = expired ? [410] : [200]
+        do {
+            let second = try session(wire, apple, kit, directory, seed.now + seconds)
+            let store = LiteStore(fileURL: index), vm = LiteMeasureVM(native: second)
+            let restored = await vm.restoreDraft(original.id, in: store)
+            XCTAssertTrue(restored)
+            XCTAssertEqual(vm.captureJPEG, original.jpeg)
+            XCTAssertEqual(vm.draft?.encodedDepth, original.encodedDepth)
+            XCTAssertEqual(vm.serviceResult?.operation, waiting.operation)
+            await vm.resumePendingRecognition()
+            saved = try XCTUnwrap(vm.serviceResult)
+            XCTAssertEqual(saved.operation, waiting.operation)
+            XCTAssertEqual(saved.imageSHA256, waiting.imageSHA256)
+            XCTAssertEqual(saved.next, "none")
+            if expired {
+                XCTAssertEqual(saved.note, "expired", saved.message)
+                XCTAssertFalse(saved.canResubmit)
+                vm.beginManualEditing()
+                let editor = try XCTUnwrap(vm.manualEditor)
+                let accepted = await vm.applyManual(drawing, editor: editor)
+                XCTAssertTrue(accepted)
+            } else {
+                XCTAssertEqual(saved.note, "confirmed", saved.message)
+                let receipt = try XCTUnwrap(saved.reply?.receipt)
+                XCTAssertEqual(receipt.operation, waiting.operation)
+                XCTAssertEqual(receipt.admitted_limit, 2)
+                XCTAssertNotNil(receipt.result_sha256)
+            }
+            check(try await snapshot(), "lookup", calls: 1, used: expired ? 0 : 1, status: statuses)
+        }
+        _ = try await NativeWire.control(cfg, "restart")
+        let third = try session(wire, apple, kit, directory, seed.now + seconds)
+        let store = LiteStore(fileURL: index), vm = LiteMeasureVM(native: third)
+        let reopened = await vm.restoreDraft(original.id, in: store)
+        XCTAssertTrue(reopened)
+        await vm.resumePendingRecognition()
+        await vm.resumePendingRecognition()
+        XCTAssertEqual(vm.serviceResult, saved)
+        XCTAssertEqual(vm.captureJPEG, original.jpeg)
+        let disk = try await third.captures.load(original.id)
+        XCTAssertEqual(disk.jpeg, original.jpeg)
+        XCTAssertEqual(disk.encodedDepth, original.encodedDepth)
+        if expired {
+            XCTAssertTrue(disk.manuallyEdited)
+            XCTAssertEqual(disk.polygons, drawing)
+            XCTAssertEqual(vm.draft?.polygons, drawing)
+        } else {
+            XCTAssertEqual(vm.serviceResult?.reply?.receipt, saved.reply?.receipt)
+        }
+        let remaining = try await third.personalBalance()
+        XCTAssertEqual(remaining.remaining, expired ? 2 : 1)
+        XCTAssertEqual(apple.signIns, 1)
+        XCTAssertEqual(kit.buys, 0)
+        let final = try await finish(cfg, scenario)
+        XCTAssertEqual(final.routes.filter { $0.path.hasSuffix("account/renew") }.map(\.status), [200])
+        check(final, "reopened", calls: 1, used: expired ? 0 : 1, status: statuses)
+        XCTAssertEqual(final.routes.filter { $0.path.hasSuffix("service/balance") }.count, 3)
     }
 
     func testRealHTTPLostRunReplySurvivesBothRestartsAndSessionRenewal() async throws {
