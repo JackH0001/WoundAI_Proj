@@ -4308,3 +4308,278 @@ extension LiteNativeSessionTests {
         XCTAssertEqual(row.value.account_sha256, next)
     }
 }
+
+extension LiteNativeSessionTests {
+    func testAuditNeverSignedInCanSaveLocalRecordAfterReopen() async throws {
+        try await auditManualSave(cancelApple: false)
+    }
+
+    func testAuditCancelledAppleSignInCanSaveLocalRecordAfterReopen() async throws {
+        try await auditManualSave(cancelApple: true)
+    }
+
+    func testCancelledFirstSignInAfterRestartKeepsBoundWoundsAndCloudAccessClosed() async throws {
+        let root = captureFiles()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let wire = try SessionWire(), apple = SessionApple()
+        apple.cancelled = true
+        let before = try runtime(wire, LiteServiceFileJournal(directory: root), apple: apple)
+        await before.identity.signIn()
+        let after = try runtime(wire, LiteServiceFileJournal(directory: root), time: sessionTime + 301)
+        let id = try LiteWoundRoster.newID(for: UUID().uuidString)
+        let permit = try await after.woundPermit(id: id, owner: nil)
+        XCTAssertNil(permit)
+        do {
+            _ = try await after.woundPermit(id: id, owner: sessionHash)
+            XCTFail("A bound wound was treated as local")
+        } catch LiteWoundTrackingError.otherAccount {}
+        let serviceAllowed = await after.identity.canUseService()
+        let purchaseAccess = await after.identity.localPurchaseAccess()
+        XCTAssertFalse(serviceAllowed)
+        XCTAssertNil(purchaseAccess)
+        let calls = await wire.counts()
+        XCTAssertEqual(calls, ["registration": 0, "account/challenge": 1])
+    }
+
+    private func auditManualSave(cancelApple: Bool) async throws {
+        let root = captureFiles(), index = root.appendingPathComponent("index.json")
+        let drafts = root.appendingPathComponent("drafts"), journal = root.appendingPathComponent("journal")
+        defer {
+            let store = LiteStore(fileURL: index)
+            for row in store.records {
+                store.images.delete(row.imageName)
+                if let depth = row.depthName { store.images.delete(depth) }
+            }
+            try? FileManager.default.removeItem(at: root)
+        }
+        let wire = try SessionWire(), apple = SessionApple()
+        apple.cancelled = true
+        let draft = try await captureFixture(wire, in: LiteCaptureDraftStore(directory: drafts))
+        let contour = [[[5,5],[5,55],[55,55],[55,5]]]
+        let id = try LiteWoundRoster.newID(for: draft.id)
+        var outcomes = [String]()
+        for pass in ["now", "reopen"] {
+            let files = LiteCaptureDraftStore(directory: drafts)
+            let session = try runtime(wire, LiteServiceFileJournal(directory: journal), apple: apple,
+                                      time: sessionTime + (pass == "now" ? 0 : 301), captures: files)
+            await session.checkExistingRegistration()
+            XCTAssertEqual(session.registration, .confirmed)
+            let store = LiteStore(fileURL: index)
+            let vm = LiteMeasureVM(native: session, captureParticipation: { nil })
+            if pass == "reopen", !store.records.isEmpty {
+                await vm.reloadDrafts(in: store)
+                XCTAssertEqual(store.records.map(\.id), [draft.id])
+                let row = try XCTUnwrap(store.records.first)
+                XCTAssertEqual(store.images.rawBytes(row.imageName), draft.jpeg)
+                XCTAssertEqual(store.images.rawBytes(try XCTUnwrap(row.depthName)), draft.encodedDepth)
+                XCTAssertNil(row.woundAccount)
+                XCTAssertTrue(row.manuallyConfirmed == true)
+                XCTAssertFalse(store.maySave(to: UUID().uuidString, permit: nil), "Local free slot already occupied")
+                outcomes.append("reopen:readback")
+                continue
+            }
+            let restored = await vm.restoreDraft(draft.id, in: store)
+            XCTAssertTrue(restored)
+            if pass == "now" {
+                await vm.recognizeNative(fromButton: true)
+                XCTAssertTrue(vm.showRecognitionAccount)
+                if cancelApple {
+                    let status = await session.signInFromSettings(returnToCapture: { XCTFail("cancel auto-closed sheet") })
+                    XCTAssertEqual(status, "已取消登入；原紀錄與研究同意不變。")
+                }
+                vm.showRecognitionAccount = false
+                await vm.recognitionAccountDismissed()
+                let edited = await vm.applyManual(contour, correctionIoU: 0.7)
+                XCTAssertTrue(edited)
+            }
+            XCTAssertEqual(vm.polys, contour)
+            XCTAssertTrue(liteVerdict(try XCTUnwrap(vm.estimate)).usable)
+            // Mirror LiteMeasureView.saveConfirmed for a new, unbound wound before saveCapture.
+            let permit: LiteWoundPermit?
+            do { permit = try await session.woundPermit(id: id, owner: nil) }
+            catch {
+                let retained = try await files.load(draft.id)
+                XCTAssertEqual(retained.jpeg, draft.jpeg)
+                XCTAssertEqual(retained.encodedDepth, draft.encodedDepth)
+                XCTAssertEqual(retained.polygons, contour)
+                XCTAssertTrue(store.records.isEmpty)
+                outcomes.append("\(pass):woundPermit \(type(of: error)).\(error), draft retained, records=0")
+                continue
+            }
+            XCTAssertNil(permit)
+            guard store.maySave(to: id, permit: permit) else {
+                outcomes.append("\(pass):maySave denied")
+                continue
+            }
+            let row = try XCTUnwrap(vm.saveCapture(in: store, selectedWoundID: "",
+                location: .init(side: "right", site: "heel"), permit: permit))
+            XCTAssertEqual(row.id, draft.id)
+            XCTAssertNil(row.cloudSync)
+            XCTAssertNil(row.researchCapture)
+            XCTAssertEqual(vm.finishSavedCapture(in: store), row.id)
+            outcomes.append("\(pass):saved")
+        }
+        let counts = await wire.counts()
+        XCTAssertEqual(counts, cancelApple ? ["registration": 0, "account/challenge": 1] : ["registration": 0])
+        XCTAssertEqual(apple.calls, cancelApple ? 1 : 0)
+        XCTAssertEqual(outcomes, ["now:saved", "reopen:readback"], "Manual local save after cancelling Apple=\(cancelApple)")
+    }
+}
+
+extension LiteNativeSessionTests {
+    func testAuditPickerAllowsSwitchAfterSecondCapturePersisted() async throws {
+        try await auditPickerSwitch(failWrite: false)
+    }
+
+    func testAuditPickerProtectsUnsavedSecondCaptureOnDraftWriteFailure() async throws {
+        try await auditPickerSwitch(failWrite: true)
+    }
+
+    private func auditPickerSwitch(failWrite: Bool) async throws {
+        let root = captureFiles()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let folder = root.appendingPathComponent("captures")
+        let wire = try SessionWire(), files = LiteCaptureDraftStore(directory: folder)
+        let a = try await captureFixture(wire, in: files)
+        let active = failWrite
+            ? LiteCaptureDraftStore(directory: folder, write: { _, _ in throw LiteServiceFailure.conflict })
+            : files
+        let session = try runtime(wire, SessionJournal(), captures: active)
+        let store = LiteStore(fileURL: root.appendingPathComponent("index.json"))
+        let vm = LiteMeasureVM(native: session, captureParticipation: { nil })
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        let image = UIGraphicsImageRenderer(size: CGSize(width: 64, height: 64), format: format).image { c in
+            UIColor.systemPurple.setFill()
+            c.fill(CGRect(x: 0, y: 0, width: 64, height: 64))
+        }
+        _ = await vm.ingest(image, depth: captureDepth())
+        await vm.reloadDrafts(in: store)
+        let jpegB = try XCTUnwrap(vm.captureJPEG)
+        XCTAssertNotEqual(jpegB, a.jpeg)
+        XCTAssertNotNil(vm.depth)
+        XCTAssertEqual(vm.hasUnstoredCapture, failWrite)
+        XCTAssertTrue(vm.pendingCaptures.contains { $0.id == a.id })
+        XCTAssertFalse(vm.busy || store.needsReload)
+        let b = vm.draft
+        if failWrite { XCTAssertNil(b) }
+        // This is the unscoped action of the regular pending-photo menu.
+        let switched = await vm.restoreDraft(a.id, in: store)
+        let originalReadback = try await files.load(a.id)
+        XCTAssertEqual(originalReadback, a)
+        let calls = await wire.counts()
+        XCTAssertEqual(calls, ["registration": 0])
+        if failWrite {
+            XCTAssertTrue(!switched && vm.hasUnstoredCapture && vm.draft == nil && vm.captureJPEG == jpegB,
+                "B was only in memory. switched=\(switched), nowShowingA=\(vm.draft?.id == a.id), retainedB=\(vm.captureJPEG == jpegB)")
+        } else {
+            XCTAssertTrue(switched)
+            XCTAssertEqual(vm.draft?.id, a.id)
+            let storedB = try XCTUnwrap(b)
+            let readB = try await files.load(storedB.id)
+            XCTAssertEqual(readB.jpeg, jpegB)
+            XCTAssertEqual(readB, storedB)
+        }
+    }
+}
+
+extension LiteNativeSessionTests {
+    func testUnconfirmedPairBlocksRetakeUntilExplicitDiscard() async throws {
+        let root = captureFiles()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let files = LiteCaptureDraftStore(directory: root.appendingPathComponent("drafts"),
+                                         write: { _,_ in throw LiteServiceFailure.conflict })
+        let store = LiteStore(fileURL: root.appendingPathComponent("index.json"))
+        let wire = try SessionWire(), session = try runtime(wire, SessionJournal(), captures: files)
+        let vm = LiteMeasureVM(native: session, captureParticipation: { nil })
+        let bytes = await wire.image(), photo = try XCTUnwrap(UIImage(data: bytes))
+        _ = await vm.ingest(photo, depth: captureDepth())
+        let id = try XCTUnwrap(vm.unsavedPairID)
+        let before = try XCTUnwrap(vm.captureJPEG)
+        _ = await vm.ingest(photo, depth: nil)
+        XCTAssertEqual(vm.unsavedPairID, id)
+        XCTAssertEqual(vm.captureJPEG, before)
+        XCTAssertNotNil(vm.depth)
+        await vm.discardDraft(id, in: store)
+        XCTAssertNil(vm.unsavedPairID)
+        XCTAssertNil(vm.captureJPEG)
+        XCTAssertNil(vm.image)
+        XCTAssertFalse(store.captureCanResume(id))
+        _ = await vm.ingest(photo, depth: captureDepth())
+        let next = try XCTUnwrap(vm.unsavedPairID)
+        XCTAssertNotEqual(next, id)
+        let calls = await wire.counts()
+        XCTAssertEqual(calls, ["registration": 0])
+    }
+
+    func testDraftRetryRecoversSamePairAfterAcknowledgementLoss() async throws {
+        let root = captureFiles()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let files = LiteCaptureDraftStore(directory: root.appendingPathComponent("drafts"),
+                                         write: { bytes, url in
+            try HealthDataFiles.write(bytes, to: url)
+            throw LiteServiceFailure.conflict
+        })
+        let store = LiteStore(fileURL: root.appendingPathComponent("index.json"))
+        let wire = try SessionWire(), session = try runtime(wire, SessionJournal(), captures: files)
+        let vm = LiteMeasureVM(native: session, captureParticipation: { nil })
+        let bytes = await wire.image(), photo = try XCTUnwrap(UIImage(data: bytes))
+        _ = await vm.ingest(photo, depth: captureDepth())
+        let id = try XCTUnwrap(vm.unsavedPairID)
+        let written = try await files.load(id)
+        await vm.reloadDrafts(in: store)
+        await vm.retryDraftSave()
+        XCTAssertEqual(vm.draft, written)
+        XCTAssertNil(vm.unsavedPairID)
+        await vm.reloadDrafts(in: store)
+        XCTAssertEqual(vm.pendingCaptures.map(\.id), [id])
+        XCTAssertEqual(vm.captureJPEG, written.jpeg)
+        XCTAssertTrue(store.records.isEmpty)
+        let calls = await wire.counts()
+        XCTAssertEqual(calls, ["registration": 0])
+    }
+
+    func testRestoreInvalidatesWoundSelectionOnlyWhenChangingDraft() async throws {
+        let root = captureFiles()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let files = LiteCaptureDraftStore(directory: root.appendingPathComponent("drafts"))
+        let wire = try SessionWire(), session = try runtime(wire, SessionJournal(), captures: files)
+        let vm = LiteMeasureVM(native: session, captureParticipation: { nil })
+        let store = LiteStore(fileURL: root.appendingPathComponent("index.json"))
+        let a = try await captureFixture(wire, in: files)
+        let b = try await files.create(jpeg: a.jpeg, depth: captureDepth(), now: a.createdAt)
+        let first = await vm.restoreDraft(a.id, in: store)
+        XCTAssertTrue(first)
+        XCTAssertEqual(vm.draftSwitchCount, 1)
+        let same = await vm.restoreDraft(a.id, in: store)
+        XCTAssertTrue(same)
+        let failed = await vm.restoreDraft(UUID().uuidString, in: store)
+        XCTAssertFalse(failed)
+        XCTAssertEqual(vm.draftSwitchCount, 1)
+        let changed = await vm.restoreDraft(b.id, in: store)
+        XCTAssertTrue(changed)
+        XCTAssertEqual(vm.draftSwitchCount, 2)
+        XCTAssertEqual(vm.draft, b)
+    }
+
+    func testMissingDepthAndLegacyCapturesStillAllowRetakes() async throws {
+        let root = captureFiles()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let files = LiteCaptureDraftStore(directory: root.appendingPathComponent("drafts"))
+        let wire = try SessionWire(), session = try runtime(wire, SessionJournal(), captures: files)
+        let bytes = await wire.image(), photo = try XCTUnwrap(UIImage(data: bytes))
+        let native = LiteMeasureVM(native: session, captureParticipation: { nil })
+        _ = await native.ingest(photo, depth: nil)
+        XCTAssertNil(native.unsavedPairID)
+        _ = await native.ingest(photo, depth: captureDepth())
+        XCTAssertNotNil(native.draft)
+        let legacy = LiteMeasureVM(captureParticipation: { nil })
+        _ = await legacy.ingest(photo, depth: captureDepth())
+        XCTAssertNil(legacy.unsavedPairID)
+        XCTAssertNotNil(legacy.depth)
+        _ = await legacy.ingest(photo, depth: nil)
+        XCTAssertNil(legacy.depth)
+        let calls = await wire.counts()
+        XCTAssertEqual(calls, ["registration": 0])
+    }
+}

@@ -255,6 +255,9 @@ struct LiteAccountCheckpoint:Codable,Equatable {
     let version:Int,origin:String,challenge:LiteAccountChallenge
     var phase:String
     var credential:LiteAppleIdentity?=nil,session:LiteAccountSession?=nil
+    // A bare "apple" row can also mean an interruption or an account change.
+    // Only an explicit cancellation without a prior account restores local tracking.
+    var cancelledInitialSignIn: Bool? = nil
     var renewalOperation:String?=nil,renewalGeneration:Int?=nil
     var deletionOperation:String?=nil
     struct ConfirmationWait: Codable, Equatable {
@@ -265,6 +268,11 @@ struct LiteAccountCheckpoint:Codable,Equatable {
     func validate()throws {
         try challenge.validate()
         guard version==1,URL(string:origin)?.scheme=="https",["apple","confirm","active","logout","ended","reauthenticate","owner_review","renew","deleting"].contains(phase) else {throw LiteAccountFailure.invalid}
+        if let cancelledInitialSignIn {
+            guard cancelledInitialSignIn, phase == "apple", credential == nil, session == nil else {
+                throw LiteAccountFailure.invalid
+            }
+        }
         if phase=="deleting" {
             guard let op=deletionOperation,LiteServiceBytes.hex(op,32),session != nil,credential==nil else{throw LiteAccountFailure.invalid}
         } else if deletionOperation != nil {throw LiteAccountFailure.invalid}
@@ -335,9 +343,17 @@ struct LiteOwnerReviewReference: Encodable, Equatable {
     func hasTrackingAccount(owner: String) async throws -> Bool {
         let initial = generation
         guard !busy, try await !hasDeletionIntent(owner) else { throw LiteAccountFailure.conflict }
-        let record = try await read(owner).1
+        let (bytes, record) = try await read(owner)
         guard initial == generation else { throw LiteAccountFailure.conflict }
         if record == nil || record?.phase == "ended" { return false }
+        if record?.cancelledInitialSignIn == true {
+            guard try await service.installation() == owner, try await !hasDeletionIntent(owner),
+                  try await journal.load(key(owner)) == bytes, initial == generation, !busy else {
+                throw LiteAccountFailure.conflict
+            }
+            // The normal signed-out path still rejects bound wounds and enforces the local slot.
+            return false
+        }
         guard !blocked, let record, ["active", "renew"].contains(record.phase) else { throw LiteAccountFailure.unavailable }
         return true
     }
@@ -643,7 +659,20 @@ struct LiteOwnerReviewReference: Encodable, Equatable {
             var r=LiteAccountCheckpoint(version:1,origin:service.origin.absoluteString,challenge:c,phase:"apple")
             var saved=try await save(owner,old,r) // persist before displaying Apple authorization
             guard generation==started else{throw LiteAccountFailure.conflict}
-            var credential=try await provider.signIn(c);try credential.validate(c)
+            var credential: LiteAppleIdentity
+            do {
+                credential = try await provider.signIn(c)
+            } catch LiteAccountFailure.cancelled {
+                if previous == nil || previous?.cancelledInitialSignIn == true {
+                    guard generation == started, try await !hasDeletionIntent(owner), generation == started else {
+                        throw LiteAccountFailure.conflict
+                    }
+                    r.cancelledInitialSignIn = true
+                    _ = try await save(owner, saved, r)
+                }
+                throw LiteAccountFailure.cancelled
+            }
+            try credential.validate(c)
             if c.authorization_code_required != true {credential.authorizationCode=nil}
             guard generation==started else{throw LiteAccountFailure.conflict}
             r.credential=credential;r.phase="confirm";saved=try await save(owner,saved,r)
@@ -698,6 +727,7 @@ struct LiteOwnerReviewReference: Encodable, Equatable {
             let owner=try await service.installation();let(old,r)=try await read(owner)
             guard try await !hasDeletionIntent(owner),r?.phase != "deleting" else{message="刪帳要求處理中；請核對原刪帳進度。";return}
             guard let r else{return};var next=r;next.phase="logout";next.confirmationWait=nil;next.renewalOperation=nil;next.renewalGeneration=nil
+            next.cancelledInitialSignIn = nil
             let saved:Data
             do {saved=try await save(owner,old,next)} // local service closes before network
             catch {

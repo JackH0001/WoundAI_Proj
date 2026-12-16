@@ -25,6 +25,8 @@ final class LiteMeasureVM: ObservableObject {
     }
     var usesServiceDraft: Bool { draftIdentity != nil }
     @Published private(set) var draft: LiteCaptureDraft?
+    /// Invalidate the prior wound selection only after a different draft was actually opened.
+    @Published private(set) var draftSwitchCount = 0
     @Published private(set) var pendingCaptures: [LiteCaptureDraftSummary] = []
     @Published var showRecognitionAccount = false
     struct ManualEditor: Identifiable {
@@ -168,7 +170,7 @@ final class LiteMeasureVM: ObservableObject {
     /// 拍照回來：先核對 RGB-D，再保存候選版草稿或走既有輪廓流程。
     /// - Returns: false＝立即開手動圈選；true＝留在量測頁選擇下一步。
     func ingest(_ raw: UIImage, depth d: DepthCapture?) async -> Bool {
-        guard !busy else { return true }
+        guard !busy, unsavedPairID == nil else { return true }
         let native = self.native
         let researchScope = captureParticipation()
         gen += 1
@@ -334,6 +336,10 @@ final class LiteMeasureVM: ObservableObject {
     func retryDraftSave() async {
         guard let native, !busy, draft == nil, let jpeg = captureJPEG, let depth,
               let (id, date) = draftIdentity else { return }
+        guard recordStore?.captureCanResume(id.uuidString) != false else {
+            note = "這次拍攝已捨棄或紀錄尚待核對，未重新存入。"
+            return
+        }
         captureBusy = true; busyHint = "正在保存照片與深度…"; defer { captureBusy = false }
         do {
             draft = try await native.captures.create(jpeg: jpeg, depth: depth, id: id, now: date, researchPin: draftResearchPin)
@@ -343,11 +349,19 @@ final class LiteMeasureVM: ObservableObject {
 
     var hasUnstoredCapture: Bool { image != nil && draft == nil && savedId == nil }
 
+    /// Only a validated native RGB-D pair awaiting its first durable write blocks
+    /// replacement. Invalid depth still permits retakes, as does legacy local mode.
+    var unsavedPairID: String? {
+        guard hasUnstoredCapture, depth != nil else { return nil }
+        return draftIdentity?.0.uuidString
+    }
+
     @discardableResult
     func restoreDraft(_ id: String, in store: LiteStore, pending scope: LitePendingCaptureScope? = nil,
                       operation: String? = nil) async -> Bool {
         recordStore = store
-        guard let native, !busy, store.captureCanResume(id), !store.records.contains(where: { $0.id == id }),
+        guard let native, !busy, unsavedPairID == nil,
+              store.captureCanResume(id), !store.records.contains(where: { $0.id == id }),
               scope == nil || !hasUnstoredCapture else { return false }
         captureBusy = true; busyHint = "正在讀回原拍攝…"; defer { captureBusy = false }
         do {
@@ -367,6 +381,7 @@ final class LiteMeasureVM: ObservableObject {
             guard store.captureCanResume(id), !store.records.contains(where: { $0.id == id }) else { return false }
             gen += 1
             draftNeedsReload = false; resultApplicationPending = false
+            if draft?.id != value.id { draftSwitchCount += 1 }
             image = img; captureJPEG = value.jpeg; depth = d
             imageW = d.rgbWidth; imageH = d.rgbHeight
             polys = value.polygons; source = value.source; contourOrigin = value.origin
@@ -744,13 +759,14 @@ final class LiteMeasureVM: ObservableObject {
     func discardDraft(_ id: String, in store: LiteStore) async {
         guard let native, !busy, !store.needsReload,
               !store.records.contains(where: { $0.id == id }) else { return }
+        recordStore = store
         captureBusy = true; busyHint = "正在捨棄本機拍攝…"; defer { captureBusy = false }
         guard store.retireCapture(id, requireSavedRecord: false) else {
             note = store.storageError; return
         }
         do {
             try await native.captures.retire([id])
-            if draft?.id == id { clearCapture() }
+            if draft?.id == id || unsavedPairID == id { clearCapture() }
             await reloadDrafts(in: store)
             note = "已捨棄這次拍攝草稿；服務回執保留，未更動研究同意。"
         } catch {
@@ -1046,20 +1062,30 @@ struct LiteMeasureView: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
-                    Button {
-                        if vm.image != nil, vm.savedId == nil { confirmRetake = true }
-                        else { showCamera = true }
-                    } label: {
-                        Label(copy.text(vm.captureButtonTitle), systemImage: "camera.fill")
-                            .frame(maxWidth: .infinity).padding(.vertical, 10)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(vm.busy)
-                    .accessibilityIdentifier("lite.capture")
+                    if vm.unsavedPairID != nil && !vm.busy {
+                        measurementFeedback
+                        Button(copy.text("重試保存這次拍攝")) {
+                            Task { await vm.retryDraftSave(); await vm.reloadDrafts(in: store) }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(vm.busy)
+                        .accessibilityIdentifier("lite.capture.retryDraftSave")
+                    } else {
+                        Button {
+                            if vm.image != nil, vm.savedId == nil { confirmRetake = true }
+                            else { showCamera = true }
+                        } label: {
+                            Label(copy.text(vm.captureButtonTitle), systemImage: "camera.fill")
+                                .frame(maxWidth: .infinity).padding(.vertical, 10)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(vm.busy)
+                        .accessibilityIdentifier("lite.capture")
 
-                    Text(copy.captureHint(inCamera: false))
-                        .font(.footnote).foregroundStyle(.secondary)
-                        .accessibilityIdentifier("lite.capture.instructions")
+                        Text(copy.captureHint(inCamera: false))
+                            .font(.footnote).foregroundStyle(.secondary)
+                            .accessibilityIdentifier("lite.capture.instructions")
+                    }
 
                     if let nativeSession {
                         LiteMeasureAllowanceView(session: nativeSession, measure: vm, store: store)
@@ -1071,7 +1097,7 @@ struct LiteMeasureView: View {
                                         Button(copy.text("捨棄這次拍攝"), role: .destructive) { discardCaptureID = item.id }
                                     }
                                 }
-                            }.disabled(vm.busy || store.needsReload)
+                            }.disabled(vm.busy || store.needsReload || vm.unsavedPairID != nil)
                         }
                         if let notice = vm.draftNotice {
                             Text(copy.message(notice)).font(.footnote).foregroundStyle(.orange)
@@ -1085,7 +1111,7 @@ struct LiteMeasureView: View {
                     if let img = vm.image {
                         LitePreview(image: img, polys: vm.polys.isEmpty ? vm.availableTargets?.polygons ?? [] : vm.polys,
                                     imageW: vm.imageW, imageH: vm.imageH)
-                        if vm.usesServiceDraft {
+                        if vm.usesServiceDraft && (vm.unsavedPairID == nil || vm.busy) {
                             measurementFeedback
                             nativeRecognition
                         }
@@ -1103,8 +1129,8 @@ struct LiteMeasureView: View {
                         LiteResultCard(e: e, verdict: liteVerdict(e))
                         saveRow(e: e)
                     }
-                    if let draft = vm.draft {
-                        Button(copy.text("捨棄這次拍攝"), role: .destructive) { discardCaptureID = draft.id }
+                    if let id = vm.draft?.id ?? vm.unsavedPairID {
+                        Button(copy.text("捨棄這次拍攝"), role: .destructive) { discardCaptureID = id }
                             .disabled(vm.busy)
                     }
                 }
@@ -1143,6 +1169,13 @@ struct LiteMeasureView: View {
                 await vm.reloadDrafts(in: store)
             }
             .onChange(of: vm.image.map(ObjectIdentifier.init)) { _, _ in blockedSave = nil }
+            .onChange(of: vm.draftSwitchCount) { _, _ in
+                // A resumed photo may belong to a different wound, even if the
+                // preceding photo has the same timestamp or identical pixels.
+                resetWoundSelection()
+                showSaveConfirmation = false
+                roster = nil
+            }
             .onChange(of: scenePhase) { _, phase in
                 if phase != .active { blockedSave = nil }
             }
@@ -1215,6 +1248,7 @@ struct LiteMeasureView: View {
                     displayText: LiteCaptureControlsCopy(locale: locale).camera,
                     onCapture: { img, dep in
                         showCamera = false
+                        guard vm.unsavedPairID == nil else { return }
                         selectLastWound()
                         Task {
                             vm.attachNativeSession(nativeSession)
@@ -1269,10 +1303,7 @@ struct LiteMeasureView: View {
 
     @ViewBuilder
     private var nativeRecognition: some View {
-        if vm.draft == nil, vm.depth != nil {
-            Button(copy.text("重試保存這次拍攝")) { Task { await vm.retryDraftSave(); await vm.reloadDrafts(in: store) } }
-                .disabled(vm.busy)
-        } else if vm.draft != nil {
+        if vm.draft != nil {
             Text(copy.personalAnalysisNotice)
                 .font(.footnote).foregroundStyle(.secondary)
             if vm.draftNeedsReload || vm.serviceUnreadable {
@@ -1438,7 +1469,12 @@ struct LiteMeasureView: View {
     }
 
     private func selectLastWound() {
+        resetWoundSelection()
         woundID = LiteGrouping.mostRecentWoundID(store.records.filter { $0.woundEnded != true }) ?? ""
+    }
+
+    private func resetWoundSelection() {
+        woundID = ""
         addingNewWound = false
         woundSide = ""; woundSite = ""
         saveTarget = nil; saveNotice = nil

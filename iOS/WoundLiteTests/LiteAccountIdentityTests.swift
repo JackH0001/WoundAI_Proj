@@ -468,6 +468,105 @@ private actor IdentityJournal:LiteServiceJournal {
         let(s,p,j,m)=setup();p.cancel=true;await m.signIn();XCTAssertEqual(s.confirms,0)
         XCTAssertTrue(m.message.contains("已取消"));let rows=try await j.records();XCTAssertEqual(rows.first?.phase,"apple")
     }
+    private func assertTrackingBlocked(_ identity: LiteAccountIdentityStore, owner: String,
+                                       file: StaticString = #filePath, line: UInt = #line) async {
+        do {
+            _ = try await identity.hasTrackingAccount(owner: owner)
+            XCTFail("Tracking must stop until identity is known", file: file, line: line)
+        } catch LiteAccountFailure.unavailable, LiteAccountFailure.conflict {}
+        catch { XCTFail("Unexpected error: \(error)", file: file, line: line) }
+    }
+
+    func testRepeatedInitialCancellationAllowsLocalTrackingUntilSuccessfulSignIn() async throws {
+        let (service, apple, journal, identity) = setup()
+        apple.cancel = true
+        for _ in 0..<2 {
+            await identity.signIn()
+            let record = try await accountRow(service, journal)
+            XCTAssertEqual(record.cancelledInitialSignIn, true)
+            let hasAccount = try await identity.hasTrackingAccount(owner: service.owner)
+            XCTAssertFalse(hasAccount)
+        }
+        apple.cancel = false
+        await identity.signIn()
+        let active = try await accountRow(service, journal)
+        XCTAssertNil(active.cancelledInitialSignIn)
+        let hasAccount = try await identity.hasTrackingAccount(owner: service.owner)
+        XCTAssertTrue(hasAccount)
+        XCTAssertEqual(service.confirms, 1)
+    }
+
+    func testCancellingAnotherApplePromptDoesNotTreatPreviousIdentityAsLocal() async throws {
+        for previous in ["active", "owner_review", "apple"] {
+            let (service, apple, journal, identity) = setup()
+            service.ownerReview = previous == "owner_review"
+            if previous == "apple" {
+                apple.beforeSignIn = { throw LiteAccountFailure.unavailable }
+            }
+            await identity.signIn()
+            let original = try await accountRow(service, journal)
+            XCTAssertEqual(original.phase, previous)
+            XCTAssertNil(original.cancelledInitialSignIn)
+            apple.beforeSignIn = nil
+            apple.cancel = true
+            await identity.signIn()
+            XCTAssertTrue(identity.message.contains("已取消"))
+            let pending = try await accountRow(service, journal)
+            XCTAssertNil(pending.cancelledInitialSignIn)
+            await assertTrackingBlocked(identity, owner: service.owner)
+            let reopened = LiteAccountIdentityStore(service: service, provider: apple, journal: journal)
+            await assertTrackingBlocked(reopened, owner: service.owner)
+        }
+    }
+
+    func testMissingCancellationWriteDoesNotUnlockInterruptedApplePrompt() async throws {
+        let (service, apple, journal, identity) = setup()
+        await journal.fail(2)
+        apple.cancel = true
+        await identity.signIn()
+        let row = try await accountRow(service, journal)
+        XCTAssertEqual(row.phase, "apple")
+        XCTAssertNil(row.cancelledInitialSignIn)
+        await assertTrackingBlocked(identity, owner: service.owner)
+        let reopened = LiteAccountIdentityStore(service: service, provider: apple, journal: journal)
+        await assertTrackingBlocked(reopened, owner: service.owner)
+    }
+
+    func testInitialCancellationCannotBypassDeletionOrInstallationChange() async throws {
+        let (service, apple, journal, identity) = setup()
+        apple.cancel = true
+        await identity.signIn()
+        let original = service.owner
+        service.owner = "replacement-device"
+        await assertTrackingBlocked(identity, owner: original)
+        service.owner = original
+        _ = try await deletionIntent(service, journal)
+        await assertTrackingBlocked(identity, owner: original)
+        let reopened = LiteAccountIdentityStore(service: service, provider: apple, journal: journal)
+        await assertTrackingBlocked(reopened, owner: original)
+    }
+
+    func testInitialCancellationMarkerIsRestrictedToAnEmptyApplePrompt() async throws {
+        let (service, apple, journal, identity) = setup()
+        apple.cancel = true
+        await identity.signIn()
+        let original = try await accountRow(service, journal)
+        var invalid = original
+        invalid.phase = "ended"
+        XCTAssertThrowsError(try invalid.validate())
+        invalid = original
+        apple.cancel = false
+        let credential = try await apple.signIn(original.challenge)
+        invalid.credential = credential
+        XCTAssertThrowsError(try invalid.validate())
+        invalid = original
+        invalid.session = try await service.confirm(original.challenge, credential: credential)
+        XCTAssertThrowsError(try invalid.validate())
+        await identity.signOut()
+        let ended = try await accountRow(service, journal)
+        XCTAssertEqual(ended.phase, "ended")
+        XCTAssertNil(ended.cancelledInitialSignIn)
+    }
     func testWrongStateNeverReachesServer()async {
         let(s,p,_,m)=setup();p.wrongState=true;await m.signIn();XCTAssertEqual(s.confirms,0)
     }
