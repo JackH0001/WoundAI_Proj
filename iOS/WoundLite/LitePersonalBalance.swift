@@ -136,6 +136,15 @@ struct LitePendingCaptureScope: Equatable {
 }
 
 extension LiteServiceRecord {
+    /// A service wait on this photo should not immediately trigger another automatic read.
+    /// Never interpret a personal quota limit as a service outage.
+    func capacityDeadline(at date: Date) -> Date? {
+        let delay = retryAt - date.timeIntervalSince1970
+        guard (note == "capacity" && next != "none") || (canResubmit && serviceBudget == true),
+              delay > 0, delay <= maximumRetryDelay else { return nil }
+        return Date(timeIntervalSince1970: retryAt)
+    }
+
     /// Only stable photos can display a recent positive allowance. An in-flight job,
     /// a hold or an ambiguous result needs a fresh read, even on a foreground return.
     func permitsRecentAllowance(at date: Date) -> Bool {
@@ -184,6 +193,14 @@ struct LiteMeasureAllowanceView: View {
         let purchases: Int, refresh: Int
     }
     @State private var refresh = 0
+    private var captureWait: Date? {
+        guard let record = measure.serviceResult, record.operation == operation,
+              record.revision == operationRevision else { return nil }
+        return record.capacityDeadline(at: identity.now())
+    }
+    private var refreshDeadline: Date? {
+        [session.balanceRetryDeadline, captureWait].compactMap { $0 }.max()
+    }
     @State private var checked: Query?
     @State private var requestedRefresh = 0
     @State private var reused = false
@@ -209,7 +226,7 @@ struct LiteMeasureAllowanceView: View {
                 }
                 if checked != query {
                     ProgressView(copy.text("正在核對…"))
-                } else if let deadline = session.balanceRetryDeadline {
+                } else if let deadline = refreshDeadline {
                     LiteBalanceRetryNotice(deadline: deadline) { refreshButton }
                 } else if let balance, balance.isFresh(at: Date()) {
                     Text(balance.availabilityMessage(locale: locale))
@@ -245,6 +262,10 @@ struct LiteMeasureAllowanceView: View {
             balance = nil
             checked = nil
             guard request.account != nil, request.account?.generation == identity.generation else { return }
+            if captureWait != nil {
+                checked = request
+                return
+            }
             let record = measure.serviceResult
             let automatic = request.refresh == requestedRefresh && !captureChanged
                 && !measure.serviceUnreadable && !measure.draftNeedsReload

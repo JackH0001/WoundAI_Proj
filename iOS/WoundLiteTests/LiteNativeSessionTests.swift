@@ -178,6 +178,15 @@ private actor SessionWire: LiteAuthenticatedTransport {
                 session?["family_expires_at"] = sessionTime + 30 * 86400
             }
             result = session!
+        case "account/renew":
+            guard renewable, !ended, !closed, let current = session,
+                  let n = current["renewal_generation"] as? Int, body["expected_generation"] as? Int == n,
+                  current["operation"] as? String == operation,
+                  let expiry = current["expires_at"] as? Int else { throw LiteAccountFailure.invalid }
+            session?["renewal_generation"] = n + 1
+            session?["renewed_at"] = expiry
+            session?["expires_at"] = expiry + 900
+            result = session!
         case "account/status":
             if let denial = statusDenial {
                 code = 401
@@ -2475,6 +2484,75 @@ extension LiteNativeSessionTests {
         XCTAssertEqual(done["service/run"], 1)
     }
 
+    func testExpiredReservationWaitsForAnotherTapAfterAccountThrottle() async throws {
+        let path = captureFiles()
+        defer { try? FileManager.default.removeItem(at: path) }
+        let wire = try SessionWire(), journal = SessionJournal()
+        let files = LiteCaptureDraftStore(directory: path)
+        let draft = try await captureFixture(wire, in: files)
+        let session = try runtime(wire, journal, captures: files)
+        await session.identity.signIn()
+        let url = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "lite_service_resubmit", withExtension: "json"))
+        struct Fixture: Decodable { let cancelled: LiteServiceReply }
+        let cancel = try JSONDecoder().decode(Fixture.self, from: Data(contentsOf: url)).cancelled
+        var row = try await session.service.enqueue(captureID: cancel.operation, jpeg: draft.jpeg)
+        let entries = await journal.snapshot()
+        let entry = try XCTUnwrap(entries.first { (try? JSONDecoder().decode(LiteServiceRecord.self, from: $0.value)) == row })
+        row.reply = cancel; row.day = cancel.day; row.requestDigest = cancel.receipt?.request_digest
+        row.accountSHA256 = sessionHash; row.next = "none"; row.note = "reservationExpired"; row.revision += 1
+        try row.validate()
+        try await journal.replace(entry.key, expected: entry.value, with: JSONEncoder().encode(row))
+        await wire.budget("account/status", seconds: 57)
+        let blocked = try await session.service.requestResubmission(cancel.operation)
+        XCTAssertTrue(blocked.canResubmit)
+        XCTAssertNil(blocked.resubmitRequested)
+        XCTAssertEqual(blocked.retryAt, Double(sessionTime + 57))
+        XCTAssertEqual(blocked.reply, cancel)
+        XCTAssertNotNil(blocked.capacityDeadline(at: Date(timeIntervalSince1970: Double(sessionTime))))
+        await wire.budget(nil)
+        let before = await wire.counts()
+        let early = try runtime(wire, journal, time: sessionTime + 56)
+        let first = try await early.service.requestResubmission(cancel.operation)
+        XCTAssertTrue(first == blocked)
+        let due = try runtime(wire, journal, time: sessionTime + 57)
+        let waiting = try await due.service.resume(cancel.operation) { _ in XCTFail("Timer sent photo"); return nil }
+        XCTAssertTrue(waiting == blocked)
+        let after = await wire.counts()
+        XCTAssertEqual(after, before)
+        let intent = try await due.service.requestResubmission(cancel.operation)
+        XCTAssertEqual(intent.next, "resubmit")
+        XCTAssertEqual(intent.resubmitRequested, true)
+        XCTAssertEqual(intent.retryAt, 0)
+        XCTAssertNil(intent.serviceBudget)
+        let counts = await wire.counts()
+        XCTAssertEqual(counts["account/status"], before["account/status", default: 0] + 1)
+        for path in ["service/resubmit", "service/prepare", "service/run", "service/status"] { XCTAssertNil(counts[path]) }
+    }
+
+    func testDailyServiceBudgetSurvivesRestartAndDoesNotReadPhotoInSecondHour() async throws {
+        for path in ["account/status", "service/prepare"] {
+            let api = try SessionWire(), journal = SessionJournal()
+            let original = try await balanceSession(api, journal: journal)
+            let id = await api.capture(), jpeg = await api.image()
+            _ = try await original.service.enqueue(captureID: id, jpeg: jpeg)
+            await api.budget(path, seconds: 7200)
+            let hold = try await original.service.resume(id) { _ in XCTFail(); return nil }
+            XCTAssertEqual(hold.note, "capacity")
+            XCTAssertEqual(hold.retryAt, Double(sessionTime + 7200))
+            let now = Date(timeIntervalSince1970: Double(sessionTime))
+            XCTAssertEqual(hold.capacityDeadline(at: now), now.addingTimeInterval(7200))
+            let before = await api.counts()
+            await api.budget(nil)
+            for time in [1, 3601, 7199] {
+                let restarted = try runtime(api, journal, time: sessionTime + time)
+                let waiting = try await restarted.service.resume(id) { _ in XCTFail("Photo read during wait"); return nil }
+                XCTAssertTrue(waiting == hold)
+            }
+            let after = await api.counts()
+            XCTAssertEqual(after, before)
+        }
+    }
+
     func testExpiredReservationPreservesItsReceiptIfAppVerificationBlocksExplicitResubmission() async throws {
         let path = captureFiles()
         defer { try? FileManager.default.removeItem(at: path) }
@@ -3838,6 +3916,73 @@ extension LiteNativeSessionTests {
             XCTAssertNil(after["service/prepare"])
             XCTAssertNil(after["purchase/context"])
         }
+    }
+
+    func testRecognitionBudgetPreservesPrepareUntilAdmissionWaitEnds() async throws {
+        for path in ["account/status", "account/renew", "service/prepare"] {
+            let api = try SessionWire(), journal = SessionJournal()
+            await api.useRenewableSession()
+            let original = try runtime(api, journal)
+            await original.identity.signIn()
+            let id = await api.capture(), jpeg = await api.image()
+            _ = try await original.service.enqueue(captureID: id, jpeg: jpeg)
+            let start = path == "account/renew" ? sessionTime + 850 : sessionTime
+            let session = try runtime(api, journal, time: start)
+            await api.budget(path, seconds: 57)
+            let blocked = try await session.service.resume(id) { _ in XCTFail("Sent a photo during preflight"); return nil }
+            XCTAssertEqual(blocked.note, "capacity", path)
+            XCTAssertEqual(blocked.next, "prepare", path)
+            XCTAssertEqual(blocked.retryAt, Double(start + 57), path)
+            XCTAssertEqual(blocked.capacityDeadline(at: Date(timeIntervalSince1970: Double(start + 56)))?.timeIntervalSince1970,
+                           blocked.retryAt, path)
+            XCTAssertNil(blocked.capacityDeadline(at: Date(timeIntervalSince1970: blocked.retryAt)), path)
+            var limited = blocked
+            limited.note = "quota"
+            XCTAssertNil(limited.capacityDeadline(at: Date(timeIntervalSince1970: Double(start))), path)
+            let before = await api.counts()
+            XCTAssertEqual(before["service/prepare", default: 0], path == "service/prepare" ? 1 : 0)
+            XCTAssertNil(before["service/run"])
+            await api.budget(nil)
+            let early = try runtime(api, journal, time: start + 56)
+            let waiting = try await early.service.resume(id) { _ in XCTFail("Early photo read"); return nil }
+            XCTAssertTrue(waiting == blocked, path)
+            let during = await api.counts()
+            XCTAssertEqual(during, before, path)
+            let due = try runtime(api, journal, time: start + 57)
+            let done = try await due.service.resume(id) { _ in jpeg }
+            XCTAssertEqual(done.note, "confirmed", path)
+            XCTAssertEqual(done.operation, blocked.operation)
+            let after = await api.counts()
+            XCTAssertEqual(after["service/run"], 1, path)
+        }
+    }
+
+    func testRecognitionBudgetNeverRepreparesAfterAnAmbiguousRun() async throws {
+        let api = try SessionWire(), journal = SessionJournal()
+        let session = try await balanceSession(api, journal: journal)
+        let id = await api.capture(), jpeg = await api.image()
+        _ = try await session.service.enqueue(captureID: id, jpeg: jpeg)
+        await api.loseRun()
+        let lost = try await session.service.resume(id) { _ in jpeg }
+        XCTAssertNotNil(lost.requestDigest)
+        await api.budget("account/status", seconds: 27)
+        let due = try runtime(api, journal, time: sessionTime + 6)
+        let waiting = try await due.service.resume(id, statusOnly: true) { _ in XCTFail(); return nil }
+        XCTAssertEqual(waiting.note, "capacity")
+        XCTAssertEqual(waiting.next, "status")
+        XCTAssertEqual(waiting.retryAt, Double(sessionTime + 33))
+        await api.budget(nil)
+        let early = try runtime(api, journal, time: sessionTime + 32)
+        let stillWaiting = try await early.service.resume(id, statusOnly: true) { _ in XCTFail(); return nil }
+        XCTAssertTrue(stillWaiting == waiting)
+        let retry = try runtime(api, journal, time: sessionTime + 33)
+        let done = try await retry.service.resume(id, statusOnly: true) { _ in XCTFail("Status tried to read photo"); return nil }
+        XCTAssertEqual(done.note, "confirmed")
+        XCTAssertEqual(done.operation, lost.operation)
+        let counts = await api.counts()
+        XCTAssertEqual(counts["service/prepare"], 1)
+        XCTAssertEqual(counts["service/run"], 1)
+        XCTAssertEqual(counts["service/status"], 1)
     }
 
     func testBalanceBudgetAtAdmissionOrBalanceStopsRepeatRequests() async throws {

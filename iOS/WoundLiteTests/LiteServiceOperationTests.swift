@@ -442,8 +442,17 @@ final class LiteServiceOperationTests: XCTestCase {
         return (f, http, memory, service)
     }
 
+    func testGenericChallengeStillBoundsUnexpectedLongWaitAtOneHour() async throws {
+        let (f, http, _, service) = try await signedRecognition()
+        await http.throttleChallenge(header: "7200", body: Data(#"{"error":"busy","retry_after":7200}"#.utf8))
+        let hold = try await service.resume(f.capture_id) { _ in XCTFail(); return nil }
+        XCTAssertNil(hold.serviceBudget)
+        XCTAssertEqual(hold.retryAt, 4600)
+        XCTAssertEqual(hold.note, "capacity")
+    }
+
     func testPrepareChallengeWaitPersistsItsDeadlineBeforeSendingTheOriginalPhoto() async throws {
-        for (header, body, seconds) in [("20", 0, 20), ("", 60, 60), ("20", 33, 33), ("9999999", 10, 3600), ("invalid", 0, 5)] {
+        for (header, body, seconds) in [("20", 0, 20), ("", 60, 60), ("20", 33, 33), ("20", 7200, 7200), ("9999999", 10, 86400), ("invalid", 0, 5)] {
             let (f, http, memory, service) = try await signedRecognition()
             let bytes = try JSONSerialization.data(withJSONObject: ["error": "lite_service_budget", "retry_after": body])
             await http.throttleChallenge(header: header.isEmpty ? nil : header, body: bytes)

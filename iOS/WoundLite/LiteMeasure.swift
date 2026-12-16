@@ -524,7 +524,13 @@ final class LiteMeasureVM: ObservableObject {
                     throw LiteServiceFailure.invalidState
                 }
             } else {
-                if resubmit { _ = try await native.service.requestResubmission(id) }
+                if resubmit {
+                    let intent = try await native.service.requestResubmission(id)
+                    guard intent.resubmitRequested == true else {
+                        if sameCapture() { serviceResult = intent; note = intent.message }
+                        return
+                    }
+                }
                 result = try await native.recognizeSaved(recordID: draft.id, jpeg: draft.jpeg)
             }
             guard sameCapture() else { return }
@@ -1084,7 +1090,6 @@ struct LiteMeasureView: View {
     @State private var confirmServiceReplacement = false
     @State private var manualAfterTargetPicker: LiteContourTargets?
     @State private var discardCaptureID: String?
-    @State private var elapsedQuotaRetryAt: TimeInterval?
     @State private var showCamera = false
     @State private var savingTrace = false
     @State private var woundID = ""
@@ -1426,24 +1431,15 @@ struct LiteMeasureView: View {
                     Button(copy.text("套用已保存的辨識圈選")) { confirmServiceReplacement = true }
                         .disabled(vm.busy)
                 }
-            } else if vm.serviceResult?.canResubmit == true {
-                Button(copy.text("預留已逾時：重新送出")) { Task { await vm.recognizeNative(resubmit: true, fromButton: true) } }
-                    .disabled(vm.busy)
+            } else if let record = vm.serviceResult, record.canResubmit {
+                LiteRecognitionRetryButton(record: record, title: copy.text("預留已逾時：重新送出")) {
+                    Task { await vm.recognizeNative(resubmit: true, fromButton: true) }
+                }.disabled(vm.busy)
             } else if let record = vm.serviceResult, record.next == "status" || record.note == "quota" || record.note == "capacity" {
-                let retryDate = Date(timeIntervalSince1970: record.retryAt)
-                let wait = retryDate.timeIntervalSinceNow
-                let waiting = wait > 0 && wait <= 3600 && elapsedQuotaRetryAt != record.retryAt
-                Button(waiting
-                       ? copy.format("%@ 後可再試", retryDate.formatted(Date.FormatStyle(date: .omitted, time: .standard).locale(locale)))
-                       : copy.text(vm.recognitionButtonTitle)) {
+                LiteRecognitionRetryButton(record: record, title: copy.text(vm.recognitionButtonTitle)) {
                     Task { await vm.recognizeNative(fromButton: true, queryOperation: record.next == "status" ? record.operation : nil) }
-                }.buttonStyle(.borderedProminent).disabled(vm.busy || waiting)
+                }.buttonStyle(.borderedProminent).disabled(vm.busy)
                     .accessibilityIdentifier("lite.capture.personalRecognition")
-                    .task(id: record.retryAt) {
-                        guard waiting else { return }
-                        do { try await Task.sleep(for: .seconds(wait)) } catch { return }
-                        elapsedQuotaRetryAt = record.retryAt
-                    }
             } else if vm.serviceResult?.next != "none" {
                 Button(copy.text(vm.recognitionButtonTitle)) {
                     Task { await vm.recognizeNative(fromButton: true) }

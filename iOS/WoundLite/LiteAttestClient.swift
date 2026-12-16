@@ -41,12 +41,13 @@ enum LiteAttestFailure: Error, Equatable {
 
 /// Personal request limits are independent of the user's daily recognition allowance.
 struct LiteServiceBudgetWait: Error {
+    static let maximumDelay: TimeInterval = 86_400
     let seconds: Int
 
     init?(until deadline: Date, now: Date) {
         let delay = deadline.timeIntervalSince(now)
         guard delay.isFinite, delay > 0 else { return nil }
-        seconds = Int(ceil(min(delay, 86_400)))
+        seconds = Int(ceil(min(delay, Self.maximumDelay)))
     }
 
     init?(response: HTTPURLResponse, data: Data, now: Date = Date()) {
@@ -55,7 +56,7 @@ struct LiteServiceBudgetWait: Error {
               object["error"] as? String == "lite_service_budget" else { return nil }
         let deadline = ResearchCapacityWait.deadline(retryAfter: response.value(forHTTPHeaderField: "Retry-After"),
             serverDate: response.value(forHTTPHeaderField: "Date"), data: data, now: now,
-            minimum: 0, jitter: 0, maximum: 86_400)
+            minimum: 0, jitter: 0, maximum: Self.maximumDelay)
         self.init(until: deadline, now: now)
     }
 }
@@ -67,7 +68,14 @@ actor LiteAttestClient {
     /// sending the corresponding personal recognition request.
     struct RecognitionChallengeWait: Error {
         let notBefore: Date
+        let serviceBudget: Bool
         fileprivate init(_ response: HTTPURLResponse, data: Data, now: Date) {
+            if let budget = LiteServiceBudgetWait(response: response, data: data, now: now) {
+                serviceBudget = true
+                notBefore = now.addingTimeInterval(Double(budget.seconds))
+                return
+            }
+            serviceBudget = false
             let deadline = ResearchCapacityWait.deadline(retryAfter: response.value(forHTTPHeaderField: "Retry-After"),
                 serverDate: response.value(forHTTPHeaderField: "Date"), data: data, now: now, minimum: 0, jitter: 0)
             let delay = deadline.timeIntervalSince(now)

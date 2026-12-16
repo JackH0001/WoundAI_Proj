@@ -19,6 +19,11 @@ enum LiteAppVerificationFailure: Error {
     }
 }
 
+/// An account check or renewal was throttled before sending the recognition request.
+struct LiteRecognitionAdmissionWait: Error {
+    let seconds: Int
+}
+
 /// Account-aware transports return the subject that authorized this exact response.
 protocol LiteAccountBoundServiceTransport: LiteAuthenticatedTransport {
     func verifyRecognitionAccount(_ expected: String, installation: String) async throws
@@ -194,6 +199,12 @@ struct LiteServiceRecord: Codable, Equatable, Sendable {
     enum SuccessQuotaState: String, Codable { case pending, used }
     var successQuotaState: SuccessQuotaState?
     var retryAt: Double = 0
+    /// Older journals and generic capacity replies keep their one-hour guard.
+    var serviceBudget: Bool? = nil
+    var maximumRetryDelay: TimeInterval {
+        serviceBudget == true && (note == "capacity" || canResubmit)
+            ? LiteServiceBudgetWait.maximumDelay : ResearchCapacityWait.maximumDelay
+    }
     var day: Int?
     var requestDigest: String?
     /// Learned only from an admitted prepare response. Existing journals decode as nil.
@@ -426,10 +437,27 @@ actor LiteServiceClient {
         guard !busy else { throw LiteServiceFailure.busy }; busy=true; defer { busy=false }
         var (previous,r)=try await read(id)
         guard r.canResubmit, try await transport.installation() == r.installation else { throw LiteServiceFailure.invalidState }
+        let current = now().timeIntervalSince1970
+        if r.retryAt > current {
+            if r.retryAt > current + r.maximumRetryDelay {
+                r.retryAt = current + r.maximumRetryDelay
+                try await save(&r, previous: &previous)
+            }
+            return r
+        }
         if let expected = r.accountSHA256 {
             guard let verified = transport as? any LiteAccountBoundServiceTransport else { throw LiteServiceFailure.conflict }
-            try await verified.verifyRecognitionAccount(expected, installation: r.installation)
+            do {
+                try await verified.verifyRecognitionAccount(expected, installation: r.installation)
+            } catch let wait as LiteServiceBudgetWait {
+                // Keep the cancelled receipt. A later explicit tap must authorize resubmission.
+                r.serviceBudget = true
+                r.retryAt = now().timeIntervalSince1970 + Double(wait.seconds)
+                try await save(&r, previous: &previous)
+                return r
+            }
         }
+        r.serviceBudget = nil
         r.resubmitRequested=true;r.next="resubmit";r.note="resubmitting";r.retryAt=0
         try await save(&r,previous:&previous);return r
     }
@@ -465,8 +493,10 @@ actor LiteServiceClient {
         if let expectedOperation, r.operation != expectedOperation { throw LiteServiceFailure.conflict }
         guard try await transport.installation() == r.installation else { throw LiteAttestFailure.identityMismatch }
         guard !statusOnly || r.next == "status" else { return r }
-        if r.retryAt > now().timeIntervalSince1970+3600 {
-            r.retryAt=now().timeIntervalSince1970+3600;try await save(&r,previous:&previous)
+        let latestDeadline = now().timeIntervalSince1970 + r.maximumRetryDelay
+        if r.retryAt > latestDeadline {
+            r.retryAt = latestDeadline
+            try await save(&r, previous: &previous)
         }
         guard r.next != "none", r.retryAt <= now().timeIntervalSince1970 else { return r }
         // One explicit resume has a bounded prepare/run or status/prepare/run chain.
@@ -493,6 +523,7 @@ actor LiteServiceClient {
                 request.setValue("application/json",forHTTPHeaderField:"Content-Type")
             }
             // Durable uncertainty marker BEFORE any media/security network work.
+            r.serviceBudget = nil
             r.lastRequestWasOffline = nil
             r.lastRequestFailedAppVerification = nil
             r.next="status";r.note="checking";try await save(&r,previous:&previous)
@@ -509,10 +540,18 @@ actor LiteServiceClient {
                     account = nil
                 }
             }
-            catch let wait as LiteAttestClient.RecognitionChallengeWait {
-                let current = now().timeIntervalSince1970
-                r.retryAt = min(current + ResearchCapacityWait.maximumDelay, max(current, wait.notBefore.timeIntervalSince1970))
+            catch let wait as LiteRecognitionAdmissionWait {
+                r.serviceBudget = true
+                r.retryAt = now().timeIntervalSince1970 + Double(wait.seconds)
                 r.note = "capacity"
+                if action == "prepare", r.requestDigest == nil { r.next = "prepare" }
+                try await save(&r, previous: &previous)
+                return r
+            } catch let wait as LiteAttestClient.RecognitionChallengeWait {
+                let current = now().timeIntervalSince1970
+                r.serviceBudget = wait.serviceBudget ? true : nil
+                r.note = "capacity"
+                r.retryAt = min(current + r.maximumRetryDelay, max(current, wait.notBefore.timeIntervalSince1970))
                 if action == "prepare", r.requestDigest == nil { r.next = "prepare" }
                 try await save(&r, previous: &previous)
                 return r
@@ -560,9 +599,12 @@ actor LiteServiceClient {
                 r.next="prepare";r.note="local";try await save(&r,previous:&previous);continue
             }
             if [401, 403, 429, 503].contains(http.statusCode) || Self.isGatewayFailure(http, body: data) {
-                let wait=Double(http.value(forHTTPHeaderField:"Retry-After") ?? "") ?? 5
-                r.retryAt=now().timeIntervalSince1970+min(3600,max(1,wait.isFinite ? wait : 5))
+                let current = now()
+                let budget = LiteServiceBudgetWait(response: http, data: data, now: current)
+                let wait = budget.map { Double($0.seconds) } ?? Double(http.value(forHTTPHeaderField: "Retry-After") ?? "") ?? 5
+                r.serviceBudget = budget == nil ? nil : true
                 r.note=http.statusCode == 429 ? (error?["error"] as? String == "lite_usage_limit" ? "quota":"capacity") : "unavailable"
+                r.retryAt = current.timeIntervalSince1970 + min(r.maximumRetryDelay, max(1, wait.isFinite ? wait : 5))
                 if LiteAppVerificationFailure.matches(http, body: data) { r.lastRequestFailedAppVerification = true }
                 r.attemptLimitReached = r.note == "quota" && error?["reason"] as? String == "attempt_quota" ? true : nil
                 if r.note == "quota", error?["reason"] as? String == "success_quota",

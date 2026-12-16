@@ -93,17 +93,18 @@ private struct LiteSandboxScopeTransport: LiteAccountBoundServiceTransport {
         return (data, http)
     }
     func verifyRecognitionAccount(_ expected: String, installation owner: String) async throws {
-        guard ordinary, let permit = try await access.authorize(owner: owner, ordinary: true),
+        guard ordinary, let permit = try await access.authorize(owner: owner, ordinary: true, reportBudget: true),
               permit.session.account_sha256 == expected else { throw LiteServiceFailure.conflict }
     }
     func sendRecognition(_ request: URLRequest, installation owner: String, expectedAccount: String?) async throws
         -> (data: Data, http: HTTPURLResponse, accountSHA256: String) {
         guard ordinary else { throw LiteServiceFailure.conflict }
-        let (data, http, permit) = try await sendScoped(request, installation: owner, expectedAccount: expectedAccount)
+        let (data, http, permit) = try await sendScoped(request, installation: owner, expectedAccount: expectedAccount, recognition: true)
         guard let permit else { throw LiteServiceFailure.conflict }
         return (data, http, permit.session.account_sha256)
     }
-    @MainActor private func sendScoped(_ request: URLRequest, installation owner: String, expectedAccount: String?) async throws
+    @MainActor private func sendScoped(_ request: URLRequest, installation owner: String, expectedAccount: String?,
+                                       recognition: Bool = false) async throws
         -> (Data, HTTPURLResponse, LiteSandboxPermit?) {
         guard let url = request.url, request.httpMethod == "POST", paths.contains(url.path),
               url == origin.appendingPathComponent(String(url.path.dropFirst())),
@@ -125,7 +126,14 @@ private struct LiteSandboxScopeTransport: LiteAccountBoundServiceTransport {
                 access.changingBalance -= 1
             }
         }
-        let permit = try await access.authorize(owner: owner, ordinary: ordinary, reportBudget: balanceBinding != nil)
+        let permit: LiteSandboxPermit?
+        do {
+            permit = try await access.authorize(owner: owner, ordinary: ordinary,
+                                                reportBudget: recognition || balanceBinding != nil)
+        } catch let wait as LiteServiceBudgetWait where recognition {
+            // Only admission is known to precede dispatch. Never infer this from a lost response.
+            throw LiteRecognitionAdmissionWait(seconds: wait.seconds)
+        }
         if let binding = balanceBinding {
             guard url.path == LitePersonalBalance.path, permit?.generation == binding.generation,
                   permit?.session.account_sha256 == binding.context.account else { throw LiteAccountFailure.conflict }
@@ -934,7 +942,7 @@ struct LiteSavedServiceView: View {
                 }
                 if let action = LiteNativeSession.SavedRecordAction(displayed: result) {
                     let displayed = result
-                    Button(LiteCaptureCopy(locale: locale).text(action.rawValue)) {
+                    LiteRecognitionRetryButton(record: displayed, title: LiteCaptureCopy(locale: locale).text(action.rawValue)) {
                         guard !busy, let jpeg else { return }; busy = true
                         Task { @MainActor in
                             defer { busy = false }

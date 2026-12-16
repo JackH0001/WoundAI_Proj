@@ -314,7 +314,7 @@ final class LiteAttestClientTests: XCTestCase {
         do {
             _ = try await c.send(request("/api/v1/lite/service/prepare"), installation: owner, requestID: UUID()) { true }
             XCTFail("Expected the existing recognition wait")
-        } catch let error as LiteAttestClient.RecognitionChallengeWait { XCTAssertEqual(error.notBefore.timeIntervalSince1970, 4600) }
+        } catch let error as LiteAttestClient.RecognitionChallengeWait { XCTAssertEqual(error.notBefore.timeIntervalSince1970, 4701) }
         await http.limitNextRequest(to: "/attest/challenge")
         do {
             _ = try await c.send(request("/api/v1/lite/segment"), installation: owner, requestID: UUID()) { true }
