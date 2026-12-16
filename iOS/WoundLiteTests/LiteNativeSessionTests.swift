@@ -2352,6 +2352,47 @@ extension LiteNativeSessionTests {
         XCTAssertEqual(after, before); XCTAssertEqual(apple.calls, 0); XCTAssertEqual(reloaded, draft)
     }
 
+    func testOpeningPendingPhotoWhileSignedOutKeepsTheFirstQueryAvailable() async throws {
+        let path = captureFiles(); defer { try? FileManager.default.removeItem(at: path) }
+        let wire = try SessionWire(), files = LiteCaptureDraftStore(directory: path)
+        let draft = try await captureFixture(wire, in: files)
+        let journal = SessionJournal()
+        let initial = try runtime(wire, journal, captures: files)
+        let id = try LiteNativeSession.captureID(recordID: draft.id)
+        _ = try await initial.service.enqueue(captureID: id, jpeg: draft.jpeg)
+        let original = try await initial.service.resume(id) { _ in XCTFail(); return nil }
+        XCTAssertEqual(original.next, "status")
+        XCTAssertLessThanOrEqual(original.retryAt, Double(sessionTime + 10))
+        let session = try runtime(wire, journal, time: sessionTime + 10, captures: files)
+        let store = LiteStore(fileURL: path.appendingPathComponent("index.json"))
+        let vm = LiteMeasureVM(native: session)
+        await vm.restoreDraft(draft.id, in: store)
+        let snapshot = await journal.snapshot()
+        let note = vm.note
+        for _ in 0..<2 {
+            await vm.resumePendingRecognition()
+            let after = await journal.snapshot()
+            XCTAssertTrue(snapshot == after, "A signed-out poll must not reset the retry deadline")
+            XCTAssertTrue(vm.serviceResult == original)
+            XCTAssertEqual(vm.note, note)
+            XCTAssertFalse(vm.showRecognitionAccount)
+        }
+        await vm.recognizeNative(fromButton: true, queryOperation: original.operation)
+        XCTAssertTrue(vm.showRecognitionAccount)
+        _ = await session.signInFromSettings(returnToCapture: { vm.showRecognitionAccount = false })
+        await vm.recognitionAccountDismissed()
+        await vm.resumePendingRecognition()
+        let beforeTap = await wire.counts()
+        XCTAssertFalse(beforeTap.keys.contains { $0.hasPrefix("service/") })
+        await vm.recognizeNative(fromButton: true, queryOperation: original.operation)
+        let counts = await wire.counts()
+        XCTAssertEqual(counts["service/status"], 1)
+        XCTAssertNil(counts["service/prepare"])
+        XCTAssertNil(counts["service/run"])
+        XCTAssertEqual(vm.serviceResult?.operation, original.operation)
+        XCTAssertEqual(vm.draft?.jpeg, draft.jpeg)
+    }
+
     func testSignInReturnsToTheDisplayedDraftActionWithoutSending() async throws {
         for checkOnly in [false, true] {
             let path = captureFiles(); defer { try? FileManager.default.removeItem(at: path) }

@@ -599,6 +599,15 @@ final class LiteMeasureVM: ObservableObject {
         guard let native, !busy, manualEditor == nil, recognitionAwaitingTap != gen, let result = serviceResult, !serviceUnreadable,
               result.next == "status", result.lastRequestFailedAppVerification != true,
               result.retryAt <= native.identity.now().timeIntervalSince1970 else { return }
+        // An unauthenticated poll would fail locally and keep postponing the user's first query.
+        // Do not touch the receipt or disable the button while reading the local account.
+        let captureGeneration = gen
+        let accountGeneration = native.identity.generation
+        guard !native.registering, !showRecognitionAccount,
+              case .available = await native.identity.readRecognitionAccess(),
+              !Task.isCancelled, native.identity.generation == accountGeneration,
+              !native.registering, !showRecognitionAccount, captureGeneration == gen,
+              recognitionAwaitingTap != gen, serviceResult == result else { return }
         await recognizeNative(queryOperation: result.operation)
     }
 
