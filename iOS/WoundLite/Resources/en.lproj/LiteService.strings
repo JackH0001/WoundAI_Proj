@@ -263,3 +263,7 @@
 "個人服務尚未對這部裝置開放。請等候測試邀請再登入。" = "Personal service is not open to this device yet. Wait for a test invitation before signing in.";
 "這部裝置不支援個人服務所需的驗證。仍可查看手機上的紀錄。" = "This device does not support the verification required for personal service. You can still view records saved on this device.";
 "Apple 裝置驗證暫時無法使用。請稍後再試。" = "Apple device verification is temporarily unavailable. Please try again later.";
+"恢復與管理訂閱" = "Restore and manage subscriptions";
+"設定 → 恢復與管理訂閱" = "Settings → Restore and manage subscriptions";
+"這部裝置沒有可用的後置 LiDAR 相機，無法拍攝新紀錄或開始新訂閱。您仍可恢復或管理既有訂閱。" = "This device has no available rear LiDAR camera. You can’t capture new records or start a new subscription here. You can still restore or manage an existing subscription.";
+"請使用原服務帳號和購買時的 Apple 帳號恢復訂閱。管理或取消續訂可直接前往 Apple。" = "Restore purchases with your original service account and the Apple Account used for the purchase. You can manage or cancel renewal directly with Apple.";

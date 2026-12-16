@@ -121,6 +121,7 @@ struct LiteNativePurchaseView: View {
     @State private var finishedInitialPriceCheck = false
     @State private var ownerPreparationNotice: String?
     @State private var recheckForPurchase: LiteNativeSession.PurchaseAccount?
+    @State private var restoreFailureGeneration: Int?
     @State private var checked: PlanQuery?
     @State private var retry = 0
     private var query: PlanQuery {
@@ -130,7 +131,44 @@ struct LiteNativePurchaseView: View {
     private var busy: Bool { identity.busy || session.preparingAccount || session.registering || store.busy }
     private func copy(_ source: String) -> String { LiteServiceCopy.text(source, locale: locale) }
 
+    static func title(canCapture: Bool, locale: Locale) -> String {
+        LiteServiceCopy.text(canCapture ? "Plus 方案與價格" : "恢復與管理訂閱", locale: locale)
+    }
+    private var canSubscribe: Bool { canCapture && store.supportsNewSubscriptions }
+
     var body: some View {
+        Group {
+            if canSubscribe {
+                subscriptionForm
+            } else {
+                Form {
+                    Section {
+                        Text(copy(LiteNativePurchaseStore.restoreOnlyMessage))
+                            .accessibilityIdentifier("lite.offer.captureRequirement")
+                        Text(copy(LiteNativePurchaseStore.restoreInstructions))
+                            .font(.footnote).foregroundStyle(.secondary)
+                    }
+                    existingSubscription
+                    if let account = session.purchaseObservationAccount {
+                        transactionStatus(for: account)
+                    } else if let activity = store.activity {
+                        ProgressView(copy(activity.progress)).accessibilityIdentifier("lite.offer.transactionProgress")
+                    } else if session.preparingAccount {
+                        ProgressView(copy("正在恢復既有訂閱…")).accessibilityIdentifier("lite.offer.transactionProgress")
+                    } else if let hint = store.restoreSignInHint {
+                        Text(copy(hint)).accessibilityIdentifier("lite.offer.restoreSignInAgain")
+                    } else if restoreFailureGeneration == identity.generation {
+                        Text(session.presentationPurchasePreparation(locale: locale))
+                            .accessibilityIdentifier("lite.offer.preparationStatus")
+                    }
+                }
+                .navigationBarTitleDisplayMode(.inline)
+            }
+        }
+        .navigationTitle(Self.title(canCapture: canSubscribe, locale: locale))
+    }
+
+    private var subscriptionForm: some View {
         Form {
             Section(copy("每月自動續訂")) {
                 Text(copy("Plus 每天共 10 次辨識，可同時追蹤 5 處傷口。"))
@@ -148,9 +186,7 @@ struct LiteNativePurchaseView: View {
                     Button(copy("重新讀取 Apple 商品")) { Task { await store.loadOffer() } }
                         .disabled(busy).accessibilityIdentifier("lite.offer.reloadPrice")
                 }
-                Text(copy(canCapture
-                    ? "拍攝新的傷口紀錄需使用配備後置 LiDAR 的 iPhone 或 iPad。請先在量測頁確認這部裝置可拍攝，再決定是否訂閱。"
-                    : "此裝置沒有可用的後置 LiDAR 相機。訂閱 Plus 後仍無法在這部裝置拍攝新紀錄。您仍可恢復或管理既有訂閱。"))
+                Text(copy("拍攝新的傷口紀錄需使用配備後置 LiDAR 的 iPhone 或 iPad。請先在量測頁確認這部裝置可拍攝，再決定是否訂閱。"))
                     .font(.footnote).accessibilityIdentifier("lite.offer.captureRequirement")
 
                 if let account = session.purchaseObservationAccount {
@@ -167,17 +203,7 @@ struct LiteNativePurchaseView: View {
                             currentPlan(for: account, at: clock.date)
                         }
                     }
-                    if let progress = store.activity?.progress {
-                        ProgressView(copy(progress)).accessibilityIdentifier("lite.offer.transactionProgress")
-                    } else if !session.preparingAccount, let end = store.budgetDeadline(for: account) {
-                        TimelineView(.explicit([Date(), end])) { clock in
-                            if let message = store.presentedMessage(for: account, at: clock.date, locale: locale) {
-                                Text(message).font(.footnote).accessibilityIdentifier("nativePurchaseStatus")
-                            }
-                        }
-                    } else if !session.preparingAccount, let message = store.presentedMessage(for: account, at: Date(), locale: locale) {
-                        Text(message).font(.footnote).accessibilityIdentifier("nativePurchaseStatus")
-                    }
+                    transactionStatus(for: account)
                 } else {
                     if LiteNativeBuild.showsOwnerReview && session.registration == .required {
                         Text(copy("本人內測首次登記：請將這部裝置的登記識別碼私下傳到自己的 Mac。收到登記時段通知後，再按 Apple 登入。"))
@@ -220,20 +246,7 @@ struct LiteNativePurchaseView: View {
                     }
                 }
             }
-            Section(copy("既有訂閱")) {
-                let resumePending = session.registration == .pending
-                let account = session.purchaseObservationAccount
-                Button(copy(resumePending ? "續接裝置登記並恢復購買" : "恢復購買")) {
-                    Task {
-                        if let account { await session.restorePurchases(for: account) }
-                        else { await session.prepareForPurchase(resumePending ? .resumeRegistrationAndRestore : .restore) }
-                    }
-                }.disabled(busy).accessibilityIdentifier("lite.offer.restore")
-                if let account {
-                    Button(copy("核對未完成購買")) { Task { await store.reconcile(for: account) } }.disabled(busy)
-                }
-                LiteAppleSubscriptionLink()
-            }
+            existingSubscription
             DisclosureGroup(copy("方案內容")) {
                 Text(copy("免費方案每日可成功辨識 2 次。Plus 每日共 10 次，包含當日已使用的次數。")).accessibilityIdentifier("lite.offer.quota")
                 Text(copy("免費可同時追蹤 1 處傷口，Plus 每帳戶最多 5 處。每日辨識次數由各處傷口合計。結束追蹤可換另一處，舊時間軸仍可查看及匯出 PDF。"))
@@ -243,7 +256,6 @@ struct LiteNativePurchaseView: View {
             Section(copy("訂閱管理與條款")) { LitePrivacyLink(); LiteTermsLink() }
             LiteNativeSponsorSection(session: session)
         }
-        .navigationTitle(copy("Plus 方案與價格"))
         .task {
             await store.loadOffer()
             if !Task.isCancelled { finishedInitialPriceCheck = true }
@@ -265,6 +277,44 @@ struct LiteNativePurchaseView: View {
         }
     }
 
+    private var existingSubscription: some View {
+        Section(copy("既有訂閱")) {
+            let resumePending = session.registration == .pending
+            let account = session.purchaseObservationAccount
+            Button(copy(resumePending ? "續接裝置登記並恢復購買" : "恢復購買")) {
+                restoreFailureGeneration = nil
+                Task {
+                    if let account { await session.restorePurchases(for: account) }
+                    else {
+                        await session.prepareForPurchase(resumePending ? .resumeRegistrationAndRestore : .restore)
+                        let generation = identity.generation
+                        if !canSubscribe, await session.accountForRestoreFeedback() == nil, generation == identity.generation {
+                            restoreFailureGeneration = generation
+                        }
+                    }
+                }
+            }.disabled(busy).accessibilityIdentifier("lite.offer.restore")
+            if canSubscribe, let account {
+                Button(copy("核對未完成購買")) { Task { await store.reconcile(for: account) } }.disabled(busy)
+            }
+            LiteAppleSubscriptionLink()
+        }
+    }
+
+    @ViewBuilder private func transactionStatus(for account: LiteNativeSession.PurchaseAccount) -> some View {
+        if let progress = store.activity?.progress {
+            ProgressView(copy(progress)).accessibilityIdentifier("lite.offer.transactionProgress")
+        } else if !session.preparingAccount, let end = store.budgetDeadline(for: account) {
+            TimelineView(.explicit([Date(), end])) { clock in
+                if let message = store.presentedMessage(for: account, at: clock.date, locale: locale) {
+                    Text(message).font(.footnote).accessibilityIdentifier("nativePurchaseStatus")
+                }
+            }
+        } else if !session.preparingAccount, let message = store.presentedMessage(for: account, at: Date(), locale: locale) {
+            Text(message).font(.footnote).accessibilityIdentifier("nativePurchaseStatus")
+        }
+    }
+
     @ViewBuilder private func currentPlan(for account: LiteNativeSession.PurchaseAccount, at date: Date) -> some View {
         switch checked == query ? plan : .checking {
         case .available(let balance) where balance.isFresh(at: date):
@@ -273,7 +323,7 @@ struct LiteNativePurchaseView: View {
                 .accessibilityIdentifier("lite.offer.currentPlan")
             if waiting { Text(copy("服務上次確認的方案：免費")) }
             Text(balance.availabilityMessage(locale: locale))
-            if balance.limit == 2, !waiting, let offer = store.offer {
+            if canSubscribe, balance.limit == 2, !waiting, let offer = store.offer {
                 Button(LiteServiceCopy.format("以 %@／月訂閱", locale: locale, offer.displayPrice)) {
                     Task { @MainActor in
                         // A tap may arrive after the last screen update.
@@ -283,7 +333,7 @@ struct LiteNativePurchaseView: View {
                             recheckForPurchase = account
                             if checked == query { retry += 1 }
                         }, purchase: {
-                            guard query.account == account else { return }
+                            guard canSubscribe, query.account == account else { return }
                             recheckForPurchase = nil
                             await store.purchase(accepting: offer, for: account)
                         })

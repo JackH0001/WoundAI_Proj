@@ -83,6 +83,9 @@ struct LiteRevisionPresentation: Equatable {
 
     static func make(record: LiteRecord, syncing: Bool, consent: Bool,
                      withdrawalBlocked: Bool, retiredResearch: Bool = false, now: Date = Date()) -> Self {
+        if record.isOutlineOnly {
+            return Self(phase: .localOnly, title: "本機紀錄已保存", detail: "本機照片、深度與修改已保留。")
+        }
         guard let sync = record.cloudSync else {
             if let job = record.researchCapture {
                 if withdrawalBlocked || !consent || retiredResearch {
@@ -148,7 +151,8 @@ extension LiteRecord {
     }
 
     func revisionJSON(width: Int, height: Int) throws -> String? {
-        guard (manuallyConfirmed == true || (manuallyConfirmed == false && source == "cloud")),
+        guard !isOutlineOnly, let surfaceCm2, let projectedCm2,
+              (manuallyConfirmed == true || (manuallyConfirmed == false && source == "cloud")),
               let raw = polysJson?.data(using: .utf8),
               let polygons = try? JSONDecoder().decode([[[Int]]].self, from: raw),
               !polygons.isEmpty else { return nil }
@@ -192,7 +196,7 @@ extension LiteStore {
         guard !needsReload else { return [] }
         let now = revisionNow
         return records.compactMap { record in
-            guard record.cloudSync?.pending != nil,
+            guard !record.isOutlineOnly, record.cloudSync?.pending != nil,
                   let due = record.cloudSync?.automaticRetryAt, due <= now else { return nil }
             return record.id
         }
@@ -225,7 +229,7 @@ extension LiteStore {
         // A previous pending revision must be acknowledged before we enqueue a newer edit.
         while true {
             guard !needsReload, consent(), var record = records.first(where: { $0.id == recordID }),
-                  var sync = record.cloudSync, (identity == nil || identity?() == sync.binding.anonID) else { return }
+                  !record.isOutlineOnly, var sync = record.cloudSync, (identity == nil || identity?() == sync.binding.anonID) else { return }
             // Old queued revisions retain their bytes and numbers for audit;
             // renewed consent must never enqueue/send them in a new epoch.
             guard bindingAllowed(sync.binding) else { return }

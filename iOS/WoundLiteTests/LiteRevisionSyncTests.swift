@@ -4,6 +4,28 @@ import SwiftUI
 
 final class LiteRevisionSyncTests: XCTestCase {
     @MainActor
+    func testOutlineOnlyRecordNeverRetriesAnUnexpectedQueuedRevision() async throws {
+        let (store, dir) = try setup(); defer { try? FileManager.default.removeItem(at: dir) }
+        var row = store.records[0]
+        let pending = LitePendingRevision(revision: 1, payloadJSON: try XCTUnwrap(row.revisionJSON()))
+        row.cloudSync?.pending = pending
+        row.cloudSync?.automaticRetryAt = Date().addingTimeInterval(-5)
+        row.surfaceCm2 = nil; row.projectedCm2 = nil
+        row.quality = LiteRecord.outlineOnlyQuality
+        XCTAssertTrue(store.update(row))
+        let reopened = LiteStore(fileURL: dir.appendingPathComponent("records.json"))
+        XCTAssertTrue(reopened.duePendingRevisionIDs.isEmpty)
+        XCTAssertNil(try reopened.records[0].revisionJSON())
+        await reopened.syncRevision(recordID: row.id, consent: { true }, bindingAllowed: { _ in true },
+                                    send: { _,_ in XCTFail("No auto- or manual retry") })
+        XCTAssertEqual(reopened.records[0].cloudSync?.pending, pending)
+        let status = LiteRevisionPresentation.make(record: reopened.records[0], syncing: false,
+                                                   consent: true, withdrawalBlocked: false)
+        XCTAssertEqual(status.phase, .localOnly)
+        XCTAssertNil(status.retryTitle)
+    }
+
+    @MainActor
     func testLegacyExcessiveRevisionWaitIsBoundedOnLoad() throws {
         let (store, dir) = try setup(); defer { try? FileManager.default.removeItem(at: dir) }
         var r = store.records[0]
@@ -472,7 +494,7 @@ final class LiteRevisionSyncTests: XCTestCase {
         await store.syncRevision(recordID: "record", consent: { true }, identity: { "installation" }) { _, p in
             revisions.append(p.revision)
             if p.revision < 4 {
-                var r = store.records[0]; r.surfaceCm2 += 1; XCTAssertTrue(store.update(r))
+                var r = store.records[0]; r.surfaceCm2 = try XCTUnwrap(r.surfaceCm2) + 1; XCTAssertTrue(store.update(r))
             }
         }
         XCTAssertEqual(revisions, [1, 2, 3, 4])

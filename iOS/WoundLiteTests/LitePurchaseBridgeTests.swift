@@ -67,6 +67,7 @@ private actor PurchaseJournal:LiteServiceJournal {
     }
 }
 @MainActor private final class PurchaseProvider:LitePurchaseProvider {
+    var supportsNewSubscriptions = true
     var outcome=LitePurchaseOutcome.completed(event()),pending=[LitePurchaseEvent](),restored=[LitePurchaseEvent]()
     var purchases=0,finishes=0,restoreCalls=0,requestedToken:UUID?,failFinish=false
     var beforePurchase:(()async throws->Void)?,beforeFinish:(()async throws->Void)?
@@ -481,6 +482,84 @@ private actor PurchaseJournal:LiteServiceJournal {
             XCTAssertEqual(service.calls, 1)
         }
     }
+
+    func testRestoreOnlyDeviceRefusesNewPurchasesBeforeAndAfterSignInButCanRestore() async {
+        let (service, provider, journal, store) = setup()
+        provider.supportsNewSubscriptions = false
+        let account = LiteNativeSession.PurchaseAccount(generation: service.generation, token: service.token)
+        await store.loadOffer()
+        XCTAssertNil(store.offer)
+        await store.purchase(accepting: nativeTestOffer)
+        await store.purchase(accepting: nativeTestOffer, for: account)
+        XCTAssertEqual(store.message(for: account), LiteNativePurchaseStore.restoreOnlyMessage)
+        XCTAssertEqual(provider.lookups + provider.knownReads + provider.purchases, 0)
+        XCTAssertEqual(service.contexts + service.calls, 0)
+        let rows = await journal.values()
+        XCTAssertTrue(rows.isEmpty)
+        provider.restored = [event()]
+        await store.restore(for: account)
+        XCTAssertEqual(provider.restoreCalls, 1)
+        XCTAssertEqual(provider.finishes, 1)
+        XCTAssertEqual(service.calls, 1)
+        XCTAssertEqual(provider.purchases, 0)
+        XCTAssertEqual(store.confirmedUpdates, 1)
+    }
+
+    func testRestoreOnlyDeviceRejectsStaleQuoteAndRechecksBeforePayment() async {
+        for changeDuringPayment in [false, true] {
+            let (service, provider, _, store) = setup()
+            await store.loadOffer()
+            XCTAssertEqual(store.offer, nativeTestOffer)
+            if changeDuringPayment {
+                provider.beforePurchase = { [weak provider] in provider?.supportsNewSubscriptions = false }
+            } else {
+                provider.supportsNewSubscriptions = false
+            }
+            await store.purchase(accepting: nativeTestOffer)
+            XCTAssertEqual(store.message, LiteNativePurchaseStore.restoreOnlyMessage)
+            XCTAssertNil(store.offer)
+            XCTAssertEqual(provider.purchases + service.calls, 0)
+            XCTAssertEqual(service.contexts, changeDuringPayment ? 1 : 0)
+        }
+    }
+
+    func testSubscriptionGuideAndDestinationMatchCaptureCapabilityInBothLanguages() throws {
+        for language in ["zh-Hant", "en"] {
+            let locale = Locale(identifier: language)
+            let restricted = LiteHelpTopic.topics(personal: true, locale: locale, canCapture: false)
+            let full = LiteHelpTopic.topics(personal: true, locale: locale, canCapture: true)
+            let topic = try XCTUnwrap(LiteHelpTopic.matches("restore purchases", in: restricted).first)
+            XCTAssertEqual(topic.id, "subscription")
+            let title = LiteNativePurchaseView.title(canCapture: false, locale: locale)
+            XCTAssertEqual(title, language == "en" ? "Restore and manage subscriptions" : "恢復與管理訂閱")
+            XCTAssertEqual(topic.title, title)
+            XCTAssertTrue(topic.path.hasSuffix(title))
+            XCTAssertTrue(topic.steps.contains(language == "en" ? "can’t capture new records or start a new subscription" : "無法拍攝新紀錄或開始新訂閱"))
+            let normal = try XCTUnwrap(full.first { $0.id == "subscription" })
+            XCTAssertTrue(normal.path.hasSuffix(LiteNativePurchaseView.title(canCapture: true, locale: locale)))
+            XCTAssertNotEqual(topic.steps, normal.steps)
+            XCTAssertEqual(restricted.map(\.id), full.map(\.id))
+        }
+    }
+
+    #if targetEnvironment(simulator)
+    func testRealStoreKitAdapterRefusesUnsupportedCameraBeforeStoreKitRequests() async throws {
+        for environment: LiteNativePurchaseEnvironment in [.sandbox, .production] {
+            let provider = LiteStoreKitPurchaseProvider(serviceEnvironment: environment)
+            XCTAssertFalse(provider.supportsNewSubscriptions)
+            do {
+                _ = try await provider.monthlyOffer()
+                XCTFail("A device without LiDAR requested a monthly offer")
+            } catch LitePurchaseFailure.captureUnavailable {}
+            do {
+                _ = try await provider.purchase(offer: nativeTestOffer, token: UUID()) {
+                    XCTFail("The payment path was reached")
+                }
+                XCTFail("A new purchase was allowed")
+            } catch LitePurchaseFailure.captureUnavailable {}
+        }
+    }
+    #endif
 
     func testMissingPriceBlocksNewPurchaseButExplicitRestoreStillWorks() async {
         let (service, provider, _, store) = setup()
@@ -1196,7 +1275,8 @@ import StoreKitTest
         XCTAssertEqual(distribution.environment, .xcode)
         XCTAssertEqual(distribution.bundleID, Bundle.main.bundleIdentifier)
         let service = PurchaseService(), journal = PurchaseJournal()
-        let store = LiteNativePurchaseStore(service: service, provider: LiteStoreKitPurchaseProvider(),
+        // Exercise the separate distribution check with simulated capture support.
+        let store = LiteNativePurchaseStore(service: service, provider: LiteStoreKitPurchaseProvider(xcodeTest: false),
             journal: journal, accountGeneration: { service.generation },
             now: { Date(timeIntervalSince1970: Double(service.issuedAt)) })
         store.startObserving(accountToken: purchaseToken)

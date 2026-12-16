@@ -91,6 +91,7 @@ enum LiteTimelinePDF {
     // Keep only eligibility for the first-page chart. Full resolution photos are loaded one at a time.
     var eligible: [String: LiteAreaSeries] = [:]
     for record in selection.rows where record.areaSeries != nil {
+      try Task.checkCancellation()
       autoreleasepool {
         eligible[record.id] = LitePDFReport.areaSeries(record, polygons:
           LitePDFReport.polygons(record, image: image(record)))
@@ -137,6 +138,7 @@ enum LiteTimelinePDF {
       var sourceChanged = false
       try renderer.writePDF(to: output) { context in
         for (number, range) in ranges.enumerated() {
+          guard !Task.isCancelled else { return }
           context.beginPage()
           emittedPage = number + 1
           UIColor.white.setFill()
@@ -166,8 +168,8 @@ enum LiteTimelinePDF {
               let entries = selection.rows.prefix(8)
               for (index, record) in entries.enumerated() {
                 let y = CGFloat(430 + index * 31)
-                let area = eligible[record.id].map { basis in
-                  (basis == .legacy ? copy.text("舊版 ") : "") + String(format:"%.2f cm²",record.surfaceCm2)
+                let area = eligible[record.id].flatMap { basis in
+                  record.surfaceCm2.map { (basis == .legacy ? copy.text("舊版 ") : "") + String(format:"%.2f cm²",$0) }
                 } ?? copy.text("未提供面積")
                 text(selection.displayDate(record.dateISO),CGRect(x:36,y:y,width:198,height:20),size:13)
                 text(area,CGRect(x:255,y:y,width:215,height:20),size:13)
@@ -266,6 +268,7 @@ enum LiteTimelinePDF {
         let noteAttrs: [NSAttributedString.Key: Any] = [.font: UIFont.systemFont(ofSize: 12),
           .foregroundColor: ink, .paragraphStyle: noteStyle]
         for (index, note) in overflow.enumerated() {
+          guard !Task.isCancelled else { return }
           let value = copy.format("備註 %@（第 %@ 頁）", String(index+1), String(note.page)) + "\n" + note.value
           let height = ceil((value as NSString).boundingRect(with: CGSize(width: 523, height: 10000),
             options: [.usesLineFragmentOrigin, .usesFontLeading], attributes: noteAttrs, context: nil).height)
@@ -281,6 +284,7 @@ enum LiteTimelinePDF {
           noteY += height + 18
         }
       }
+      try Task.checkCancellation() // LitePDFShare removes any partial PDF on failure.
       if sourceChanged { throw LiteTimelineError.invalidSelection }
     }
   }
@@ -365,80 +369,169 @@ extension LiteTimelinePDF {
   }
 }
 
+/// The summary and renderer use the same immutable set of rows and photo option.
+struct LiteTimelineExportRequest {
+  static let defaultPhotos = true
+  let selection: LiteTimelineSelection
+  let photos: Bool
+
+  var shareTitle: String {
+    selection.copy.format(photos ? "分享 %@ 筆 PDF・含照片" : "分享 %@ 筆 PDF・不含照片", String(selection.rows.count))
+  }
+
+  var summary: String {
+    let copy = selection.copy
+    return copy.format("%@     ·     共 %@ 筆", selection.period, String(selection.rows.count))
+      + "\n" + copy.text(photos ? "附上可讀取的照片與圈選" : "不附照片與圈選")
+  }
+
+  func matches(_ current: LiteTimelineSelection?, photos: Bool) -> Bool {
+    guard let current, photos == self.photos, current.group == selection.group,
+          current.locale == selection.locale, current.period == selection.period,
+          current.missingDates == selection.missingDates else { return false }
+    // Also reject a changed photo, revision or location when the count is unchanged.
+    return selection.rows.elementsEqual(current.rows) { a, b in
+      a.id == b.id && a.dateISO == b.dateISO && a.imageName == b.imageName
+        && a.depthName == b.depthName && a.polysJson == b.polysJson
+        && a.woundName == b.woundName && a.woundLocation == b.woundLocation
+        && a.surfaceCm2 == b.surfaceCm2 && a.projectedCm2 == b.projectedCm2
+        && a.tiltDeg == b.tiltDeg && a.quality == b.quality && a.source == b.source
+        && a.manuallyConfirmed == b.manuallyConfirmed && a.contourOrigin == b.contourOrigin
+        && a.measurementContext == b.measurementContext && a.cloudSync?.binding == b.cloudSync?.binding
+    }
+  }
+
+  func render() throws -> LitePDFShare {
+    let images = LocalImageStore()
+    return try LiteTimelinePDF.export(selection, photos: photos) { record in
+      images.rawBytes(record.imageName).flatMap { UIImage(data: $0) }
+    }
+  }
+}
+
+/// Keep options locked until the renderer stops or the share sheet has dismissed.
+/// Cancellation never affects saved images, the index or an unrelated share.
+@MainActor
+final class LiteTimelineExportFlow: ObservableObject {
+  @Published private(set) var active: LiteTimelineExportRequest?
+  @Published private(set) var problem: String?
+  @Published var share: LitePDFShare?
+  private var file: LitePDFShare?
+  private var worker: Task<LitePDFShare, Error>?
+  private var cancelled = false
+  var locked: Bool { active != nil }
+  var creating: Bool { locked && file == nil }
+
+  @discardableResult
+  func begin(_ request: LiteTimelineExportRequest,
+             stillCurrent: @escaping @MainActor () -> Bool,
+             render: @escaping @Sendable (LiteTimelineExportRequest) throws -> LitePDFShare = { try $0.render() }
+  ) -> Task<Void, Never>? {
+    guard !locked, !request.selection.rows.isEmpty else { return nil }
+    active = request
+    cancelled = false
+    problem = nil
+    let task = Task.detached(priority: .userInitiated) { try render(request) }
+    worker = task
+    return Task { @MainActor in
+      defer {
+        worker = nil
+        if file == nil { active = nil }
+      }
+      do {
+        let item = try await task.value
+        guard !cancelled, !task.isCancelled, !Task.isCancelled else { item.remove(); return }
+        guard stillCurrent() else {
+          item.remove()
+          problem = "報告內容已變更，請重新確認後再產生 PDF。"
+          return
+        }
+        file = item
+        share = item
+      } catch {
+        if !task.isCancelled && !Task.isCancelled {
+          problem = "時間軸 PDF 暫時無法產生。原紀錄已保留，請稍後重試。"
+        }
+      }
+    }
+  }
+
+  func cancel() {
+    guard let worker else { return }
+    cancelled = true
+    worker.cancel()
+  }
+
+  func finishSharing() {
+    guard let file else { return }
+    file.remove()
+    self.file = nil
+    share = nil
+    active = nil
+  }
+}
+
 struct LiteTimelineExportView: View {
   let group: LiteWoundGroup
   @ObservedObject var store: LiteStore
   @Environment(\.dismiss) private var dismiss
   @Environment(\.locale) private var locale
+  @Environment(\.scenePhase) private var scenePhase
   private var copy: LiteReportCopy { LiteReportCopy(locale: locale) }
   @State private var entire = true
-  @State private var photos = true
+  @State private var photos = LiteTimelineExportRequest.defaultPhotos
   @State private var start = Calendar.current.date(byAdding: .month, value: -1, to: .now) ?? .now
   @State private var end = Date()
-  @State private var busy = false
-  @State private var problem: String?
-  @State private var share: LitePDFShare?
-  @State private var file: LitePDFShare?
+  @StateObject private var flow = LiteTimelineExportFlow()
 
   private var selection: LiteTimelineSelection? {
     try? LiteTimelineSelection(
       group: group, records: store.records, first: entire ? nil : start, last: entire ? nil : end, locale: locale)
   }
   var body: some View {
+    let request = flow.active ?? selection.map { LiteTimelineExportRequest(selection: $0, photos: photos) }
     NavigationStack {
       Form {
         Section(copy.text("傷口")) { Text(copy.group(group)) }
         Section(copy.text("報告範圍")) {
-          Toggle(copy.text("全部日期"), isOn: $entire)
-          if !entire {
-            DatePicker(copy.text("起日"), selection: $start, displayedComponents: .date)
-            DatePicker(copy.text("迄日"), selection: $end, displayedComponents: .date)
-          }
-          Toggle(copy.text("附上照片與圈選"), isOn: $photos)
-          if let selection {
-            Text(copy.format("依時間由舊到新，共 %@ 筆。", String(selection.rows.count))).font(.footnote)
+          Group {
+            Toggle(copy.text("全部日期"), isOn: $entire)
+            if !entire {
+              DatePicker(copy.text("起日"), selection: $start, displayedComponents: .date)
+              DatePicker(copy.text("迄日"), selection: $end, displayedComponents: .date)
+            }
+            Toggle(copy.text("附上照片與圈選"), isOn: $photos)
+          }.disabled(flow.locked)
+          if let request {
+            Text(request.summary).font(.subheadline.weight(.medium))
+              .accessibilityIdentifier("lite.timeline.summary")
           } else {
             Text(copy.text("請核對日期範圍與傷口分組。無法核對時仍可查看個別紀錄。")).font(.footnote)
           }
         }
-        Button(busy ? copy.text("正在產生 PDF…") : copy.text("產生並分享 PDF")) { export() }
-          .disabled(busy || selection?.rows.isEmpty != false || store.needsReload)
+        Button(flow.creating ? copy.text("正在產生 PDF…") : (request?.shareTitle ?? copy.text("產生並分享 PDF"))) {
+          guard let request, !store.needsReload, scenePhase == .active else { return }
+          flow.begin(request, stillCurrent: {
+            scenePhase == .active && store.confirmCaptureIndex()
+              && request.matches(selection, photos: photos)
+          })
+        }
+        .accessibilityIdentifier("lite.timeline.share")
+        .disabled(flow.locked || request?.selection.rows.isEmpty != false || store.needsReload)
+        if flow.creating {
+          Button(copy.text("取消製作"), role: .cancel) { flow.cancel() }
+        }
         Text(copy.text("在本機產生，只包含此傷口。分享前請確認接收對象。")).font(.footnote)
-        if let problem { Text(copy.text(problem)).foregroundStyle(.orange) }
+        if let problem = flow.problem { Text(copy.text(problem)).foregroundStyle(.orange) }
       }
       .navigationTitle(copy.text("匯出時間軸"))
-      .toolbar { Button(copy.text("關閉")) { dismiss() }.disabled(busy) }
-      .interactiveDismissDisabled(busy)
-      .sheet(
-        item: $share,
-        onDismiss: {
-          file?.remove()
-          file = nil
-        }
-      ) { item in
-        LitePDFShareSheet(item: item) { share = nil }
+      .toolbar { Button(copy.text("關閉")) { dismiss() }.disabled(flow.locked) }
+      .interactiveDismissDisabled(flow.locked)
+      .onChange(of: scenePhase) { _, phase in if phase != .active { flow.cancel() } }
+      .onDisappear { flow.cancel() }
+      .sheet(item: $flow.share, onDismiss: { flow.finishSharing() }) { item in
+        LitePDFShareSheet(item: item) { flow.share = nil }
       }
-    }
-  }
-  private func export() {
-    guard let selection, !selection.rows.isEmpty, !busy else { return }
-    busy = true
-    problem = nil
-    let include = photos
-    Task { @MainActor in
-      defer { busy = false }
-      do {
-        let item = try await Task.detached(priority: .userInitiated) {
-          let images = LocalImageStore()
-          return try LiteTimelinePDF.export(
-            selection, photos: include,
-            image: { record in
-              images.rawBytes(record.imageName).flatMap { UIImage(data: $0) }
-            })
-        }.value
-        file = item
-        share = item
-      } catch { problem = "時間軸 PDF 暫時無法產生。原紀錄已保留，請稍後重試。" }
     }
   }
 }

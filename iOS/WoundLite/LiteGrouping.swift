@@ -70,7 +70,7 @@ enum LiteGrouping {
         guard let id = record.woundID, !id.isEmpty,
               let series = record.areaSeries,
               let date = LiteRecord.captureDate(record.dateISO),
-              record.surfaceCm2.isFinite, record.surfaceCm2 >= 0 else { return nil }
+              let area = record.surfaceCm2, area.isFinite, area >= 0 else { return nil }
         let rows = records.filter { $0.woundID == id }
         guard canCombine(rows, account: record.woundAccount) else { return nil }
         let dated = datedRecords(rows)
@@ -81,9 +81,9 @@ enum LiteGrouping {
         guard candidates.count == 1, let earlier = candidates.first?.record,
               let basis = record.contourOrigin, basis.supportsComparison,
               earlier.contourOrigin == basis else { return nil }
-        let previous = earlier.surfaceCm2
-        guard previous.isFinite, previous > 0 else { return nil }
-        return (record.surfaceCm2 - previous) / previous * 100
+        guard !dated.contains(where: { $0.date > baselineDate && $0.date < date && $0.record.isOutlineOnly }),
+              let previous = earlier.surfaceCm2, previous.isFinite, previous > 0 else { return nil }
+        return (area - previous) / previous * 100
     }
 }
 
@@ -137,7 +137,7 @@ enum LiteWoundTrend {
         var group: String?
         var previous: LiteContourOrigin?
         return ordered.compactMap { record, date in
-            guard record.areaSeries == chosen, include(record) else {
+            guard record.areaSeries == chosen, let area = record.surfaceCm2, include(record) else {
                 group = nil; previous = nil
                 return nil
             }
@@ -149,7 +149,7 @@ enum LiteWoundTrend {
                 group = record.id
             }
             previous = basis
-            return Point(id: record.id, date: date, area: record.surfaceCm2, lineGroup: group,
+            return Point(id: record.id, date: date, area: area, lineGroup: group,
                          sharesCaptureTime: sharesCaptureTime)
         }
     }

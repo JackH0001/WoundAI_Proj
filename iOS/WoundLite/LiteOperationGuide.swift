@@ -11,7 +11,7 @@ struct LiteHelpTopic: Identifiable {
     let steps: String
     let terms: [String]
 
-    static func topics(personal: Bool, locale: Locale = .current) -> [Self] {
+    static func topics(personal: Bool, locale: Locale = .current, canCapture: Bool = true) -> [Self] {
         var topics: [Self] = [
             .init(id: "camera", title: "第一次如何拍攝？", path: personal ? "量測 → 拍攝測試目標" : "量測 → 拍攝傷口",
                   steps: "使用有 LiDAR 的後相機，把一處目標放在中央，約 25–40 公分、盡量正對。等對焦框變綠再拍。這次外測請使用紙上圖形或模擬模型。", terms: ["拍照", "拍攝", "相機", "對焦", "距離", "相機黑", "取景", "鏡頭", "模糊", "糊糊", "camera", "photo", "photos"]),
@@ -25,8 +25,8 @@ struct LiteHelpTopic: Identifiable {
                   steps: "選擇全部日期或指定期間，決定是否附上照片與圈選，再按「產生並分享 PDF」。先預覽日期、面積來源及收件對象。本機匯出不需重新辨識。", terms: ["報告", "匯出", "分享", "看診", "pdf", "列印", "打印", "印成", "印出", "印在", "print", "report"]),
             .init(id: "wounds", title: "結束追蹤後還能看舊紀錄嗎？", path: "紀錄 → 管理追蹤",
                   steps: (personal ? "免費可同時追蹤 1 處，Plus 每帳戶最多 5 處。在另一台裝置調整後，可重新核對名額。" : "使用本機免費名額可追蹤 1 處。") + "結束追蹤可空出名額，原時間軸及 PDF 仍可查看。", terms: ["多傷口", "名額", "追蹤", "時間軸", "五處", "另一處", "track"]),
-            .init(id: "research", title: "如何參加研究、停止上傳或撤回？", path: "設定 → 研究上傳／資料與撤回",
-                  steps: "想參加時，在設定開啟「研究上傳」，閱讀說明後選擇是否同意。關閉開關可停止未來上傳。若要撤回已送資料，請到「資料與撤回」確認並查看進度。手機上的紀錄仍保留。", terms: ["撤回", "研究", "同意", "停止上傳", "research", "withdraw", "consent"]),
+            .init(id: "research", title: "如何參加研究、停止上傳或撤回？", path: "設定 → 管理研究與撤回",
+                  steps: "想參加時，在「管理研究與撤回」開啟研究上傳，閱讀說明後選擇是否同意。關閉開關可停止未來上傳。若要撤回已送資料，請到「資料與撤回」確認並查看進度。手機上的紀錄仍保留。", terms: ["撤回", "研究", "同意", "停止上傳", "research", "withdraw", "consent"]),
             .init(id: "reminder", title: "如何設定或關閉紀錄提醒？", path: "設定 → 本機紀錄提醒",
                   steps: "選擇每天的時間並按啟用，首次需允許 iOS 通知。可隨時關閉；提醒只在這部裝置，不需登入、不上傳、不扣額度。這不是換藥或治療時程；系統設定可能延後或隱藏通知。", terms: ["提醒", "通知", "reminder", "notification"]),
         ]
@@ -58,8 +58,15 @@ struct LiteHelpTopic: Identifiable {
             "deletion": ["close account", "account deletion"]
         ]
         return topics.map { topic in
-            Self(id: topic.id, title: copy.text(topic.title), path: copy.text(topic.path),
-                 steps: copy.text(topic.steps), terms: topic.terms + (englishTerms[topic.id] ?? []))
+            let terms = topic.terms + (englishTerms[topic.id] ?? [])
+            if topic.id == "subscription", !canCapture {
+                return Self(id: topic.id, title: LiteServiceCopy.text("恢復與管理訂閱", locale: locale),
+                            path: LiteServiceCopy.text("設定 → 恢復與管理訂閱", locale: locale),
+                            steps: LiteServiceCopy.text(LiteNativePurchaseStore.restoreOnlyMessage, locale: locale),
+                            terms: terms)
+            }
+            return Self(id: topic.id, title: copy.text(topic.title), path: copy.text(topic.path),
+                        steps: copy.text(topic.steps), terms: terms)
         }
     }
 
@@ -160,6 +167,7 @@ enum LiteHelpLookup: Equatable {
 }
 
 struct LiteOperationGuide: View {
+    @Environment(\.liteRearLiDARAvailable) private var canCapture
     @Environment(\.locale) private var locale
     let version: String
     let personal: Bool
@@ -170,7 +178,7 @@ struct LiteOperationGuide: View {
 
     var body: some View {
         let copy = LiteGuideCopy(locale: locale)
-        let topics = LiteHelpTopic.topics(personal: personal, locale: locale)
+        let topics = LiteHelpTopic.topics(personal: personal, locale: locale, canCapture: canCapture)
         let query = question.trimmingCharacters(in: .whitespacesAndNewlines)
         let matches = LiteHelpTopic.matches(query, in: topics)
         List {
@@ -218,7 +226,7 @@ struct LiteOperationGuide: View {
                          destination: URL(string: "https://support.apple.com/billing")!)
                         .accessibilityIdentifier("lite.help.billingSupport")
                 }
-                Text(copy.text("外測問題可從 TestFlight 回報 App 版本與畫面提示。資料撤回問題請到「設定 → 資料與撤回 → 聯絡資料處理支援」。請勿傳送照片、身分資料或密碼。"))
+                Text(copy.text("外測問題可從 TestFlight 回報 App 版本與畫面提示。資料撤回問題請到「設定 → 管理研究與撤回 → 聯絡資料處理支援」。請勿傳送照片、身分資料或密碼。"))
                 Text(copy.format("說明對應 WoundAILite %@。搜尋只在本機進行，App 不儲存搜尋紀錄。AI 只建議本版說明，不判讀傷口。", version)).font(.footnote)
             }
         }
@@ -244,10 +252,11 @@ struct LiteOperationGuide: View {
     @ViewBuilder private var subscriptionHelp: some View {
         let copy = LiteGuideCopy(locale: locale)
         if let nativeSession {
-            NavigationLink(copy.text("查看登入與 Plus 方案")) {
+            NavigationLink(canCapture ? copy.text("查看登入與 Plus 方案") : LiteNativePurchaseView.title(canCapture: false, locale: locale)) {
                 LiteNativePurchaseView(session: nativeSession)
             }.accessibilityIdentifier("lite.help.openPlus")
-            Text(copy.text("已有訂閱時，請用原服務帳號登入，再選「恢復購買」。若畫面提示交易待確認，請選「核對未完成購買」，避免重複訂閱。"))
+            Text(canCapture ? copy.text("已有訂閱時，請用原服務帳號登入，再選「恢復購買」。若畫面提示交易待確認，請選「核對未完成購買」，避免重複訂閱。")
+                            : LiteServiceCopy.text(LiteNativePurchaseStore.restoreInstructions, locale: locale))
                 .font(.footnote).accessibilityIdentifier("lite.help.subscriptionRecovery")
         } else {
             Text(copy.text("請回到「設定」查看「個人服務」的提示。若畫面提供「重新準備服務入口」，可在該處重試。"))

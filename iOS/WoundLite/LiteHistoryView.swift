@@ -159,8 +159,8 @@ struct LiteHistoryView: View {
         HStack(spacing: 10) {
             LiteThumb(name: r.imageName, store: store)
             VStack(alignment: .leading, spacing: 2) {
-                if let series = r.areaSeries {
-                    Text(String(format: "LiDAR %.2f cm²", r.surfaceCm2)).font(.headline)
+                if let series = r.areaSeries, let surface = r.surfaceCm2 {
+                    Text(String(format: "LiDAR %.2f cm²", surface)).font(.headline)
                     Text(copy.text(series.rawValue)).font(.caption2).foregroundStyle(.secondary)
                 } else {
                     Text(copy.text("未提供面積")).font(.headline)
@@ -313,7 +313,7 @@ struct LiteRecordDetailView: View {
                                         imageH: img.cgImage?.height ?? 1)
                         }
                         detailCard(r)
-                        if LiteNativeBuild.showsSavedRecordTest, let nativeSession {
+                        if !r.isOutlineOnly, LiteNativeBuild.showsSavedRecordTest, let nativeSession {
                             NavigationLink(copy.text("此筆服務辨識驗收（內部）")) {
                                 LiteSavedServiceView(recordID:r.id,records:store,session:nativeSession)
                             }
@@ -369,8 +369,8 @@ struct LiteRecordDetailView: View {
                                 ?? r.researchCapture.map { nativeSession?.researchDelivery?.permits($0.pin.scope) != true } ?? false),
                         calculating: busy, change: changeSummary,
                         note: note, noteIsInformational: noteIsInformational,
-                        canEdit: r.depthName != nil && image != nil,
-                        syncAllowed: LitePrefs.researchConsent == true && (r.cloudSync.map { LiteWithdrawalJournal.standard.permits($0.binding) }
+                        canEdit: !r.isOutlineOnly && r.depthName != nil && image != nil,
+                        syncAllowed: !r.isOutlineOnly && LitePrefs.researchConsent == true && (r.cloudSync.map { LiteWithdrawalJournal.standard.permits($0.binding) }
                             ?? r.researchCapture.map { nativeSession?.researchDelivery?.permits($0.pin.scope) == true } ?? false),
                         onEdit: {
                             note = nil; noteIsInformational = false; changeSummary = nil
@@ -493,10 +493,10 @@ struct LiteRecordDetailView: View {
             if let notice = r.contourUncertaintyNotice {
                 Text(copy.message(notice)).font(.footnote).foregroundStyle(.orange)
             }
-            if let series = assessment.series {
-                Text(copy.format("LiDAR 表面積估算：%@ cm²", copy.decimal(r.surfaceCm2))).font(.title3).bold()
+            if let series = assessment.series, let surface = r.surfaceCm2, let projected = r.projectedCm2 {
+                Text(copy.format("LiDAR 表面積估算：%@ cm²", copy.decimal(surface))).font(.title3).bold()
                 Text(copy.text(series.rawValue)).font(.caption).foregroundStyle(.secondary)
-                Text(copy.format("相機方向投影估算 %@ cm²", copy.decimal(r.projectedCm2))).font(.footnote)
+                Text(copy.format("相機方向投影估算 %@ cm²", copy.decimal(projected))).font(.footnote)
             } else if case .unavailable(let reason) = assessment {
                 Text(copy.text("未提供面積")).font(.title3).bold()
                 Text(copy.message(reason)).font(.footnote)
@@ -508,7 +508,7 @@ struct LiteRecordDetailView: View {
                     Text(copy.text("已核對保存的面積來源與拍攝品質，數值僅供參考。"))
                         .font(.caption).foregroundStyle(.secondary)
                 }
-            } else {
+            } else if !r.isOutlineOnly {
                 Text(copy.text("舊版紀錄保留原數值；當時的完整品質資訊未記錄，不與本版量測連成同一條趨勢。"))
                     .font(.caption).foregroundStyle(.secondary)
             }
@@ -551,7 +551,7 @@ struct LiteRecordDetailView: View {
             return
         }
         noteIsInformational = false
-        guard let original = record, let name = original.depthName, let img = image,
+        guard let original = record, !original.isOutlineOnly, let name = original.depthName, let img = image,
               original.polysJson == baseline.record.polysJson,
               original.imageName == baseline.record.imageName,
               original.depthName == baseline.record.depthName else {
@@ -612,8 +612,10 @@ struct LiteRecordDetailView: View {
                 .flatMap { String(data: $0, encoding: .utf8) }
             guard store.update(r) else { note = store.storageError; return }
             polys = picked
-            changeSummary = LiteContourChangeSummary(before: original.surfaceCm2, after: r.surfaceCm2,
-                comparable: original.areaSeries != nil && original.areaSeries == r.areaSeries)
+            changeSummary = original.surfaceCm2.map {
+                LiteContourChangeSummary(before: $0, after: est.surfaceAreaCm2,
+                    comparable: original.areaSeries != nil && original.areaSeries == r.areaSeries)
+            }
             note = nil
             await store.syncRevision(recordID: recordId)
         }

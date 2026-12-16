@@ -104,7 +104,7 @@ private enum CaptureDeliveryError: Error {
         if !signingResearchRequest, job.pin.owner != (try? await researchOwner(job.pin.scope.origin)) { return false }
         return permits(job.pin.scope) && job.pin.consentVersion == LitePrefs.consentVersion
             && store.captureCanResume(id) && store.records.contains {
-                $0.id == id && $0.researchCapture == job && $0.cloudSync == nil
+                !$0.isOutlineOnly && $0.id == id && $0.researchCapture == job && $0.cloudSync == nil
             }
     }
 
@@ -165,7 +165,8 @@ private enum CaptureDeliveryError: Error {
     }
 
     func resume(_ id: String, store: LiteStore, explicit: Bool = false) async {
-        guard let record = store.records.first(where: { $0.id == id }), var job = record.researchCapture,
+        guard let record = store.records.first(where: { $0.id == id }), !record.isOutlineOnly,
+              var job = record.researchCapture,
               record.cloudSync == nil, !job.privacyBlocked, store.captureCanResume(id), permits(job.pin.scope),
               job.retryAt.map({ $0 <= store.revisionNow }) ?? explicit, inFlight.insert(id).inserted else { return }
         defer { inFlight.remove(id) }

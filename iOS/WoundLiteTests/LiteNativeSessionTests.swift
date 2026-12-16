@@ -1890,6 +1890,106 @@ extension LiteNativeSessionTests {
             fx: 50, fy: 50, cx: 32, cy: 32, refWidth: 64, refHeight: 64,
             accuracy: "absolute", filtered: false, rgbWidth: 64, rgbHeight: 64, sourceExifOrientation: 1)
     }
+    func testOutlineOnlyArchiveReadsLegacyAndRetainsNumericKeysForDowngrades() throws {
+        struct Legacy: Codable {
+            let id, dateISO: String
+            let surfaceCm2, projectedCm2: Double
+            let quality, imageName, source: String
+        }
+        let legacy = Legacy(id: "old", dateISO: "2026-01-01T00:00:00Z", surfaceCm2: 5.25,
+                            projectedCm2: 4, quality: "ok", imageName: "old.jpg", source: "manual")
+        let encoder = JSONEncoder(), decoder = JSONDecoder()
+        let old = try decoder.decode(LiteRecord.self, from: encoder.encode(legacy))
+        XCTAssertEqual(old.surfaceCm2, 5.25)
+        XCTAssertEqual(old.projectedCm2, 4)
+        XCTAssertEqual(old.areaSeries, .legacy)
+        var row = old
+        row.id = "new"; row.quality = LiteRecord.outlineOnlyQuality
+        row.surfaceCm2 = nil; row.projectedCm2 = nil
+        let combined = try encoder.encode([old, row])
+        let prior = try decoder.decode([Legacy].self, from: combined)
+        XCTAssertEqual(prior.map(\.surfaceCm2), [5.25, -1])
+        XCTAssertEqual(prior.map(\.projectedCm2), [4, -1])
+        let upgraded = try decoder.decode([LiteRecord].self, from: encoder.encode(prior))
+        XCTAssertEqual(upgraded[0].surfaceCm2, 5.25)
+        XCTAssertTrue(upgraded[1].isOutlineOnly)
+        XCTAssertNil(upgraded[1].surfaceCm2); XCTAssertNil(upgraded[1].projectedCm2)
+        XCTAssertNil(upgraded[1].areaSeries)
+        var invalid = try XCTUnwrap(try JSONSerialization.jsonObject(with: encoder.encode(legacy)) as? [String: Any])
+        invalid.removeValue(forKey: "surfaceCm2")
+        XCTAssertThrowsError(try decoder.decode(LiteRecord.self, from: JSONSerialization.data(withJSONObject: invalid)))
+        invalid["surfaceCm2"] = NSNull()
+        XCTAssertThrowsError(try decoder.decode(LiteRecord.self, from: JSONSerialization.data(withJSONObject: invalid)))
+    }
+
+    func testOutlineOnlySaveRequiresExplicitChoiceRetainsCaptureAndSkipsUploadAndTrend() async throws {
+        let path = captureFiles(); defer { try? FileManager.default.removeItem(at: path) }
+        let files = LiteCaptureDraftStore(directory: path), wire = try SessionWire()
+        let session = try runtime(wire, SessionJournal(), captures: files)
+        let vm = LiteMeasureVM(native: session, captureParticipation: { nil })
+        let photoBytes = await wire.image(), photo = try XCTUnwrap(UIImage(data: photoBytes))
+        let index = path.appendingPathComponent("index.json")
+        let store = LiteStore(fileURL: index)
+        defer {
+            for row in store.records {
+                store.images.delete(row.imageName)
+                if let sidecar = row.depthName { store.images.delete(sidecar) }
+            }
+        }
+        let location = LiteWoundLocation(side: "right", site: "heel")
+        var depth = captureDepth()
+        depth.map = Array(repeating: 0, count: 64)
+        _ = await vm.ingest(photo, depth: depth)
+        XCTAssertFalse(vm.canSaveOutlineOnly)
+        let contour = [[[5,5],[5,55],[55,55],[55,5]]]
+        await vm.applyManual(contour, correctionIoU: 0.7)
+        let draft = try XCTUnwrap(vm.draft)
+        XCTAssertTrue(vm.canSaveOutlineOnly)
+        XCTAssertNil(vm.saveCapture(in: store, selectedWoundID: "", location: location))
+        XCTAssertTrue(store.records.isEmpty)
+        let committed = try XCTUnwrap(vm.saveCapture(in: store, selectedWoundID: "", location: location, outlineOnly: true))
+        XCTAssertEqual(committed.id, draft.id)
+        XCTAssertEqual(vm.finishSavedCapture(in: store), draft.id)
+        await vm.markDraftSaved(draft, in: store)
+        let reload = LiteStore(fileURL: index)
+        let row = try XCTUnwrap(reload.records.first)
+        XCTAssertEqual(reload.records.count, 1)
+        XCTAssertEqual(reload.images.rawBytes(row.imageName), draft.jpeg)
+        XCTAssertEqual(reload.images.rawBytes(try XCTUnwrap(row.depthName)), draft.encodedDepth)
+        let outline = try XCTUnwrap(row.polysJson?.data(using: .utf8))
+        XCTAssertEqual(try JSONDecoder().decode([[[Int]]].self, from: outline), contour)
+        XCTAssertTrue(row.isOutlineOnly)
+        XCTAssertNil(row.surfaceCm2); XCTAssertNil(row.projectedCm2); XCTAssertNil(row.measurementContext)
+        XCTAssertNil(row.volumeMl); XCTAssertNil(row.maxDepthMm); XCTAssertNil(row.areaSeries)
+        XCTAssertNil(row.cloudSync); XCTAssertNil(row.researchCapture)
+        XCTAssertEqual(row.source, "manual"); XCTAssertNil(row.manuallyConfirmed)
+        XCTAssertNil(try row.revisionJSON(width: 64, height: 64))
+        var ref = row
+        ref.manuallyConfirmed = true
+        XCTAssertNil(try ref.revisionJSON(width: 64, height: 64))
+        XCTAssertTrue(reload.duePendingRevisionIDs.isEmpty)
+        await reload.syncRevision(recordID: row.id, consent: { true }, send: { _,_ in XCTFail("local only") })
+        let counts = await wire.counts()
+        XCTAssertEqual(counts, ["registration":0])
+        XCTAssertNil(LitePDFReport.areaSeries(row, polygons: contour))
+        let en = LitePDFReport.areaLines(row, image: photo, locale: Locale(identifier: "en_US")).joined()
+        XCTAssertTrue(en.contains("Area unavailable")); XCTAssertFalse(en.contains("cm²"))
+        let zh = LitePDFReport.areaLines(row, image: photo).joined()
+        XCTAssertTrue(zh.contains("未提供面積")); XCTAssertFalse(zh.contains("cm²"))
+        var first = row
+        first.id = "first"; first.quality = "ok"; first.contourOrigin = .manual
+        first.surfaceCm2 = 10; first.projectedCm2 = 9
+        first.dateISO = "2026-01-01T00:00:00Z"
+        var middle = row; middle.dateISO = "2026-01-02T00:00:00Z"
+        var last = first; last.id = "last"; last.dateISO = "2026-01-03T00:00:00Z"
+        let rows = [first, middle, last]
+        XCTAssertNotNil(LiteGrouping.changePercent(last, in: [first, last]))
+        XCTAssertNil(LiteGrouping.changePercent(last, in: rows))
+        let points = LiteWoundTrend.points(woundID: try XCTUnwrap(first.woundID), records: rows)
+        XCTAssertEqual(points.map(\.id), ["first", "last"])
+        XCTAssertNotEqual(points.first?.lineGroup, points.last?.lineGroup)
+    }
+
     func testLateSessionPreservesOfflineEditsAndAppliesToTheNextCapture() async throws {
         let path = captureFiles(); defer { try? FileManager.default.removeItem(at: path) }
         let files = LiteCaptureDraftStore(directory: path), wire = try SessionWire()
@@ -1904,6 +2004,9 @@ extension LiteNativeSessionTests {
         let contour = [[[5,5],[5,55],[55,55],[55,5]]]
         await vm.applyManual(contour, correctionIoU: 0.7)
         XCTAssertEqual(vm.polys, contour)
+        XCTAssertFalse(vm.canSaveOutlineOnly)
+        XCTAssertNil(vm.saveCapture(in: store, selectedWoundID: "",
+            location: .init(side: "right", site: "heel"), outlineOnly: true))
         let saved = try XCTUnwrap(vm.saveCapture(in: store, selectedWoundID: "",
             location: .init(side: "right", site: "heel")))
         defer { store.images.delete(saved.imageName); if let d = saved.depthName { store.images.delete(d) } }
@@ -4539,6 +4642,37 @@ extension LiteNativeSessionTests {
         XCTAssertEqual(calls, ["registration": 0])
     }
 
+    func testNewestLocalPreviewOnlyOpensUnfinishedDraftWithoutTransmitting() async throws {
+        let root = captureFiles()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let files = LiteCaptureDraftStore(directory: root.appendingPathComponent("drafts"))
+        let wire = try SessionWire(), session = try runtime(wire, SessionJournal(), captures: files)
+        let vm = LiteMeasureVM(native: session, captureParticipation: { nil })
+        let store = LiteStore(fileURL: root.appendingPathComponent("index.json"))
+        XCTAssertNil(vm.latestUnfinished(in: store))
+        let first = try await captureFixture(wire, in: files)
+        let newest = try await files.create(jpeg: first.jpeg, depth: captureDepth(),
+                                            now: first.createdAt.addingTimeInterval(1))
+        await vm.reloadDrafts(in: store)
+        let card = try XCTUnwrap(vm.latestUnfinished(in: store))
+        XCTAssertEqual(card.id, newest.id)
+        let thumbnail = try await files.preview(card)
+        XCTAssertEqual(try XCTUnwrap(thumbnail).outlined, false)
+        XCTAssertLessThanOrEqual(try XCTUnwrap(thumbnail?.image.width), 192)
+        let mismatch = try await files.preview(.init(id: card.id, createdAt: first.createdAt))
+        XCTAssertNil(mismatch)
+        let opened = await vm.restoreDraft(card.id, in: store)
+        XCTAssertTrue(opened)
+        XCTAssertNil(vm.latestUnfinished(in: store))
+        XCTAssertEqual(vm.captureJPEG, newest.jpeg)
+        await vm.discardDraft(card.id, in: store)
+        XCTAssertEqual(vm.latestUnfinished(in: store)?.id, first.id)
+        let retired = try await files.preview(card)
+        XCTAssertNil(retired)
+        let counts = await wire.counts()
+        XCTAssertEqual(counts, ["registration": 0])
+    }
+
     func testRestoreInvalidatesWoundSelectionOnlyWhenChangingDraft() async throws {
         let root = captureFiles()
         defer { try? FileManager.default.removeItem(at: root) }
@@ -4581,5 +4715,130 @@ extension LiteNativeSessionTests {
         XCTAssertNil(legacy.depth)
         let calls = await wire.counts()
         XCTAssertEqual(calls, ["registration": 0])
+    }
+}
+
+extension LiteNativeSessionTests {
+    func testOutlineOnlyWithLiveResearchScopeKeepsOnePersonalReceiptAndNeverEnqueuesResearch() async throws {
+        // The positive control prevents a missing consent pin, wrong account or a broken
+        // research route from making the no-area case pass for the wrong reason.
+        for outlineOnly in [false, true] {
+            let root = captureFiles(), index = root.appendingPathComponent("index.json")
+            let files = LiteCaptureDraftStore(directory: root.appendingPathComponent("drafts"))
+            let wire = try SessionWire(), journal = SessionJournal()
+            let session = try runtime(wire, journal, captures: files)
+            let store = LiteStore(fileURL: index)
+            defer {
+                for row in store.records {
+                    store.images.delete(row.imageName)
+                    if let name = row.depthName { store.images.delete(name) }
+                }
+                try? FileManager.default.removeItem(at: root)
+            }
+            let identity = session.identity
+            await identity.signIn()
+            let person = try await identity.savedResearchContext()
+            XCTAssertEqual(person.account, sessionHash)
+            let study = "https://study.example"
+            let owner = String(repeating: "a", count: 32)
+            let withdrawal = LiteWithdrawalJournal(url: root.appendingPathComponent("withdrawal.json"))
+            let participation: @MainActor () -> LiteCaptureResearchScope? = {
+                try? LiteCaptureResearchScope.capture(server: study, consent: true, journal: withdrawal)
+            }
+            let delivery = LiteResearchCaptureDelivery(source: wire,
+                currentAccount: { try await identity.savedResearchContext() },
+                researchOwner: { _ in owner },
+                permits: { $0.permits(server: study, consent: true, journal: withdrawal) },
+                researchTransport: { _,_ in XCTFail("No study transport expected"); return wire })
+            session.researchDelivery = delivery
+            let scope = try XCTUnwrap(participation())
+            let pinned = await delivery.pin(scope)
+            let pin = try XCTUnwrap(pinned)
+            XCTAssertEqual(pin.account, person)
+            XCTAssertEqual(pin.owner, owner)
+            XCTAssertNotEqual(pin.owner, person.installation)
+            XCTAssertNotEqual(scope.origin, person.origin)
+
+            // Match the existing completed receipt's fixed capture ID and its exact JPEG.
+            let jpeg = await wire.image()
+            var depth = captureDepth()
+            if outlineOnly { depth.map = Array(repeating: 0, count: depth.map.count) }
+            depth.captureProvenance = .init(observedAt: Date(timeIntervalSince1970: Double(sessionTime)))
+            let draft = try await files.create(jpeg: jpeg, depth: depth,
+                id: try XCTUnwrap(UUID(uuidString: "00000000-0000-0000-0000-000000000001")),
+                now: Date(timeIntervalSince1970: Double(sessionTime)), researchPin: pin)
+            let vm = LiteMeasureVM(native: session, captureParticipation: participation)
+            await vm.restoreDraft(draft.id, in: store)
+            await vm.recognizeNative()
+            let completed = try XCTUnwrap(vm.serviceResult)
+            let receipt = try XCTUnwrap(completed.reply?.receipt)
+            let captureID = try LiteNativeSession.captureID(recordID: draft.id)
+            XCTAssertEqual(completed.note, "confirmed")
+            XCTAssertEqual(completed.next, "none")
+            XCTAssertEqual(completed.operation, captureID)
+            XCTAssertEqual(completed.accountSHA256, person.account)
+            XCTAssertEqual(completed.installation, person.installation)
+            XCTAssertEqual(completed.origin, person.origin)
+            XCTAssertEqual(receipt.operation, captureID)
+            XCTAssertEqual(receipt.outcome, "succeeded")
+            XCTAssertNotNil(receipt.result_sha256)
+            let outlined = try XCTUnwrap(vm.draft)
+            XCTAssertFalse(outlined.polygons.isEmpty)
+            XCTAssertEqual(outlined.researchPin, pin)
+            XCTAssertEqual(vm.canSaveOutlineOnly, outlineOnly)
+
+            let wound = try LiteWoundRoster.newID(for: draft.id)
+            let permission = try await session.woundPermit(id: wound, owner: nil)
+            let permit = try XCTUnwrap(permission)
+            XCTAssertEqual(permit.account, person.account)
+            XCTAssertTrue(store.maySave(to: wound, permit: permit))
+            let prior = await wire.counts()
+            XCTAssertEqual(prior["service/prepare"], 1)
+            XCTAssertEqual(prior["service/run"], 1)
+            XCTAssertFalse(prior.keys.contains { $0.contains("research") || $0 == "segment" })
+            let saved = try XCTUnwrap(vm.saveCapture(in: store, selectedWoundID: "",
+                location: .init(side: "right", site: "heel"), permit: permit, outlineOnly: outlineOnly))
+            XCTAssertEqual(saved.woundID, wound)
+            XCTAssertEqual(saved.woundAccount, person.account)
+            XCTAssertEqual(saved.isOutlineOnly, outlineOnly)
+            XCTAssertEqual(vm.finishSavedCapture(in: store), saved.id)
+            await vm.markDraftSaved(outlined, in: store)
+            let reopened = LiteStore(fileURL: index)
+            XCTAssertEqual(reopened.records.map(\.id), [draft.id])
+            let row = try XCTUnwrap(reopened.records.first)
+            XCTAssertEqual(row.woundAccount, person.account)
+            XCTAssertEqual(row.source, "cloud")
+            XCTAssertEqual(reopened.images.rawBytes(row.imageName), jpeg)
+            XCTAssertEqual(reopened.images.rawBytes(try XCTUnwrap(row.depthName)), draft.encodedDepth)
+            XCTAssertNil(row.cloudSync)
+            if outlineOnly {
+                XCTAssertNil(row.researchCapture)
+                XCTAssertNil(row.areaSeries)
+                XCTAssertNil(try row.revisionJSON(width: 64, height: 64))
+                XCTAssertTrue(reopened.duePendingRevisionIDs.isEmpty)
+                await delivery.resume(row.id, store: reopened)
+                await delivery.resume(row.id, store: reopened, explicit: true)
+                await reopened.syncRevision(recordID: row.id, consent: { true }, bindingAllowed: { _ in true },
+                                            send: { _,_ in XCTFail("No annotation retry expected") })
+                let resumed = LiteMeasureVM(native: session, captureParticipation: participation)
+                await resumed.reloadDrafts(in: reopened)
+                XCTAssertFalse(resumed.pendingCaptures.contains(where: { $0.id == draft.id }))
+                XCTAssertNil(reopened.records.first?.researchCapture)
+                XCTAssertNil(reopened.records.first?.cloudSync)
+            } else {
+                let job = try XCTUnwrap(row.researchCapture)
+                XCTAssertEqual(job.pin, pin)
+                XCTAssertEqual(job.operation, receipt.operation)
+                XCTAssertEqual(job.resultHash, receipt.result_sha256)
+                XCTAssertNotNil(job.firstRevision)
+            }
+            XCTAssertEqual(participation(), scope)
+            let restarted = try runtime(wire, journal, captures: files)
+            let after = try await restarted.service.stored(captureID)
+            XCTAssertEqual(after, completed)
+            XCTAssertEqual(after.reply?.receipt, receipt)
+            let final = await wire.counts()
+            XCTAssertEqual(final, prior)
+        }
     }
 }

@@ -1,4 +1,5 @@
 import Foundation
+import ImageIO
 
 /// Recoverable, encrypted RGB-D before any personal service request. This is not
 /// a measurement, research consent, or a cloud receipt. Retakes keep prior drafts.
@@ -94,8 +95,20 @@ actor LiteCaptureDraftStore {
         return try decodeDraft(id, from: raw)
     }
 
-    /// A directory error blocks the list. A single unreadable envelope only
-    /// blocks that capture. Keep summaries, never a batch of decoded RGB-D pairs.
+    /// Decode only the selected draft locally. No thumbnail cache or service call.
+    func preview(_ item: LiteCaptureDraftSummary) throws -> (image: CGImage, outlined: Bool)? {
+        guard let row = try unfinishedDraft(item.id), row.savedRecordID == nil,
+              row.createdAt == item.createdAt, !Task.isCancelled,
+              let source = CGImageSourceCreateWithData(row.jpeg as CFData, nil),
+              let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: 192
+              ] as CFDictionary) else { return nil }
+        return (image, !row.polygons.isEmpty)
+    }
+
+    /// Keep summaries, never a batch of decoded RGB-D pairs.
     func inventory(saved: Set<String>, retired: Set<String>) throws -> LiteCaptureInventory {
         try HealthDataFiles.prepareDirectory(directory)
         var result = LiteCaptureInventory()
@@ -115,7 +128,7 @@ actor LiteCaptureDraftStore {
                 }
             } catch { result.unresolvedCount += 1 }
         }
-        result.pending.sort { $0.createdAt > $1.createdAt }
+        result.pending.sort { $0.createdAt == $1.createdAt ? $0.id < $1.id : $0.createdAt > $1.createdAt }
         return result
     }
     func create(jpeg: Data, depth: DepthCapture, id: UUID = UUID(), now: Date = Date(),

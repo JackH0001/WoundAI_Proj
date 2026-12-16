@@ -28,6 +28,12 @@ final class LiteMeasureVM: ObservableObject {
     /// Invalidate the prior wound selection only after a different draft was actually opened.
     @Published private(set) var draftSwitchCount = 0
     @Published private(set) var pendingCaptures: [LiteCaptureDraftSummary] = []
+    func latestUnfinished(in store: LiteStore) -> LiteCaptureDraftSummary? {
+        guard image == nil, !busy, !store.needsReload else { return nil }
+        return pendingCaptures.first { item in
+            !store.retiredCaptureIDs.contains(item.id) && !store.records.contains(where: { $0.id == item.id })
+        }
+    }
     @Published var showRecognitionAccount = false
     struct ManualEditor: Identifiable {
         let id = UUID()
@@ -689,14 +695,44 @@ final class LiteMeasureVM: ObservableObject {
         try await native.captures.finalize(value)
     }
 
+    // A nil estimate alone also means "not computed", a changed draft or a failed
+    // restore. Offer a local-only save solely for an evaluated, bound RGB-D pair.
+    private var evaluatedGeneration: Int?
+    var canSaveOutlineOnly: Bool {
+        guard evaluatedGeneration == gen, !busy, !draftNeedsReload,
+              savedId == nil, manualEditor == nil,
+              estimate.map({ !liteVerdict($0).usable }) ?? true,
+              let depth, let image, captureJPEG != nil,
+              image.cgImage?.width == imageW, image.cgImage?.height == imageH,
+              depth.geometryIssue(imageW: imageW, imageH: imageH, requireOrientation: true) == nil,
+              polys.count == 1, let outline = polys.first, outline.count <= 20_000,
+              DepthCapture.polygonsFit(polys, width: imageW, height: imageH),
+              outline.allSatisfy({ $0[0] < imageW && $0[1] < imageH }),
+              var previous = outline.last else { return false }
+        if usesServiceDraft {
+            guard let draft, draft.jpeg == captureJPEG, draft.polygons == polys else { return false }
+        }
+        var twiceArea = 0
+        for point in outline {
+            twiceArea += previous[0] * point[1] - point[0] * previous[1]
+            previous = point
+        }
+        return twiceArea != 0
+    }
+    /// An alert or slot lookup cannot authorize a different photo or save mode.
+    var saveGeneration: Int { gen }
+
     /// The UI and recovery tests use this same commit path. Photos/depth stay
     /// intact on an uncertain index write; only a verified save clears the UI.
     func saveCapture(in store: LiteStore, selectedWoundID: String,
-                     location: LiteWoundLocation, permit: LiteWoundPermit? = nil) -> LiteRecord? {
+                     location: LiteWoundLocation, permit: LiteWoundPermit? = nil,
+                     outlineOnly: Bool = false) -> LiteRecord? {
         recordStore = store
         guard savedId == nil, !busy, !store.needsReload,
               !usesServiceDraft || draft != nil,
-              let e = estimate, liteVerdict(e).usable, let jpeg = captureJPEG, let depth else { return nil }
+              let jpeg = captureJPEG, let depth else { return nil }
+        let measured = estimate.flatMap { liteVerdict($0).usable ? $0 : nil }
+        guard outlineOnly ? canSaveOutlineOnly : measured != nil else { return nil }
         guard draft.map({ store.captureCanResume($0.id) }) != false else {
             note = "這次拍攝已捨棄或紀錄尚待核對，未重新存入。"; return nil
         }
@@ -709,18 +745,23 @@ final class LiteMeasureVM: ObservableObject {
             note = "照片與深度尚未完整存入紀錄，請保留此畫面並重試存檔。"
             return nil
         }
-        let v = liteVerdict(e)
-        let polysJSON = (try? JSONEncoder().encode(polys)).flatMap { String(data: $0, encoding: .utf8) }
+        let warnings = measured.map { liteVerdict($0).warnings } ?? []
+        guard let data = try? JSONEncoder().encode(polys),
+              let polysJSON = String(data: data, encoding: .utf8) else { return nil }
         var record = LiteRecord(id: draft?.id ?? UUID().uuidString,
             dateISO: ISO8601DateFormatter().string(from: draft?.createdAt ?? Date()),
-            surfaceCm2: e.surfaceAreaCm2, projectedCm2: e.projectedAreaCm2,
-            tiltDeg: e.tiltDeg, volumeMl: e.volumeMl, maxDepthMm: e.maxDepthMm,
-            quality: v.warnings.isEmpty ? "ok" : "注意", imageName: name, source: source,
+            surfaceCm2: measured?.surfaceAreaCm2, projectedCm2: measured?.projectedAreaCm2,
+            tiltDeg: measured?.tiltDeg, volumeMl: measured?.volumeMl, maxDepthMm: measured?.maxDepthMm,
+            quality: outlineOnly ? LiteRecord.outlineOnlyQuality : (warnings.isEmpty ? "ok" : "注意"),
+            imageName: name, source: source,
             polysJson: polysJSON, depthName: depthName)
         record.cloudSync = cloudBinding.map { LiteCloudSyncState(binding: $0) }
-        record.measurementContext = LiteMeasurementContext(depth: depth, result: e, warnings: v.warnings)
-        record.contourOrigin = contourOrigin; record.manuallyConfirmed = hasManualContour
-        if let pin = draft?.researchPin, pin.scope == captureParticipation(), native?.researchDelivery?.permits(pin.scope) == true,
+        record.measurementContext = measured.map { LiteMeasurementContext(depth: depth, result: $0, warnings: warnings) }
+        record.contourOrigin = contourOrigin
+        // Older builds require a non-nil confirmation to generate an upload.
+        // Keep source and original receipt, but do not grant revision eligibility.
+        record.manuallyConfirmed = outlineOnly ? nil : hasManualContour
+        if !outlineOnly, let pin = draft?.researchPin, pin.scope == captureParticipation(), native?.researchDelivery?.permits(pin.scope) == true,
            let cameraID = depth.captureProvenance?.id.uuidString.lowercased(), !serviceUnreadable {
             let result = serviceResult
             let hash = LiteServiceBytes.hash(jpeg)
@@ -734,14 +775,16 @@ final class LiteMeasureVM: ObservableObject {
             }
         }
         guard let saved = store.saveMeasurement(record, selectedWoundID: selectedWoundID,
-            enteredLocation: location, queueResearchSync: usesServiceDraft ? record.researchCapture != nil : LitePrefs.researchConsent == true,
+            enteredLocation: location, queueResearchSync: !outlineOnly && (usesServiceDraft ? record.researchCapture != nil : LitePrefs.researchConsent == true),
             permit: permit) else {
             let message = store.storageError
             // A write may have committed before reporting an error. Read back
             // this exact newly allocated pair instead of deleting referenced data.
             if store.reload(), let committed = store.records.first(where: { $0.id == record.id }),
                committed.imageName == name, committed.depthName == depthName,
-               committed.polysJson == polysJSON, committed.surfaceCm2 == e.surfaceAreaCm2,
+               committed.polysJson == polysJSON, committed.isOutlineOnly == outlineOnly,
+               committed.surfaceCm2 == record.surfaceCm2, committed.projectedCm2 == record.projectedCm2,
+               committed.quality == record.quality,
                store.images.rawBytes(name) == jpeg,
                store.loadDepth(depthName, matchingImage: name) != nil {
                 savedId = committed.id
@@ -866,7 +909,7 @@ final class LiteMeasureVM: ObservableObject {
         let est = await Task.detached(priority: .userInitiated) {
             DepthAreaEstimator.estimate(polygons: p, depth: d, imageW: iw, imageH: ih)
         }.value
-        if gen == g { estimate = est }
+        if gen == g { estimate = est; evaluatedGeneration = g }
     }
 
     /// The segmentation service must reply in the exact submitted JPEG space.
@@ -1028,6 +1071,7 @@ struct LiteMeasureView: View {
         _vm = StateObject(wrappedValue: LiteMeasureVM(native: nativeSession))
     }
     @Environment(\.scenePhase) private var scenePhase
+    @State private var preview: (id: String, image: CGImage, outlined: Bool)?
     @State private var confirmServiceReplacement = false
     @State private var manualAfterTargetPicker: LiteContourTargets?
     @State private var discardCaptureID: String?
@@ -1040,6 +1084,8 @@ struct LiteMeasureView: View {
     @State private var addingNewWound = false
     @State private var saveTarget: LiteWoundSaveTarget?
     @State private var showSaveConfirmation = false
+    @State private var saveGeneration = -1
+    @State private var saveWithoutArea = false
     @State private var saveNotice: String?
     @State private var blockedSave: (image: UIImage, target: LiteWoundSaveTarget, generation: Int?, limit: LiteWoundSlotLimit?)?
     private enum SlotDestination: String, Identifiable {
@@ -1062,6 +1108,45 @@ struct LiteMeasureView: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
+                    let recent = vm.latestUnfinished(in: store)
+                    if let recent, let nativeSession, scenePhase == .active {
+                        let thumbnail = preview?.id == recent.id ? preview : nil
+                        Button {
+                            guard vm.latestUnfinished(in: store) == recent else { return }
+                            Task { await vm.restoreDraft(recent.id, in: store) }
+                        } label: {
+                            HStack(spacing: 12) {
+                                if let thumbnail {
+                                    Image(decorative: thumbnail.image, scale: 1)
+                                        .renderingMode(.original)
+                                        .resizable().scaledToFill().frame(width: 62, height: 62)
+                                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                                        .accessibilityHidden(true)
+                                }
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(copy.text(thumbnail?.outlined == true ? "檢查圈選與面積" : "繼續這次拍攝"))
+                                        .font(.headline)
+                                    Text(recent.createdAt.formatted(date: .abbreviated, time: .shortened))
+                                        .font(.subheadline)
+                                    Text(copy.text("先在手機開啟，不會送出照片。")).font(.footnote)
+                                }.multilineTextAlignment(.leading)
+                                Spacer()
+                                Image(systemName: "chevron.right").accessibilityHidden(true)
+                            }.frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 5)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .buttonBorderShape(.roundedRectangle(radius: 16))
+                        .accessibilityIdentifier("lite.capture.resumeLatest")
+                        .task(id: recent.id) {
+                            preview = nil
+                            guard let value = try? await nativeSession.captures.preview(recent),
+                                  !Task.isCancelled, scenePhase == .active,
+                                  vm.latestUnfinished(in: store) == recent,
+                                  store.captureCanResume(recent.id) else { return }
+                            preview = (recent.id, value.image, value.outlined)
+                        }
+                        .onDisappear { preview = nil }
+                    }
                     if vm.unsavedPairID != nil && !vm.busy {
                         measurementFeedback
                         Button(copy.text("重試保存這次拍攝")) {
@@ -1071,16 +1156,20 @@ struct LiteMeasureView: View {
                         .disabled(vm.busy)
                         .accessibilityIdentifier("lite.capture.retryDraftSave")
                     } else {
-                        Button {
+                        let shutter = Button {
                             if vm.image != nil, vm.savedId == nil { confirmRetake = true }
                             else { showCamera = true }
                         } label: {
-                            Label(copy.text(vm.captureButtonTitle), systemImage: "camera.fill")
+                            Label(copy.text(recent == nil ? vm.captureButtonTitle : "拍新照片"), systemImage: "camera.fill")
                                 .frame(maxWidth: .infinity).padding(.vertical, 10)
                         }
-                        .buttonStyle(.borderedProminent)
                         .disabled(vm.busy)
                         .accessibilityIdentifier("lite.capture")
+                        if recent == nil {
+                            shutter.buttonStyle(.borderedProminent)
+                        } else {
+                            shutter.buttonStyle(.bordered)
+                        }
 
                         Text(copy.captureHint(inCamera: false))
                             .font(.footnote).foregroundStyle(.secondary)
@@ -1089,7 +1178,10 @@ struct LiteMeasureView: View {
 
                     if let nativeSession {
                         LiteMeasureAllowanceView(session: nativeSession, measure: vm, store: store)
-                        if !vm.pendingCaptures.isEmpty {
+                        // A single preview already opens the draft and its discard action.
+                        // Keep the full menu when no preview can be read or another draft exists.
+                        if !vm.pendingCaptures.isEmpty &&
+                            (vm.pendingCaptures.count > 1 || recent == nil || preview?.id != recent?.id) {
                             Menu(copy.format("繼續尚未存入的拍攝（%@）", String(vm.pendingCaptures.count))) {
                                 ForEach(vm.pendingCaptures) { item in
                                     Menu(item.createdAt.formatted(date: .numeric, time: .shortened)) {
@@ -1127,8 +1219,13 @@ struct LiteMeasureView: View {
                             Text(copy.message(notice)).font(.footnote).foregroundStyle(.orange)
                         }
                         LiteResultCard(e: e, verdict: liteVerdict(e))
-                        saveRow(e: e)
                     }
+                    if vm.canSaveOutlineOnly {
+                        Text(copy.text("深度不足以估算面積。可先保留照片與圈選，或重新拍攝。這筆不列入面積趨勢，存檔不會重送照片。"))
+                            .font(.footnote).foregroundStyle(.secondary)
+                            .accessibilityIdentifier("lite.capture.outlineOnlyHint")
+                    }
+                    saveRow()
                     if let id = vm.draft?.id ?? vm.unsavedPairID {
                         Button(copy.text("捨棄這次拍攝"), role: .destructive) { discardCaptureID = id }
                             .disabled(vm.busy)
@@ -1236,7 +1333,7 @@ struct LiteMeasureView: View {
             }
             .alert(copy.text("確認傷口位置"), isPresented: $showSaveConfirmation, presenting: saveTarget) { target in
                 Button(copy.text("返回修改"), role: .cancel) { saveTarget = nil }
-                Button(copy.text("確認並存入")) { saveConfirmed(target) }
+                Button(copy.text(saveWithoutArea ? "確認存成無面積紀錄" : "確認並存入")) { saveConfirmed(target) }
             } message: { target in
                 Text(copy.confirmation(target))
             }
@@ -1348,9 +1445,9 @@ struct LiteMeasureView: View {
     }
 
     @ViewBuilder
-    private func saveRow(e: DepthAreaResult) -> some View {
-        let v = liteVerdict(e)
-        if v.usable {
+    private func saveRow() -> some View {
+        let outlineOnly = vm.canSaveOutlineOnly
+        if outlineOnly || vm.estimate.map({ liteVerdict($0).usable }) == true {
             let selected = availableGroups.first { $0.id == woundID }
             let target = currentSaveTarget
             HStack(alignment: .top, spacing: 10) {
@@ -1443,6 +1540,8 @@ struct LiteMeasureView: View {
             Button {
                 guard woundCheck == nil, let target = currentSaveTarget else { return }
                 saveTarget = target
+                saveGeneration = vm.saveGeneration
+                saveWithoutArea = outlineOnly
                 showSaveConfirmation = true
             } label: {
                 if woundCheck == .saving {
@@ -1451,7 +1550,7 @@ struct LiteMeasureView: View {
                         Text(copy.text("正在確認傷口名額並存入紀錄…"))
                     }
                 } else {
-                    Text(copy.text(vm.savedId == nil ? "存入紀錄" : "✓ 已存入紀錄"))
+                    Text(copy.text(outlineOnly ? "存入照片與圈選（無面積）" : (vm.savedId == nil ? "存入紀錄" : "✓ 已存入紀錄")))
                 }
             }
             .buttonStyle(.bordered)
@@ -1482,8 +1581,10 @@ struct LiteMeasureView: View {
 
     private func saveConfirmed(_ target: LiteWoundSaveTarget) {
         defer { saveTarget = nil }
-        guard vm.savedId == nil, !vm.busy, !store.needsReload,
-              let e = vm.estimate, liteVerdict(e).usable else { return }
+        let generation = saveGeneration
+        let outlineOnly = saveWithoutArea
+        guard vm.savedId == nil, !vm.busy, !store.needsReload, generation == vm.saveGeneration,
+              outlineOnly ? vm.canSaveOutlineOnly : vm.estimate.map({ liteVerdict($0).usable }) == true else { return }
         guard currentSaveTarget == target else {
             saveNotice = "傷口或位置已變更，請重新確認後存入。"
             return
@@ -1509,7 +1610,7 @@ struct LiteMeasureView: View {
                 let permit = try await nativeSession?.woundPermit(id: id, owner: owner) { fullRoster = $0 }
                 guard nativeSession?.identity.generation == accountGeneration, vm.image === image,
                       vm.draft?.id == draftID, currentSaveTarget == target,
-                      !store.needsReload, !vm.busy, vm.savedId == nil else { throw LiteWoundTrackingError.changed }
+                      vm.saveGeneration == generation, !store.needsReload, !vm.busy, vm.savedId == nil else { throw LiteWoundTrackingError.changed }
                 guard store.maySave(to: id, permit: permit) else {
                     if permit == nil {
                         hitLocalLimit = true
@@ -1517,7 +1618,7 @@ struct LiteMeasureView: View {
                     }
                     throw LiteWoundTrackingError.changed
                 }
-                persistConfirmed(target, permit: permit)
+                persistConfirmed(target, permit: permit, outlineOnly: outlineOnly)
             } catch {
                 let failure = (error as? LiteWoundTrackingError) ?? .unavailable
                 if case .full = failure, target.woundID.isEmpty, let image {
@@ -1543,14 +1644,14 @@ struct LiteMeasureView: View {
         }
     }
 
-    private func persistConfirmed(_ target: LiteWoundSaveTarget, permit: LiteWoundPermit?) {
+    private func persistConfirmed(_ target: LiteWoundSaveTarget, permit: LiteWoundPermit?, outlineOnly: Bool) {
         guard let saved = vm.saveCapture(in: store, selectedWoundID: target.woundID,
-                                        location: target.location, permit: permit) else { return }
+                                        location: target.location, permit: permit, outlineOnly: outlineOnly) else { return }
         woundID = saved.woundID ?? ""
         addingNewWound = false
         vm.savedId = saved.id
         // Only the server receipt confirms annotation delivery; local saving stays independent.
-        vm.submitLayLabel(store: store)
+        if !saved.isOutlineOnly { vm.submitLayLabel(store: store) }
         // The durable measurement is authoritative even if draft finalization
         // is interrupted. Recovery excludes IDs already present in the index.
         let committedDraft = vm.draft

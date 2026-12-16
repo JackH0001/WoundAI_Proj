@@ -13,7 +13,7 @@ final class LitePDFReportTests: XCTestCase {
             return try XCTUnwrap(PropertyListSerialization.propertyList(from: Data(contentsOf: url), format: nil) as? [String: String])
         }
         let en = try table("en"), zh = try table("zh-Hant")
-        XCTAssertEqual(Set(en.keys), Set(zh.keys)); XCTAssertEqual(en.count, 137)
+        XCTAssertEqual(Set(en.keys), Set(zh.keys)); XCTAssertEqual(en.count, 143)
         for (key,value) in zh { XCTAssertEqual(key,value) }
         for (key,value) in en {
             XCTAssertFalse(value.isEmpty)
@@ -108,6 +108,103 @@ final class LitePDFReportTests: XCTestCase {
             woundLocation: LiteWoundLocation(side: "right", site: "heel"),
             measurementContext: LiteMeasurementContext(depth: d, result: r, warnings: []), contourOrigin: .manual)
     }
+    private func archivedOutlineOnlyRecord() throws -> LiteRecord {
+        var row = record()
+        row.id = "private-outline"
+        row.dateISO = "2026-10-29T01:00:00Z"
+        row.quality = LiteRecord.outlineOnlyQuality
+        row.surfaceCm2 = nil; row.projectedCm2 = nil; row.measurementContext = nil
+        row.tiltDeg = nil; row.volumeMl = nil; row.maxDepthMm = nil
+        // Exercise the same numeric archive representation used after reopening.
+        return try JSONDecoder().decode(LiteRecord.self, from: JSONEncoder().encode(row))
+    }
+
+    /// Sample a small rectangle in printed points, measured from the page's top left.
+    /// The existing synthetic photo is pink on grey. Only its saved outline is teal.
+    private func renderedInk(_ page: PDFPage, in rect: CGRect) throws -> (pink: Int, teal: Int) {
+        let pdf = try XCTUnwrap(page.pageRef)
+        let scale: CGFloat = 3
+        let w = Int(rect.width * scale), h = Int(rect.height * scale)
+        var pixels = [UInt8](repeating: 0, count: w * h * 4)
+        try pixels.withUnsafeMutableBytes { raw in
+            let bitmap = try XCTUnwrap(CGContext(data: raw.baseAddress, width: w, height: h,
+                bitsPerComponent: 8, bytesPerRow: w * 4, space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue))
+            bitmap.scaleBy(x: scale, y: scale)
+            bitmap.translateBy(x: -rect.minX, y: rect.maxY - pdf.getBoxRect(.mediaBox).maxY)
+            bitmap.drawPDFPage(pdf)
+        }
+        var pink = 0, teal = 0
+        for i in stride(from: 0, to: pixels.count, by: 4) {
+            let r = Int(pixels[i]), g = Int(pixels[i+1]), b = Int(pixels[i+2])
+            if r > 180 && r - g > 90 && r - b > 60 { pink += 1 }
+            if g - r > 45 && b - r > 45 { teal += 1 }
+        }
+        return (pink, teal)
+    }
+
+    private func assertOutlineOnlyPhotoPage(_ page: PDFPage, english: Bool) throws {
+        let text = try XCTUnwrap(page.string)
+        XCTAssertTrue(text.contains(english ? "Area unavailable" : "未提供面積"))
+        XCTAssertTrue(text.lowercased().contains(english ? "thin teal line" : "青色細線"))
+        for value in ["cm²", "10.08", "9.91", "private-", LiteRecord.outlineOnlyQuality] {
+            XCTAssertFalse(text.contains(value), value)
+        }
+        XCTAssertNil(text.range(of: #"(?<![0-9.,])(?:[-−]1|0)[.,]00(?![0-9])"#, options: .regularExpression))
+        let ink = try renderedInk(page, in: CGRect(x: 276, y: 145, width: 44, height: 470))
+        XCTAssertGreaterThan(ink.pink, 1000, "Missing synthetic photograph")
+        XCTAssertGreaterThan(ink.teal, 30, "Missing drawn outline")
+    }
+
+    func testOutlineOnlySinglePDFRendersPhotoAndOutlineWithoutNumericArea() throws {
+        let row = try archivedOutlineOnlyRecord(), photo = image()
+        for locale in [LiteReportCopy.originalLocale, english] {
+            let data = LitePDFReport.render(record: row, image: photo, locale: locale)
+            let pdf = try XCTUnwrap(PDFDocument(data: data))
+            XCTAssertEqual(pdf.pageCount, 1)
+            try assertOutlineOnlyPhotoPage(XCTUnwrap(pdf.page(at: 0)), english: locale == english)
+        }
+    }
+
+    func testOutlineOnlyTimelinePDFRendersPhotoAndBreaksThePrintedTrend() throws {
+        let first = record(), gap = try archivedOutlineOnlyRecord(), photo = image()
+        var last = first
+        last.id = "private-last"; last.dateISO = "2026-10-30T01:00:00Z"
+        last.surfaceCm2 = 8.25; last.projectedCm2 = 8.10
+        let group = LiteWoundGroup(id: try XCTUnwrap(first.woundID), name: "Synthetic", location: first.woundLocation)
+        func render(_ rows: [LiteRecord], photos: Bool = true) throws -> PDFDocument {
+            let selection = try LiteTimelineSelection(group: group, records: rows, locale: english)
+            let file = try LiteTimelinePDF.export(selection, photos: photos) { _ in photo }
+            defer { file.remove() }
+            return try XCTUnwrap(PDFDocument(data: Data(contentsOf: file.url)))
+        }
+        let report = try render([last, gap, first])
+        XCTAssertEqual(report.pageCount, 4)
+        let index = try XCTUnwrap(report.page(at: 0))
+        let text = try XCTUnwrap(index.string).replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+        for value in ["2 / 3 plotted", "10.08", "Area not available", "8.25"] {
+            XCTAssertTrue(text.contains(value), value)
+        }
+        XCTAssertNil(text.range(of: #"(?<![0-9.,])(?:[-−]1|0)[.,]00(?![0-9])"#, options: .regularExpression))
+        try assertOutlineOnlyPhotoPage(XCTUnwrap(report.page(at: 2)), english: true)
+
+        // The plot on the photo index runs from x=86 to x=535 at y=208...274.
+        // Use the two measured rows alone as a positive control for the line detector.
+        let middle = CGRect(x: 285, y: 202, width: 50, height: 78)
+        let control = try render([first, last])
+        XCTAssertGreaterThan(try renderedInk(XCTUnwrap(control.page(at: 0)), in: middle).teal, 30)
+        for x in [CGFloat(78), 527] {
+            XCTAssertGreaterThan(try renderedInk(index, in: CGRect(x: x, y: 202, width: 16, height: 78)).teal, 30)
+        }
+        XCTAssertEqual(try renderedInk(index, in: middle).teal, 0, "Line bridges an unmeasured observation")
+
+        let hidden = try render([gap], photos: false)
+        XCTAssertTrue(normalized(hidden).contains("Photos and outlines omitted by selection"))
+        XCTAssertTrue(normalized(hidden).contains("0 / 1 plotted"))
+        let body = try renderedInk(XCTUnwrap(hidden.page(at: 0)), in: CGRect(x: 276, y: 380, width: 44, height: 340))
+        XCTAssertEqual(body.pink, 0); XCTAssertEqual(body.teal, 0)
+    }
+
     func testSingleReportLabelsVerifiedAndHistoricalContourVersions() throws {
         var row = record()
         row.contourOrigin = .cloud(route: "student", contract: LiteContourOrigin.studentV1)
@@ -557,5 +654,118 @@ final class LitePDFReportTests: XCTestCase {
     }
     func testNonPDFBytesCannotBeSharedAsAReport() {
         XCTAssertThrowsError(try LitePDFShare(data: Data("invalid".utf8)))
+    }
+}
+
+extension LitePDFReportTests {
+    private func timelineRequest(photos: Bool = LiteTimelineExportRequest.defaultPhotos,
+                                 language: Locale = LiteReportCopy.originalLocale) throws -> LiteTimelineExportRequest {
+        var row = record()
+        row.woundID = "sample"
+        var other = row
+        other.id = "other"; other.woundID = "excluded"
+        let selection = try LiteTimelineSelection(group: .init(id: "sample", name: "Paper"),
+                                                   records: [row, other], locale: language)
+        return LiteTimelineExportRequest(selection: selection, photos: photos)
+    }
+
+    func testTimelineSummaryUsesTheSelectedCountAndPhotoOptionInBothLanguages() throws {
+        for language in [english, LiteReportCopy.originalLocale] {
+            let en = language == english
+            let included = try timelineRequest(language: language)
+            let omitted = try timelineRequest(photos: false, language: language)
+            XCTAssertTrue(included.photos)
+            for request in [included, omitted] {
+                XCTAssertEqual(request.selection.rows.count, 1)
+                XCTAssertTrue(request.summary.contains(en ? "Records: 1" : "共 1 筆"))
+                XCTAssertTrue(request.summary.contains(en ? "All dates" : "全部日期"))
+                XCTAssertFalse(request.summary.contains("private-"))
+            }
+            XCTAssertEqual(included.shareTitle, en ? "Share PDF (1) with photos" : "分享 1 筆 PDF・含照片")
+            XCTAssertEqual(omitted.shareTitle, en ? "Share PDF (1) without photos" : "分享 1 筆 PDF・不含照片")
+            XCTAssertTrue(included.summary.contains(en ? "Includes available photos and outlines" : "附上可讀取的照片與圈選"))
+            XCTAssertTrue(omitted.summary.contains(en ? "No photos or outlines" : "不附照片與圈選"))
+            XCTAssertEqual(included.selection.copy.text("取消製作"), en ? "Cancel export" : "取消製作")
+            let changed = "報告內容已變更，請重新確認後再產生 PDF。"
+            XCTAssertEqual(included.selection.copy.text(changed),
+                           en ? "Report contents changed. Review your selection and create the PDF again." : changed)
+        }
+    }
+
+    func testTimelineRequestRejectsChangedPhotosDatesOrSameCountReplacements() throws {
+        let request = try timelineRequest()
+        let old = request.selection
+        XCTAssertTrue(request.matches(old, photos: true))
+        XCTAssertFalse(request.matches(old, photos: false))
+        let first = try XCTUnwrap(old.rows.first)
+        let day = try XCTUnwrap(old.date(of: first))
+        let changedRange = try LiteTimelineSelection(group: old.group, records: [first], first: day, last: day)
+        XCTAssertFalse(request.matches(changedRange, photos: true))
+        var revised = first; revised.polysJson = nil
+        let replaced = try LiteTimelineSelection(group: old.group, records: [revised])
+        XCTAssertFalse(request.matches(replaced, photos: true))
+        var newPhoto = first; newPhoto.imageName = "replacement.jpg"
+        let other = try LiteTimelineSelection(group: old.group, records: [newPhoto])
+        XCTAssertFalse(request.matches(other, photos: true))
+    }
+
+    @MainActor
+    func testTimelineCancelAndStaleCompletionNeverOfferAFileAndRetryIsUnlocked() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let flow = LiteTimelineExportFlow()
+        let request = try timelineRequest()
+        let pdf = LitePDFReport.render(record: record(), image: image())
+        let cancelled = try LitePDFShare(data: pdf, directory: directory)
+        let stale = try LitePDFShare(data: pdf, directory: directory)
+        let other = try LitePDFShare(data: pdf, directory: directory)
+        let first = try XCTUnwrap(flow.begin(request, stillCurrent: { true }, render: { _ in cancelled }))
+        XCTAssertTrue(flow.creating)
+        XCTAssertTrue(flow.locked)
+        XCTAssertEqual(flow.active?.summary, request.summary)
+        XCTAssertNil(flow.begin(request, stillCurrent: { true }, render: { _ in other }))
+        flow.cancel()
+        await first.value
+        XCTAssertNil(flow.share)
+        XCTAssertFalse(flow.locked)
+        XCTAssertNil(flow.problem)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: cancelled.url.path))
+        let second = try XCTUnwrap(flow.begin(request, stillCurrent: { false }, render: { _ in stale }))
+        await second.value
+        XCTAssertFalse(flow.locked)
+        XCTAssertNil(flow.share)
+        XCTAssertNotNil(flow.problem)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: stale.url.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: other.url.path))
+    }
+
+    @MainActor
+    func testTimelineRenderFailureThenRetryUsesNewOptionUntilSheetDismissal() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let flow = LiteTimelineExportFlow()
+        let included = try timelineRequest(), omitted = try timelineRequest(photos: false)
+        let first = try XCTUnwrap(flow.begin(included, stillCurrent: { true }, render: { _ in
+            throw LiteTimelineError.invalidSelection
+        }))
+        await first.value
+        XCTAssertFalse(flow.locked)
+        XCTAssertNotNil(flow.problem)
+        XCTAssertNil(flow.share)
+        let retry = try XCTUnwrap(flow.begin(omitted, stillCurrent: { true }, render: { request in
+            try LiteTimelinePDF.export(request.selection, photos: request.photos, image: { _ in nil }, directory: directory)
+        }))
+        await retry.value
+        let item = try XCTUnwrap(flow.share)
+        XCTAssertTrue(flow.locked)
+        XCTAssertFalse(flow.creating)
+        XCTAssertNil(flow.problem)
+        let doc = try XCTUnwrap(PDFDocument(url: item.url))
+        XCTAssertTrue(doc.string?.contains("照片與圈選依選項省略") == true)
+        flow.share = nil
+        XCTAssertTrue(flow.locked)
+        flow.finishSharing()
+        XCTAssertFalse(flow.locked)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: item.url.path))
     }
 }

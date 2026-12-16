@@ -110,16 +110,40 @@ struct LiteConsentView: View {
     }
 }
 
-/// 設定：研究同意開關＋拍攝要領。
-/// 2026-08-19 移除「進階（開發測試）」帳密區——雲端辨識已切換到匿名
-/// `lite/segment` 端點，民眾版不再有任何帳號概念（交辦清單第 5 項）。
+/// Read-only summary. A preference, a service receipt and this build's
+/// permission to upload new media are independent.
+enum LiteResearchOverview: String {
+    case off = "已關閉研究上傳"
+    case on = "已開啟研究上傳"
+    case limited = "已同意研究，本版不傳新照片或深度圖"
+    case review = "研究上傳已暫停，請重新閱讀說明"
+    case pending = "已要求撤回，等待確認"
+    case withdrawn = "已撤回，已確認清除目前可見媒體"
+    case unverified = "撤回狀態待核對，已暫停上傳"
+    case deletion = "因刪帳要求暫停研究上傳"
+
+    static func resolve(stored: Bool?, current: Bool?, deletionPaused: Bool,
+                        blocked: Bool, phase: LiteWithdrawalRecord.Phase?, limited: Bool) -> Self {
+        if deletionPaused { return .deletion }
+        if phase == .pending { return .pending }
+        if phase == .liveMediaRemoved { return .withdrawn }
+        if blocked { return .unverified }
+        guard stored == true else { return .off }
+        if current == nil { return .review }
+        guard current == true else { return .off }
+        return limited ? .limited : .on
+    }
+}
+
 struct LiteSettingsView: View {
+    @Environment(\.liteRearLiDARAvailable) private var canCapture
     @Environment(\.locale) private var locale
     private var copy: LiteResearchCopy { LiteResearchCopy(locale: locale) }
     /// Explicit candidate composition; ordinary shipping startup leaves this nil.
     var accountManagement:LiteAccountManagementView?=nil
     var nativeSession:LiteNativeSession?=nil
     var nativeSetupNotice: LiteNativeSetupNotice? = nil
+    var openRecords: (() -> Void)? = nil
     private var installedVersion: String {
         let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? copy.text("未知")
         let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? copy.text("未知")
@@ -127,11 +151,145 @@ struct LiteSettingsView: View {
     }
     @AppStorage(LitePrefs.researchChoiceKey) private var storedChoice: Bool?
     @AppStorage(LitePrefs.noticeKey) private var reviewedNotice: String?
+    @StateObject private var withdrawal = LiteWithdrawalModel.shared
+
+    private var overview: LiteResearchOverview {
+        .resolve(stored: storedChoice,
+                 current: LitePrefs.reviewedChoice(LitePrefs.researchConsent, notice: reviewedNotice),
+                 deletionPaused: LitePrefs.researchPausedForAccountDeletion,
+                 blocked: withdrawal.blocksUploads, phase: withdrawal.record?.phase,
+                 limited: LiteResearchCopy.limitedCaptureNotice != nil)
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section(copy.text("App 資訊")) {
+                    LabeledContent("App", value: "WoundAILite")
+                    LabeledContent(copy.text("版本（建置號）"), value: installedVersion)
+                    NavigationLink(copy.text("操作指南")) {
+                        LiteOperationGuide(version: installedVersion, personal: LiteNativeBuild.includesService,
+                                           nativeSession: nativeSession)
+                    }.accessibilityIdentifier("lite.help.open")
+                        .textSelection(.enabled)
+                    LitePrivacyLink()
+                    LiteTermsLink()
+                    NavigationLink(LiteReminderCopy(locale: locale).text("本機紀錄提醒")) { LiteReminderView() }
+                        .accessibilityIdentifier("lite.reminder.open")
+                    if LiteNativeBuild.includesService { LiteAppleSubscriptionLink() }
+                }
+                if let accountManagement {
+                    Section(LiteServiceCopy.text("服務帳號")) {
+                        NavigationLink(LiteServiceCopy.text("帳號與刪除")) {accountManagement}
+                    }
+                }
+                if let nativeSession {
+                    Section(LiteServiceCopy.text("個人服務")) {
+                        NavigationLink(LiteNativePurchaseView.title(canCapture: canCapture, locale: locale)) { LiteNativePurchaseView(session: nativeSession) }
+                            .accessibilityIdentifier("lite.settings.plus")
+                        NavigationLink(LiteServiceCopy.text("服務登入、訂閱與刪帳")) { LiteNativeSessionView(session:nativeSession) }
+                    }
+                } else if let nativeSetupNotice {
+                    Section(LiteServiceCopy.text("個人服務")) {
+                        switch nativeSetupNotice {
+                        case .missingConfiguration:
+                            Text(LiteServiceCopy.text("個人服務尚未開放。您仍可使用本機紀錄。"))
+                        case .distributionUnavailable(let retry):
+                            Text(LiteServiceCopy.text("目前無法確認 App 的商店來源。您仍可使用本機紀錄。"))
+                            Button(copy.text("重新準備服務入口"), action: retry)
+                        case .storageUnavailable(let retry):
+                            Text(copy.text("服務資料暫時無法讀取。請解鎖裝置後再試。"))
+                            Button(copy.text("重新準備服務入口"), action: retry)
+                        }
+                    }
+                }
+                #if DEBUG && targetEnvironment(simulator)
+                if ProcessInfo.processInfo.arguments.contains("-lite-commerce-lab") {
+                    Section(copy.text("內部驗證")) {
+                        NavigationLink(copy.text("訂閱、廣告與固定收案（合成）")) { LiteCommerceLab() }
+                    }
+                }
+                #endif
+                Section(copy.text("研究上傳")) {
+                    NavigationLink {
+                        LiteResearchManagementView(withdrawal: withdrawal)
+                    } label: {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(copy.text("管理研究與撤回"))
+                            Text(copy.text(overview.rawValue)).font(.footnote).foregroundStyle(.secondary)
+                        }
+                    }
+                    .accessibilityIdentifier("lite.research.manage")
+                }
+                Section {
+                    NavigationLink(copy.text("手機資料管理")) { LitePhoneDataView(openRecords: openRecords) }
+                        .accessibilityIdentifier("lite.localData.manage")
+                }
+                if let nativeSession {
+                    Section(copy.text("個人雲端辨識")) {
+                        NavigationLink(copy.text("查看個人帳號今日額度")) { LitePersonalBalanceView(session: nativeSession) }
+                        Text(copy.text("免費追蹤 1 處，Plus 每帳戶最多同時追蹤 5 處。每日個人辨識總額為免費 2 次、Plus 10 次。本機圈選、保存及分享時間軸 PDF 不扣辨識次數。"))
+                            .font(.footnote).foregroundStyle(.secondary)
+                    }
+                }
+                Section(copy.text("拍攝要領")) {
+                    Text(copy.text("・正對傷口拍攝（斜拍會造成面積誤差，App 會提醒）\n"
+                         + "・距離 25–40 公分，等中央對焦框變綠再按快門\n"
+                         + "・光線充足、避免反光與濕亮面\n"
+                         + "・只拍傷口部位：請勿讓臉部、證件或可辨識個人的物品入鏡"
+                         + "（尤其開啟研究上傳時）\n"
+                         + "・小於 1 cm² 的傷口誤差較大，數字僅供趨勢參考"))
+                        .font(.footnote)
+                }
+                Section(copy.text("量測結果怎麼讀")) {
+                    Text(copy.text("「傷口面積」使用 LiDAR 深度與圈選輪廓估算皮膚表面積。角度、光線、深度品質與圈選都會影響結果。"
+                         + "本 App 為健康參考工具，非醫療診斷；傷口有惡化跡象請就醫。"))
+                        .font(.footnote)
+                    NavigationLink(copy.text("精確度與限制")) { LiteMeasurementInfoView() }
+                }
+            }
+            .navigationTitle(LiteServiceCopy.text("設定"))
+        }
+    }
+}
+
+private struct LitePhoneDataView: View {
+    @Environment(\.locale) private var locale
+    @Environment(\.dismiss) private var dismiss
+    var openRecords: (() -> Void)?
+    private var copy: LiteResearchCopy { LiteResearchCopy(locale: locale) }
+
+    var body: some View {
+        Form {
+            Section(copy.text("儲存與備份")) {
+                Text(copy.text("手機紀錄、照片與深度資料設定排除系統備份。換機、刪除 App 或裝置遺失可能無法復原；研究上傳不等於個人備份。此設定不會清除過去已有的備份。"))
+                    .font(.footnote).foregroundStyle(.secondary)
+                    .accessibilityIdentifier("lite.localData.backup")
+            }
+            Section(copy.text("分享與刪除")) {
+                Text(copy.text("在「紀錄」選一處傷口，匯出時間軸 PDF。PDF 可供分享，無法用來還原原始照片與深度資料。"))
+                Text(copy.text("在「紀錄」向左滑動一筆紀錄，再確認刪除。這只會移除手機上的紀錄和對應影像、深度資料，已上傳的研究資料不會因此撤回。"))
+                if let openRecords {
+                    Button(copy.text("前往紀錄")) { dismiss(); openRecords() }
+                        .accessibilityIdentifier("lite.localData.openRecords")
+                }
+            }
+        }
+        .navigationTitle(copy.text("手機資料管理"))
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+private struct LiteResearchManagementView: View {
+    @ObservedObject var withdrawal: LiteWithdrawalModel
+    @Environment(\.locale) private var locale
+    private var copy: LiteResearchCopy { LiteResearchCopy(locale: locale) }
+    @AppStorage(LitePrefs.researchChoiceKey) private var storedChoice: Bool?
+    @AppStorage(LitePrefs.noticeKey) private var reviewedNotice: String?
     @State private var reviewingResearchChoice = false
     private var consent: Bool {
         storedChoice == true && reviewedNotice == LitePrefs.noticeVersion && LitePrefs.researchConsent == true
     }
-    @StateObject private var withdrawal = LiteWithdrawalModel.shared
     @State private var confirmWithdrawal = false
     @State private var reviewRenewedConsent = false
     @State private var confirmedRenewalChoice = false
@@ -213,205 +371,138 @@ struct LiteSettingsView: View {
     }
 
     var body: some View {
-        NavigationStack {
-            Form {
-                Section(copy.text("App 資訊")) {
-                    LabeledContent("App", value: "WoundAILite")
-                    LabeledContent(copy.text("版本（建置號）"), value: installedVersion)
-                    NavigationLink(copy.text("操作指南")) {
-                        LiteOperationGuide(version: installedVersion, personal: LiteNativeBuild.includesService,
-                                           nativeSession: nativeSession)
-                    }.accessibilityIdentifier("lite.help.open")
-                        .textSelection(.enabled)
-                    LitePrivacyLink()
-                    LiteTermsLink()
-                    NavigationLink(LiteReminderCopy(locale: locale).text("本機紀錄提醒")) { LiteReminderView() }
-                        .accessibilityIdentifier("lite.reminder.open")
-                    if LiteNativeBuild.includesService { LiteAppleSubscriptionLink() }
+        Form {
+            Section(copy.text("研究上傳")) {
+                Toggle(copy.text(LiteNativeBuild.includesService ? "上傳資料供研究" : "上傳去識別資料供研究（啟用自動辨識）"), isOn: Binding(
+                    get: { consent },
+                    set: { requested in
+                        if requested { reviewingResearchChoice = true }
+                        else { LitePrefs.researchConsent = false }
+                    }))
+                    .id(consent)
+                    .accessibilityIdentifier("lite.research.toggle")
+                    .disabled(LitePrefs.researchPausedForAccountDeletion || withdrawal.blocksUploads || withdrawal.busy)
+                if let notice = LiteResearchCopy.limitedCaptureNotice {
+                    Text(copy.text(notice)).font(.footnote).foregroundStyle(.secondary)
+                        .accessibilityIdentifier("lite.research.settingsCaptureScope")
+                } else {
+                    Text(copy.text(consent && !LitePrefs.researchPausedForAccountDeletion
+                         ? "研究送件可包含照片、整張深度圖、原始 AI 圈選與後續修訂，以及量測估算與側別部位。可隨時關閉。"
+                         : LiteNativeBuild.includesService ? "可在本機圈選，或登入後從量測頁選擇個人雲端辨識。個人服務和研究使用分開決定。" : "完全離線：照片與深度只留在手機，輪廓手動圈選。"))
+                        .font(.footnote).foregroundStyle(.secondary)
                 }
-                if let accountManagement {
-                    Section(LiteServiceCopy.text("服務帳號")) {
-                        NavigationLink(LiteServiceCopy.text("帳號與刪除")) {accountManagement}
-                    }
+                if LitePrefs.researchPausedForAccountDeletion {
+                    Text(copy.text("因刪帳要求，這部手機已暫停研究上傳。請至帳號刪除頁核對已連結資料的撤回進度。"))
+                        .font(.footnote)
+                } else if withdrawal.blocksUploads {
+                    Text(copy.text("研究上傳已因撤回停用。請查看下方「資料與撤回」狀態；重試查核不會重新開啟研究上傳。"))
+                        .font(.footnote).foregroundStyle(.secondary)
+                } else if storedChoice == true && LitePrefs.researchConsent == nil {
+                    Text(copy.text("研究上傳已暫停。若要繼續，請開啟上方開關，閱讀並同意目前的研究說明。"))
+                        .font(.footnote).foregroundStyle(.secondary)
+                        .accessibilityIdentifier("lite.research.noticeNeedsReview")
                 }
-                if let nativeSession {
-                    Section(LiteServiceCopy.text("個人服務")) {
-                        NavigationLink(LiteServiceCopy.text("Plus 方案與價格")) { LiteNativePurchaseView(session: nativeSession) }
-                            .accessibilityIdentifier("lite.settings.plus")
-                        NavigationLink(LiteServiceCopy.text("服務登入、訂閱與刪帳")) { LiteNativeSessionView(session:nativeSession) }
+            }
+            if !LiteNativeBuild.includesService && consent && !withdrawal.blocksUploads && !LitePrefs.researchPausedForAccountDeletion {
+                Section(copy.text("研究辨識額度")) { LiteResearchQuotaView() }
+            }
+            Section(copy.text("資料與撤回")) {
+                Text(copy.text("關閉研究上傳只停止未來傳送，不會刪除已上傳資料。以下撤回適用於目前服務、此 App 保有可驗證身分的安裝；不刪除手機紀錄，也不代表其他服務或舊版匿名資料已刪除。"))
+                    .font(.footnote).foregroundStyle(.secondary)
+                if withdrawal.record != nil {
+                    Text(copy.withdrawalStatus(withdrawal.statusTitle))
+                        .font(.subheadline).bold()
+                }
+                if let message = withdrawal.message {
+                    Text(copy.withdrawalStatus(message)).font(.footnote).textSelection(.enabled)
+                }
+                Text(copy.text("歷史版本、備份、既有研究標註及已訓練模型的處理尚未完成驗證，不能保證全部刪除。撤回後本安裝維持離線，不會自動建立新身分或恢復研究上傳。"))
+                    .font(.footnote).foregroundStyle(.secondary)
+                if withdrawal.mayReviewUnsentCancellation {
+                    Button(copy.text("閱讀說明並重新同意研究上傳")) { confirmedRenewalChoice = false; reviewRenewedConsent = true }
+                        .disabled(withdrawal.busy || submittingRenewal)
+                }
+                if withdrawal.mayReviewCompletedRenewal {
+                    Button(copy.text("閱讀說明並重新加入研究")) { confirmedRenewalChoice = false; reviewRenewedConsent = true }
+                        .accessibilityIdentifier("lite.research.rejoin")
+                        .disabled(withdrawal.busy || submittingRenewal)
+                    Text(copy.text(LiteResearchCopy.limitedCaptureNotice != nil ? "重新加入只適用於之後的研究參與。本版不會補送舊紀錄或恢復已清除的資料。" : "重新加入只適用於之後的新拍攝，不會恢復已清除資料或補送舊紀錄。"))
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
+                if submittingRenewal {
+                    ProgressView(copy.text("正在核對重新加入；取得確認前，研究上傳保持關閉。"))
+                        .accessibilityIdentifier("lite.research.rejoin.progress")
+                }
+                if let renewalResult {
+                    Text(copy.withdrawalStatus(renewalResult)).font(.footnote).textSelection(.enabled)
+                        .accessibilityIdentifier("lite.research.rejoin.result")
+                }
+                Button(copy.text(withdrawal.busy ? "處理中…" : (withdrawal.record == nil || withdrawal.cancelledBeforeSubmission || withdrawal.renewed ? "撤回研究並要求清除雲端媒體" : "重試／查核撤回")), role: .destructive) {
+                    if withdrawal.record == nil || withdrawal.cancelledBeforeSubmission || withdrawal.renewed { confirmWithdrawal = true }
+                    else { Task { await withdrawal.request(server: AppSettings.backendURL()) } }
+                }
+                .disabled(withdrawal.busy || withdrawal.finished)
+                Link(copy.text("聯絡資料處理支援"), destination: URL(string: "mailto:jack.hou@gmail.com")!)
+                .confirmationDialog(copy.text("撤回研究並要求清除雲端媒體？"), isPresented: $confirmWithdrawal,
+                                    titleVisibility: .visible) {
+                    Button(copy.text("確認撤回"), role: .destructive) {
+                        LitePrefs.researchConsent = false
+                        Task { await withdrawal.request(server: AppSettings.backendURL()) }
                     }
-                } else if let nativeSetupNotice {
-                    Section(LiteServiceCopy.text("個人服務")) {
-                        switch nativeSetupNotice {
-                        case .missingConfiguration:
-                            Text(LiteServiceCopy.text("個人服務尚未開放。您仍可使用本機紀錄。"))
-                        case .distributionUnavailable(let retry):
-                            Text(LiteServiceCopy.text("目前無法確認 App 的商店來源。您仍可使用本機紀錄。"))
-                            Button(copy.text("重新準備服務入口"), action: retry)
-                        case .storageUnavailable(let retry):
-                            Text(copy.text("服務資料暫時無法讀取。請解鎖裝置後再試。"))
-                            Button(copy.text("重新準備服務入口"), action: retry)
+                    Button(copy.text("取消"), role: .cancel) {}
+                } message: {
+                    Text(copy.text("先停止未來上傳，再送出撤回請求。既有影像與深度的可見媒體清除後無法復原；本機紀錄仍保留。若網路中斷，請回來重試查核。"))
+                }
+            }
+            Section(copy.text("研究連線")) {
+                Text(copy.text("裝置登記用於核對這次安裝的防偽身分，協助上傳與撤回對應同一安裝。它不是研究同意、訂閱或深度校正；已有登記時可能只讀取手機保存的身分，不代表所有雲端功能目前可用。"))
+                    .font(.footnote).foregroundStyle(.secondary)
+                #if DEBUG
+                Text(copy.text("此為本機開發簽章版，目前雲端只接受 TestFlight 或 App Store 版本。可使用本機量測與保存；雲端驗收須改用符合簽章要求的版本。"))
+                    .font(.footnote)
+                #else
+                Button(copy.text(checkingConnection ? "核對中…" : "核對研究用裝置登記（不傳照片）")) {
+                    Task { await checkConnection() }
+                }
+                .disabled(checkingConnection || LitePrefs.researchConsent != true || withdrawal.blocksUploads || withdrawal.busy)
+                if let connectionMessage { Text(copy.text(connectionMessage)).font(.footnote) }
+                if mayRepairRegistration {
+                    Button(copy.text("修復尚未完成的裝置登記")) { confirmRegistrationRepair = true }
+                        .disabled(checkingConnection || LitePrefs.researchConsent != true || withdrawal.blocksUploads || withdrawal.busy)
+                        .confirmationDialog(copy.text("核對並修復未完成的登記？"), isPresented: $confirmRegistrationRepair,
+                                            titleVisibility: .visible) {
+                            Button(copy.text("核對並修復")) { Task { await checkConnection(repair: true) } }
+                            Button(copy.text("取消"), role: .cancel) { }
+                        } message: {
+                            Text(copy.text("先查詢原登記是否已成功；僅伺服器確認尚未完成登記、目前服務沒有綁定紀錄且研究上傳仍獲同意時，才建立新的驗證。原驗證與處置稽核會保留，不刪紀錄、不恢復已撤回資料，也不傳送照片。"))
                         }
-                    }
-                }
-                #if DEBUG && targetEnvironment(simulator)
-                if ProcessInfo.processInfo.arguments.contains("-lite-commerce-lab") {
-                    Section(copy.text("內部驗證")) {
-                        NavigationLink(copy.text("訂閱、廣告與固定收案（合成）")) { LiteCommerceLab() }
-                    }
                 }
                 #endif
-                Section(copy.text("研究上傳")) {
-                    Toggle(copy.text(LiteNativeBuild.includesService ? "上傳資料供研究" : "上傳去識別資料供研究（啟用自動辨識）"), isOn: Binding(
-                        get: { consent },
-                        set: { requested in
-                            if requested { reviewingResearchChoice = true }
-                            else { LitePrefs.researchConsent = false }
-                        }))
-                        .id(consent)
-                        .accessibilityIdentifier("lite.research.toggle")
-                        .disabled(LitePrefs.researchPausedForAccountDeletion || withdrawal.blocksUploads || withdrawal.busy)
-                    if let notice = LiteResearchCopy.limitedCaptureNotice {
-                        Text(copy.text(notice)).font(.footnote).foregroundStyle(.secondary)
-                            .accessibilityIdentifier("lite.research.settingsCaptureScope")
-                    } else {
-                        Text(copy.text(consent && !LitePrefs.researchPausedForAccountDeletion
-                             ? "研究送件可包含照片、整張深度圖、原始 AI 圈選與後續修訂，以及量測估算與側別部位。可隨時關閉。"
-                             : LiteNativeBuild.includesService ? "可在本機圈選，或登入後從量測頁選擇個人雲端辨識。個人服務和研究使用分開決定。" : "完全離線：照片與深度只留在手機，輪廓手動圈選。"))
-                            .font(.footnote).foregroundStyle(.secondary)
-                    }
-                    if LitePrefs.researchPausedForAccountDeletion {
-                        Text(copy.text("因刪帳要求，這部手機已暫停研究上傳。請至帳號刪除頁核對已連結資料的撤回進度。"))
-                            .font(.footnote)
-                    } else if withdrawal.blocksUploads {
-                        Text(copy.text("研究上傳已因撤回停用。請查看下方「資料與撤回」狀態；重試查核不會重新開啟研究上傳。"))
-                            .font(.footnote).foregroundStyle(.secondary)
-                    } else if storedChoice == true && LitePrefs.researchConsent == nil {
-                        Text(copy.text("研究上傳已暫停。若要繼續，請開啟上方開關，閱讀並同意目前的研究說明。"))
-                            .font(.footnote).foregroundStyle(.secondary)
-                            .accessibilityIdentifier("lite.research.noticeNeedsReview")
-                    }
-                }
-                if !LiteNativeBuild.includesService && consent && !withdrawal.blocksUploads && !LitePrefs.researchPausedForAccountDeletion {
-                    Section(copy.text("研究辨識額度")) { LiteResearchQuotaView() }
-                }
-                if let nativeSession {
-                    Section(copy.text("個人雲端辨識")) {
-                        NavigationLink(copy.text("查看個人帳號今日額度")) { LitePersonalBalanceView(session: nativeSession) }
-                        Text(copy.text("免費追蹤 1 處，Plus 每帳戶最多同時追蹤 5 處。每日個人辨識總額為免費 2 次、Plus 10 次。本機圈選、保存及分享時間軸 PDF 不扣辨識次數。"))
-                            .font(.footnote).foregroundStyle(.secondary)
-                    }
-                }
-                Section(copy.text("雲端連線核對")) {
-                    Text(copy.text("裝置登記用於核對這次安裝的防偽身分，協助上傳與撤回對應同一安裝。它不是研究同意、訂閱或深度校正；已有登記時可能只讀取手機保存的身分，不代表所有雲端功能目前可用。"))
-                        .font(.footnote).foregroundStyle(.secondary)
-                    #if DEBUG
-                    Text(copy.text("此為本機開發簽章版，目前雲端只接受 TestFlight 或 App Store 版本。可使用本機量測與保存；雲端驗收須改用符合簽章要求的版本。"))
-                        .font(.footnote)
-                    #else
-                    Button(copy.text(checkingConnection ? "核對中…" : "核對裝置登記（不傳照片）")) {
-                        Task { await checkConnection() }
-                    }
-                    .disabled(checkingConnection || LitePrefs.researchConsent != true || withdrawal.blocksUploads || withdrawal.busy)
-                    if let connectionMessage { Text(copy.text(connectionMessage)).font(.footnote) }
-                    if mayRepairRegistration {
-                        Button(copy.text("修復尚未完成的裝置登記")) { confirmRegistrationRepair = true }
-                            .disabled(checkingConnection || LitePrefs.researchConsent != true || withdrawal.blocksUploads || withdrawal.busy)
-                            .confirmationDialog(copy.text("核對並修復未完成的登記？"), isPresented: $confirmRegistrationRepair,
-                                                titleVisibility: .visible) {
-                                Button(copy.text("核對並修復")) { Task { await checkConnection(repair: true) } }
-                                Button(copy.text("取消"), role: .cancel) { }
-                            } message: {
-                                Text(copy.text("先查詢原登記是否已成功；僅伺服器確認尚未完成登記、目前服務沒有綁定紀錄且研究上傳仍獲同意時，才建立新的驗證。原驗證與處置稽核會保留，不刪紀錄、不恢復已撤回資料，也不傳送照片。"))
-                            }
-                    }
-                    #endif
-                }
-                Section(copy.text("拍攝要領")) {
-                    Text(copy.text("・正對傷口拍攝（斜拍會造成面積誤差，App 會提醒）\n"
-                         + "・距離 25–40 公分，等中央對焦框變綠再按快門\n"
-                         + "・光線充足、避免反光與濕亮面\n"
-                         + "・只拍傷口部位：請勿讓臉部、證件或可辨識個人的物品入鏡"
-                         + "（尤其開啟研究上傳時）\n"
-                         + "・小於 1 cm² 的傷口誤差較大，數字僅供趨勢參考"))
-                        .font(.footnote)
-                }
-                Section(copy.text("量測結果怎麼讀")) {
-                    Text(copy.text("「傷口面積」使用 LiDAR 深度與圈選輪廓估算皮膚表面積。角度、光線、深度品質與圈選都會影響結果。"
-                         + "本 App 為健康參考工具，非醫療診斷；傷口有惡化跡象請就醫。"))
-                        .font(.footnote)
-                    NavigationLink(copy.text("精確度與限制")) { LiteMeasurementInfoView() }
-                }
-                Section(copy.text("資料與撤回")) {
-                    Text(copy.text("手機紀錄、照片與深度資料設定排除系統備份。換機、刪除 App 或裝置遺失可能無法復原；研究上傳不等於個人備份。此設定不會清除過去已有的備份。"))
-                        .font(.footnote).foregroundStyle(.secondary)
-                    Text(copy.text("關閉研究上傳只停止未來傳送，不會刪除已上傳資料。以下撤回適用於目前服務、此 App 保有可驗證身分的安裝；不刪除手機紀錄，也不代表其他服務或舊版匿名資料已刪除。"))
-                        .font(.footnote).foregroundStyle(.secondary)
-                    if withdrawal.record != nil {
-                        Text(copy.withdrawalStatus(withdrawal.statusTitle))
-                            .font(.subheadline).bold()
-                    }
-                    if let message = withdrawal.message {
-                        Text(copy.withdrawalStatus(message)).font(.footnote).textSelection(.enabled)
-                    }
-                    Text(copy.text("歷史版本、備份、既有研究標註及已訓練模型的處理尚未完成驗證，不能保證全部刪除。撤回後本安裝維持離線，不會自動建立新身分或恢復研究上傳。"))
-                        .font(.footnote).foregroundStyle(.secondary)
-                    if withdrawal.mayReviewUnsentCancellation {
-                        Button(copy.text("閱讀說明並重新同意研究上傳")) { confirmedRenewalChoice = false; reviewRenewedConsent = true }
-                            .disabled(withdrawal.busy || submittingRenewal)
-                    }
-                    if withdrawal.mayReviewCompletedRenewal {
-                        Button(copy.text("閱讀說明並重新加入研究")) { confirmedRenewalChoice = false; reviewRenewedConsent = true }
-                            .accessibilityIdentifier("lite.research.rejoin")
-                            .disabled(withdrawal.busy || submittingRenewal)
-                        Text(copy.text(LiteResearchCopy.limitedCaptureNotice != nil ? "重新加入只適用於之後的研究參與。本版不會補送舊紀錄或恢復已清除的資料。" : "重新加入只適用於之後的新拍攝，不會恢復已清除資料或補送舊紀錄。"))
-                            .font(.footnote).foregroundStyle(.secondary)
-                    }
-                    if submittingRenewal {
-                        ProgressView(copy.text("正在核對重新加入；取得確認前，研究上傳保持關閉。"))
-                            .accessibilityIdentifier("lite.research.rejoin.progress")
-                    }
-                    if let renewalResult {
-                        Text(copy.withdrawalStatus(renewalResult)).font(.footnote).textSelection(.enabled)
-                            .accessibilityIdentifier("lite.research.rejoin.result")
-                    }
-                    Button(copy.text(withdrawal.busy ? "處理中…" : (withdrawal.record == nil || withdrawal.cancelledBeforeSubmission || withdrawal.renewed ? "撤回研究並要求清除雲端媒體" : "重試／查核撤回")), role: .destructive) {
-                        if withdrawal.record == nil || withdrawal.cancelledBeforeSubmission || withdrawal.renewed { confirmWithdrawal = true }
-                        else { Task { await withdrawal.request(server: AppSettings.backendURL()) } }
-                    }
-                    .disabled(withdrawal.busy || withdrawal.finished)
-                    Link(copy.text("聯絡資料處理支援"), destination: URL(string: "mailto:jack.hou@gmail.com")!)
-                    .confirmationDialog(copy.text("撤回研究並要求清除雲端媒體？"), isPresented: $confirmWithdrawal,
-                                        titleVisibility: .visible) {
-                        Button(copy.text("確認撤回"), role: .destructive) {
-                            LitePrefs.researchConsent = false
-                            Task { await withdrawal.request(server: AppSettings.backendURL()) }
-                        }
-                        Button(copy.text("取消"), role: .cancel) {}
-                    } message: {
-                        Text(copy.text("先停止未來上傳，再送出撤回請求。既有影像與深度的可見媒體清除後無法復原；本機紀錄仍保留。若網路中斷，請回來重試查核。"))
-                    }
+            }
+        }
+        .navigationTitle(copy.text("管理研究與撤回"))
+        .navigationBarTitleDisplayMode(.inline)
+        .sheet(isPresented: $reviewingResearchChoice) {
+            LiteConsentView { agreed in
+                reviewingResearchChoice = false
+                if !agreed {
+                    LitePrefs.researchConsent = false
+                } else if !withdrawal.busy && !withdrawal.blocksUploads && !LitePrefs.researchPausedForAccountDeletion {
+                    LitePrefs.researchConsent = true
                 }
             }
-            .navigationTitle(LiteServiceCopy.text("設定"))
-            .sheet(isPresented: $reviewingResearchChoice) {
-                LiteConsentView { agreed in
-                    reviewingResearchChoice = false
-                    if !agreed || !withdrawal.busy { LitePrefs.researchConsent = agreed }
-                }
-            }
-            .sheet(isPresented: $reviewRenewedConsent, onDismiss: submitConfirmedRenewal) {
-                LiteConsentView(onChoose: { choice in
-                    confirmedRenewalChoice = choice
-                    reviewRenewedConsent = false
-                }, renewingUnsentWithdrawal: withdrawal.mayReviewUnsentCancellation,
-                    renewingCompletedWithdrawal: withdrawal.mayReviewCompletedRenewal)
-            }
-            .alert(copy.text(renewalSucceeded ? "已確認重新加入研究" : "重新加入尚未完成"), isPresented: $showRenewalResult) {
-                Button(copy.text("確定"), role: .cancel) { }
-            } message: {
-                Text(copy.withdrawalStatus(renewalResult ?? LiteWithdrawalFailure.renewalUnconfirmed.localizedDescription))
-            }
+        }
+        .sheet(isPresented: $reviewRenewedConsent, onDismiss: submitConfirmedRenewal) {
+            LiteConsentView(onChoose: { choice in
+                confirmedRenewalChoice = choice
+                reviewRenewedConsent = false
+            }, renewingUnsentWithdrawal: withdrawal.mayReviewUnsentCancellation,
+                renewingCompletedWithdrawal: withdrawal.mayReviewCompletedRenewal)
+        }
+        .alert(copy.text(renewalSucceeded ? "已確認重新加入研究" : "重新加入尚未完成"), isPresented: $showRenewalResult) {
+            Button(copy.text("確定"), role: .cancel) { }
+        } message: {
+            Text(copy.withdrawalStatus(renewalResult ?? LiteWithdrawalFailure.renewalUnconfirmed.localizedDescription))
         }
     }
 }

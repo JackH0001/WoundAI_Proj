@@ -190,7 +190,7 @@ struct LiteRootView: View {
                 .tag(LiteRootTab.history)
                 .tabItem { Label(LiteServiceCopy.text("紀錄"), systemImage: "chart.line.uptrend.xyaxis") }
             LiteSettingsView(accountManagement:accountManagement,nativeSession:nativeSession,
-                             nativeSetupNotice:nativeSetupNotice)
+                             nativeSetupNotice:nativeSetupNotice, openRecords: { selectedTab = .history })
                 .tag(LiteRootTab.settings)
                 .tabItem { Label(LiteServiceCopy.text("設定"), systemImage: "gearshape") }
         }

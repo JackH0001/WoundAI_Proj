@@ -46,6 +46,7 @@ final class NativeEntryUITests: XCTestCase {
         attach(app, language + "-first-use-plus")
         app.navigationBars.buttons.element(boundBy: 0).tap()
         #endif
+        openResearchManagement(in: app)
         let toggle = app.switches["lite.research.toggle"].firstMatch
         for _ in 0..<8 where !toggle.isHittable { app.swipeUp() }
         XCTAssertTrue(toggle.isHittable)
@@ -68,12 +69,44 @@ final class NativeEntryUITests: XCTestCase {
         XCTAssertTrue(settings.isHittable)
         XCTAssertFalse(app.staticTexts["lite.research.consent.title"].exists)
         settings.tap()
+        openResearchManagement(in: app)
         let notice = app.staticTexts["lite.research.noticeNeedsReview"]
         for _ in 0..<8 where !notice.isHittable { app.swipeUp() }
         XCTAssertTrue(notice.isHittable)
         XCTAssertTrue(notice.label.hasPrefix("Research uploads are paused."))
         XCTAssertEqual(app.switches["lite.research.toggle"].firstMatch.value as? String, "0")
         attach(app, "paused-research-on-upgrade")
+    }
+
+    @MainActor private func openResearchManagement(in app: XCUIApplication) {
+        let entry = app.buttons["lite.research.manage"].firstMatch
+        for _ in 0..<5 where !entry.isHittable { app.swipeUp() }
+        XCTAssertTrue(entry.isHittable)
+        entry.tap()
+        XCTAssertTrue(app.switches["lite.research.toggle"].firstMatch.waitForExistence(timeout: 5))
+    }
+
+    @MainActor func testDeviceDataAndResearchUseSeparateSettingsPages() {
+        continueAfterFailure = false
+        let app = application(language: "zh-Hant")
+        app.launch()
+        let gate = app.buttons["設定與資料撤回"]
+        let settings = gate.waitForExistence(timeout: 2) ? gate : app.tabBars.buttons["設定"]
+        settings.tap()
+        XCTAssertTrue(app.navigationBars["設定"].waitForExistence(timeout: 5))
+        XCTAssertFalse(app.switches["lite.research.toggle"].exists)
+        let deviceData = app.buttons["lite.localData.manage"].firstMatch
+        for _ in 0..<5 where !deviceData.isHittable { app.swipeUp() }
+        XCTAssertTrue(deviceData.isHittable)
+        deviceData.tap()
+        XCTAssertTrue(app.staticTexts["lite.localData.backup"].waitForExistence(timeout: 5))
+        XCTAssertFalse(app.switches["lite.research.toggle"].exists)
+        app.navigationBars.buttons.element(boundBy: 0).tap()
+        XCTAssertTrue(app.navigationBars["設定"].waitForExistence(timeout: 5))
+        app.swipeDown()
+        openResearchManagement(in: app)
+        XCTAssertTrue(app.navigationBars["管理研究與撤回"].waitForExistence(timeout: 5))
+        XCTAssertFalse(app.staticTexts["lite.localData.backup"].exists)
     }
 
     // A partially visible Form row can be hittable while its switch sits under
@@ -112,6 +145,7 @@ final class NativeEntryUITests: XCTestCase {
             let gate = app.buttons[english ? "Settings and data withdrawal" : "設定與資料撤回"]
             let settings = gate.waitForExistence(timeout: 3) ? gate : app.buttons[english ? "Settings" : "設定"].firstMatch
             XCTAssertTrue(settings.waitForExistence(timeout: 8)); settings.tap()
+            openResearchManagement(in: app)
         }
         func reveal(_ item: XCUIElement) {
             for _ in 0..<12 where !item.isHittable { app.swipeUp() }
@@ -159,6 +193,27 @@ final class NativeEntryUITests: XCTestCase {
     }
 
     #if !LITE_QA_ORDINARY && !LITE_QA_MISSING_BINDING
+    @MainActor private func assertRestoreOnly(_ app: XCUIApplication, english: Bool) {
+        let title = english ? "Restore and manage subscriptions" : "恢復與管理訂閱"
+        XCTAssertTrue(app.navigationBars[title].waitForExistence(timeout: 8))
+        let notice = app.staticTexts["lite.offer.captureRequirement"]
+        XCTAssertTrue(notice.waitForExistence(timeout: 5))
+        XCTAssertEqual(notice.label, english
+            ? "This device has no available rear LiDAR camera. You can’t capture new records or start a new subscription here. You can still restore or manage an existing subscription."
+            : "這部裝置沒有可用的後置 LiDAR 相機，無法拍攝新紀錄或開始新訂閱。您仍可恢復或管理既有訂閱。")
+        let restore = app.buttons["lite.offer.restore"]
+        XCTAssertTrue(restore.isHittable)
+        XCTAssertEqual(restore.label, english ? "Restore purchases" : "恢復購買")
+        XCTAssertTrue(app.descendants(matching: .any)["lite.billing.manage"].firstMatch.isHittable)
+        for id in ["lite.offer.buy", "lite.offer.signIn", "lite.offer.resumeRegistration",
+                   "lite.offer.prepareOwnerID", "lite.offer.reloadPrice"] {
+            XCTAssertFalse(app.buttons[id].exists, id)
+        }
+        for id in ["lite.offer.price", "lite.offer.priceUnavailable", "lite.offer.productTitle", "lite.offer.ownerSetup"] {
+            XCTAssertFalse(app.staticTexts[id].exists, id)
+        }
+    }
+
     #if targetEnvironment(simulator)
     @MainActor func testEnglishNoLiDARHistoryAndPlusExplainThisDevice() {
         verifyNoLiDARHistoryAndPlus(language: "en")
@@ -194,19 +249,12 @@ final class NativeEntryUITests: XCTestCase {
         let account = app.buttons[english ? "Sign-in, subscriptions and account deletion" : "服務登入、訂閱與刪帳"]
         XCTAssertTrue(account.waitForExistence(timeout: 5))
         account.tap()
-        app.buttons[english ? "Plus plan and price" : "Plus 方案與價格"].tap()
-        let offerHint = app.staticTexts["lite.offer.captureRequirement"]
-        XCTAssertTrue(offerHint.waitForExistence(timeout: 5))
-        let displayed = offerHint.label
-        let beforeSignIn = !app.buttons["lite.offer.buy"].exists
+        app.buttons[english ? "Restore and manage subscriptions" : "恢復與管理訂閱"].tap()
+        assertRestoreOnly(app, english: english)
         attach(app, language + "-plus-on-this-device")
         continueAfterFailure = true
-        XCTAssertEqual(displayed, english
-            ? "This device has no available rear LiDAR camera. A Plus subscription cannot enable new captures here. You can still restore or manage an existing subscription."
-            : "此裝置沒有可用的後置 LiDAR 相機。訂閱 Plus 後仍無法在這部裝置拍攝新紀錄。您仍可恢復或管理既有訂閱。")
         XCTAssertTrue(historyExplained)
         XCTAssertFalse(stillPromptsForCapture)
-        XCTAssertTrue(beforeSignIn)
     }
     #endif
 
@@ -216,10 +264,12 @@ final class NativeEntryUITests: XCTestCase {
         let app = application(language: "en")
         app.launch()
         let settings = app.buttons["Settings and data withdrawal"]
-        (settings.waitForExistence(timeout: 2) ? settings : app.tabBars.buttons["Settings"]).tap()
+        let restoreOnly = settings.waitForExistence(timeout: 3)
+        (restoreOnly ? settings : app.tabBars.buttons["Settings"]).tap()
         let entry = app.buttons["lite.settings.plus"]
         XCTAssertTrue(entry.waitForExistence(timeout: 8))
         entry.tap()
+        if restoreOnly { assertRestoreOnly(app, english: true); return }
         let price = app.staticTexts["lite.offer.price"]
         let unavailable = app.staticTexts["lite.offer.priceUnavailable"]
         func awaitPriceOutcome() {
@@ -247,10 +297,12 @@ final class NativeEntryUITests: XCTestCase {
         let app = application(language: "en")
         app.launch()
         let gate = app.buttons["Settings and data withdrawal"]
-        let settings = gate.waitForExistence(timeout: 3) ? gate : app.buttons["Settings"].firstMatch
+        let restoreOnly = gate.waitForExistence(timeout: 3)
+        let settings = restoreOnly ? gate : app.buttons["Settings"].firstMatch
         XCTAssertTrue(settings.waitForExistence(timeout: 8)); settings.tap()
         let entry = app.buttons["lite.settings.plus"]
         XCTAssertTrue(entry.waitForExistence(timeout: 5)); entry.tap()
+        if restoreOnly { assertRestoreOnly(app, english: true); return }
         XCTAssertTrue(app.navigationBars["Plus plan and price"].waitForExistence(timeout: 5))
         XCTAssertTrue(app.staticTexts["Plus includes 10 analyses per day and tracking for up to 5 wounds at a time."].exists)
         let button = app.buttons["lite.offer.signIn"]
@@ -349,7 +401,8 @@ final class NativeEntryUITests: XCTestCase {
                                       ("close account", "deletion", "requests withdrawal")] {
             app.launch()
             let gate = app.buttons["Settings and data withdrawal"]
-            let settings = gate.waitForExistence(timeout: 3) ? gate : app.buttons["Settings"].firstMatch
+            let restoreOnly = gate.waitForExistence(timeout: 3)
+            let settings = restoreOnly ? gate : app.buttons["Settings"].firstMatch
             XCTAssertTrue(settings.waitForExistence(timeout: 8)); settings.tap()
             let guide = app.buttons["lite.help.open"]; XCTAssertTrue(guide.waitForExistence(timeout: 5)); guide.tap()
             let field = app.textFields["lite.help.question"]; XCTAssertTrue(field.waitForExistence(timeout: 5))
@@ -357,7 +410,15 @@ final class NativeEntryUITests: XCTestCase {
             field.tap(); field.typeText(query)
             let topic = app.buttons["lite.help.topic." + id]; XCTAssertTrue(topic.waitForExistence(timeout: 5)); topic.tap()
             let steps = app.staticTexts["lite.help.steps"]; XCTAssertTrue(steps.waitForExistence(timeout: 5))
-            XCTAssertTrue(steps.label.contains(expected))
+            if id == "subscription", restoreOnly {
+                XCTAssertTrue(steps.label.contains("can’t capture new records or start a new subscription"))
+                let link = app.buttons["lite.help.openPlus"]
+                XCTAssertTrue(link.waitForExistence(timeout: 5))
+                link.tap()
+                assertRestoreOnly(app, english: true)
+            } else {
+                XCTAssertTrue(steps.label.contains(expected))
+            }
             XCTAssertFalse(app.buttons["lite.offer.buy"].exists)
             attach(app, "en-guide-" + id)
             app.terminate()
@@ -428,6 +489,7 @@ final class NativeEntryUITests: XCTestCase {
         }
         app.navigationBars.buttons.element(boundBy: 0).tap()
         XCTAssertTrue(privacy.waitForExistence(timeout: 5))
+        openResearchManagement(in: app)
         let consent = app.switches["lite.research.toggle"].firstMatch
         for _ in 0..<10 where !consent.isHittable { app.swipeUp() }
         XCTAssertTrue(consent.isHittable)
@@ -544,7 +606,17 @@ final class NativeEntryUITests: XCTestCase {
         XCTAssertTrue(app.navigationBars["匯出時間軸"].waitForExistence(timeout:5))
         XCTAssertTrue(app.switches["全部日期"].exists)
         XCTAssertTrue(app.switches["附上照片與圈選"].exists)
-        let share = app.buttons["產生並分享 PDF"]
+        let share = app.buttons["lite.timeline.share"]
+        XCTAssertTrue(share.label.contains("筆 PDF・含照片"))
+        let photos = app.switches["附上照片與圈選"]
+        for state in ["筆 PDF・不含照片", "筆 PDF・含照片"] {
+            // SwiftUI lists expose the entire row as the switch, including its non-interactive text.
+            photos.coordinate(withNormalizedOffset: CGVector(dx: 0.91, dy: 0.5)).tap()
+            let updated = NSPredicate(format: "label CONTAINS %@", state)
+            expectation(for: updated, evaluatedWith: share)
+            waitForExpectations(timeout: 4)
+            attach(app, state.contains("不含") ? "timeline-no-photos" : "timeline-with-photos")
+        }
         XCTAssertTrue(share.isEnabled)
         attach(app,"selected-wound-timeline-export-options")
         share.tap()
@@ -601,7 +673,8 @@ final class NativeEntryUITests: XCTestCase {
         let app = application()
         app.launch()
         let gate = app.buttons["設定與資料撤回"]
-        let settings = gate.waitForExistence(timeout: 3) ? gate : app.buttons["設定"].firstMatch
+        let restoreOnly = gate.waitForExistence(timeout: 3)
+        let settings = restoreOnly ? gate : app.buttons["設定"].firstMatch
         XCTAssertTrue(settings.waitForExistence(timeout: 8))
         settings.tap()
         let entry = app.buttons["服務登入、訂閱與刪帳"]
@@ -633,9 +706,14 @@ final class NativeEntryUITests: XCTestCase {
         XCTAssertFalse(app.buttons["訂閱與恢復購買"].exists)
         XCTAssertFalse(app.buttons["核對原刪帳進度"].exists)
         attach(app, "first-use-registration")
-        let preview = app.buttons["Plus 方案與價格"]
+        let preview = app.buttons[restoreOnly ? "恢復與管理訂閱" : "Plus 方案與價格"]
         XCTAssertTrue(preview.isHittable)
         preview.tap()
+        if restoreOnly {
+            assertRestoreOnly(app, english: false)
+            attach(app, "restore-only-before-registration")
+            return
+        }
         XCTAssertTrue(app.navigationBars["Plus 方案與價格"].waitForExistence(timeout: 8))
         XCTAssertTrue(app.staticTexts["Plus 每天共 10 次辨識，可同時追蹤 5 處傷口。"].exists)
         XCTAssertTrue(app.staticTexts["lite.offer.captureRequirement"].exists)
@@ -738,6 +816,7 @@ final class NativeEntryUITests: XCTestCase {
             let settings = gate.waitForExistence(timeout: 2) ? gate : app.tabBars.buttons["設定"]
             settings.tap()
             XCTAssertTrue(app.navigationBars["設定"].waitForExistence(timeout: 5))
+            openResearchManagement(in: app)
         }
         func reveal(_ element: XCUIElement) {
             for _ in 0..<8 where !element.isHittable { app.swipeUp() }
@@ -768,14 +847,14 @@ final class NativeEntryUITests: XCTestCase {
         let decline = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "不同意")).firstMatch
         reveal(decline)
         decline.tap()
-        XCTAssertTrue(app.navigationBars["設定"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.navigationBars["管理研究與撤回"].waitForExistence(timeout: 5))
         checkValue("0")
         toggle()
         XCTAssertTrue(sheet.waitForExistence(timeout: 5))
         let agree = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "同意研究上傳")).firstMatch
         reveal(agree)
         agree.tap()
-        XCTAssertTrue(app.navigationBars["設定"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.navigationBars["管理研究與撤回"].waitForExistence(timeout: 5))
         checkValue("1")
         app.terminate()
         openSettings()

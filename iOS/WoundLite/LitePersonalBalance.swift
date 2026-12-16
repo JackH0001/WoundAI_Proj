@@ -137,6 +137,7 @@ struct LitePendingCaptureScope: Equatable {
 
 /// The measurement tab reads the personal allowance only for its current signed-in session.
 struct LiteMeasureAllowanceView: View {
+    @Environment(\.liteRearLiDARAvailable) private var canCapture
     @Environment(\.locale) private var locale
     @Environment(\.scenePhase) private var phase
     @ObservedObject private var session: LiteNativeSession
@@ -198,7 +199,7 @@ struct LiteMeasureAllowanceView: View {
                     if balance.waitingForReservedUses, let account = query.account {
                         pendingCaptures(balance: balance, account: account)
                     }
-                    if balance.canGainUsesWithPlus {
+                    if canCapture && purchases.supportsNewSubscriptions && balance.canGainUsesWithPlus {
                         NavigationLink(LiteServiceCopy.text("Plus 方案與價格", locale: locale)) {
                             LiteNativePurchaseView(session: session)
                         }.accessibilityIdentifier("lite.measure.plus")

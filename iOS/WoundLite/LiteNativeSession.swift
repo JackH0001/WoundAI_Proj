@@ -565,6 +565,10 @@ struct LiteSandboxSignedTransport: LiteAuthenticatedTransport {
     }
 
     func prepareForPurchase(_ action: OfferAction = .subscribe) async {
+        guard purchases.supportsNewSubscriptions || action == .restore || action == .resumeRegistrationAndRestore else {
+            purchasePreparationMessage = LiteNativePurchaseStore.restoreOnlyMessage
+            return
+        }
         guard canPrepareAccount else { return }
         purchases.clearRestoreSignInHint()
         preparingAccount = true
@@ -785,6 +789,7 @@ struct LiteNativeSessionView: View {
     private enum CaptureSignIn { case signIn, resumeRegistration }
     @State private var captureSignIn: CaptureSignIn?
     @State private var signInStatus: String?
+    @Environment(\.liteRearLiDARAvailable) private var canCapture
     @Environment(\.locale) private var locale
     private func copy(_ source: String) -> String { LiteServiceCopy.text(source, locale: locale) }
     var body: some View {
@@ -792,7 +797,7 @@ struct LiteNativeSessionView: View {
             if returnToCapture != nil {
                 Text(copy("登入後會回到這張照片。準備好時，再按辨識送出。"))
             } else if !LiteNativeBuild.showsOwnerReview {
-                NavigationLink(copy("Plus 方案與價格")) { LiteNativePurchaseView(session: session) }
+                NavigationLink(LiteNativePurchaseView.title(canCapture: canCapture, locale: locale)) { LiteNativePurchaseView(session: session) }
             }
             Section(copy("服務連線")) {
                 if LiteNativeBuild.showsOwnerReview && (returnToCapture == nil || session.registration == .required) {
@@ -847,7 +852,7 @@ struct LiteNativeSessionView: View {
                 }
             }
             if returnToCapture == nil, LiteNativeBuild.showsOwnerReview {
-                NavigationLink(copy("Plus 方案與價格")) { LiteNativePurchaseView(session: session) }
+                NavigationLink(LiteNativePurchaseView.title(canCapture: canCapture, locale: locale)) { LiteNativePurchaseView(session: session) }
             }
             Text(copy("拍攝後可自行選擇個人雲端辨識。使用個人服務或恢復購買不會開啟研究上傳。"))
                 .font(.footnote).foregroundStyle(.secondary)

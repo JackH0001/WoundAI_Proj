@@ -9,12 +9,34 @@ import UIKit
  硬塞進去只會把兩件事互相綁死。這裡一個 JSON 檔就夠（單人、百筆級）。
  影像沿用 `LocalImageStore`（AES 加密落地，與醫療版同一套實作、不同沙盒）。
  */
+/// The original JSON reader requires two numeric keys and excludes negative
+/// values from displays and charts. Keep that representation *only* on disk.
+/// Product logic, reports and network payloads see a missing value as nil.
+@propertyWrapper
+struct LiteArchivedArea: Codable {
+    private static let absent = -1.0
+    var wrappedValue: Double?
+    init(wrappedValue: Double?) { self.wrappedValue = wrappedValue }
+    init(from decoder: Decoder) throws {
+        let value = try decoder.singleValueContainer().decode(Double.self)
+        wrappedValue = value == Self.absent ? nil : value
+    }
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        try container.encode(wrappedValue ?? Self.absent)
+    }
+}
+
 struct LiteRecord: Codable, Identifiable {
+    static let outlineOnlyQuality = "local_outline_only_v1"
+    var isOutlineOnly: Bool {
+        quality == Self.outlineOnlyQuality || (surfaceCm2 == nil && projectedCm2 == nil)
+    }
     var id: String
     var dateISO: String
     /// 主數字：三角化 3D 表面積（cm²）。民眾版的「傷口面積」。
-    var surfaceCm2: Double
-    var projectedCm2: Double
+    @LiteArchivedArea var surfaceCm2: Double?
+    @LiteArchivedArea var projectedCm2: Double?
     var tiltDeg: Double?
     var volumeMl: Double?
     var maxDepthMm: Double?
@@ -237,6 +259,11 @@ final class LiteStore: ObservableObject {
         saved.woundLocation = location
         saved.woundAccount = permit?.account
         saved.woundEnded = false
+        if saved.isOutlineOnly {
+            // A previous image receipt may remain visible. Never queue a new upload.
+            guard saved.cloudSync?.pending == nil, saved.researchCapture == nil,
+                  saved.surfaceCm2 == nil, saved.projectedCm2 == nil else { return nil }
+        }
         if var job = saved.researchCapture {
             // Freeze the first annotation before the measurement leaves the screen.
             job.firstRevision = try? saved.revisionJSON(width: job.width, height: job.height)

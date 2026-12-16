@@ -167,3 +167,48 @@ import XCTest
         XCTAssertTrue(saved.contains("no photos"))
     }
 }
+
+extension LiteResearchCopyTests {
+    func testResearchOverviewRequiresCurrentAffirmativeConsentAndHonoursCaptureRestriction() {
+        typealias Overview = LiteResearchOverview
+        func status(_ stored: Bool?, _ current: Bool?, limited: Bool = false) -> Overview {
+            .resolve(stored: stored, current: current, deletionPaused: false,
+                     blocked: false, phase: nil, limited: limited)
+        }
+        XCTAssertEqual(status(nil, nil), .off)
+        XCTAssertEqual(status(nil, true), .off)
+        XCTAssertEqual(status(false, true), .off)
+        XCTAssertEqual(status(true, false), .off)
+        XCTAssertEqual(status(true, nil), .review)
+        XCTAssertEqual(status(true, true), .on)
+        XCTAssertEqual(status(true, true, limited: true), .limited)
+    }
+
+    func testResearchOverviewPrioritizesWithdrawalAndDeletionOverAnOldPreference() {
+        typealias Overview = LiteResearchOverview
+        func status(_ phase: LiteWithdrawalRecord.Phase?, blocked: Bool = true,
+                    deletion: Bool = false, current: Bool? = true) -> Overview {
+            .resolve(stored: true, current: current, deletionPaused: deletion,
+                     blocked: blocked, phase: phase, limited: false)
+        }
+        XCTAssertEqual(status(nil), .unverified)
+        XCTAssertEqual(status(.pending), .pending)
+        XCTAssertEqual(status(.liveMediaRemoved), .withdrawn)
+        XCTAssertEqual(status(.pending, deletion: true), .deletion)
+        XCTAssertEqual(status(.cancelledBeforeSubmission, blocked: false, current: nil), .review)
+        XCTAssertEqual(status(.reconsented, blocked: false, current: false), .off)
+        XCTAssertEqual(status(.reconsented, blocked: false), .on)
+    }
+
+    func testResearchOverviewAndDeviceDataAreDistinctAndBilingual() {
+        let statuses: [LiteResearchOverview] = [.off, .on, .limited, .review, .pending, .withdrawn, .unverified, .deletion]
+        for state in statuses {
+            XCTAssertEqual(zh.text(state.rawValue), state.rawValue)
+            XCTAssertNotEqual(en.text(state.rawValue), state.rawValue)
+        }
+        XCTAssertEqual(en.text("管理研究與撤回"), "Manage research and withdrawal")
+        XCTAssertEqual(en.text("手機資料管理"), "Manage device data")
+        XCTAssertTrue(en.text(LiteResearchOverview.limited.rawValue).contains("does not upload"))
+        XCTAssertTrue(en.text(LiteResearchOverview.withdrawn.rawValue).contains("currently visible"))
+    }
+}

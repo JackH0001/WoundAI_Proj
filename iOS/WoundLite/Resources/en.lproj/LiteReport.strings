@@ -136,3 +136,9 @@
 "頭皮" = "Scalp";
 "頸部" = "Neck";
 "髖部" = "Hip";
+"附上可讀取的照片與圈選" = "Includes available photos and outlines";
+"不附照片與圈選" = "No photos or outlines";
+"取消製作" = "Cancel export";
+"報告內容已變更，請重新確認後再產生 PDF。" = "Report contents changed. Review your selection and create the PDF again.";
+"分享 %@ 筆 PDF・含照片" = "Share PDF (%@) with photos";
+"分享 %@ 筆 PDF・不含照片" = "Share PDF (%@) without photos";

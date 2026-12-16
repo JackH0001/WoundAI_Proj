@@ -1,6 +1,6 @@
 import Foundation
 
-enum LitePurchaseFailure: Error, Equatable { case invalid, accountMismatch, accountChanged, unavailable, journalConflict, offerChanged, contextExpired, contextServiceUnavailable, associationServiceUnavailable, purchaseDistributionUnavailable }
+enum LitePurchaseFailure: Error, Equatable { case invalid, accountMismatch, accountChanged, unavailable, journalConflict, offerChanged, contextExpired, contextServiceUnavailable, associationServiceUnavailable, purchaseDistributionUnavailable, captureUnavailable }
 
 /// Only the reviewed one-month product is offered. Storefront belongs to the
 /// quote, even where two storefronts use the same currency and display price.
@@ -170,6 +170,7 @@ enum LitePurchaseOutcome { case completed(LitePurchaseEvent), pending, cancelled
 enum LitePurchaseUpdate: Sendable { case event(LitePurchaseEvent), revoked(LitePurchaseEvent), invalid }
 
 @MainActor protocol LitePurchaseProvider {
+    var supportsNewSubscriptions: Bool { get }
     func monthlyOffer() async throws -> LiteMonthlyOffer
     func purchase(offer: LiteMonthlyOffer, token: UUID, checkAccount: @MainActor () throws -> Void) async throws -> LitePurchaseOutcome
     func knownPurchases() async throws -> [LitePurchaseEvent]
@@ -181,11 +182,16 @@ enum LitePurchaseUpdate: Sendable { case event(LitePurchaseEvent), revoked(LiteP
 }
 
 extension LitePurchaseProvider {
+    // Purely synthetic providers have no camera. StoreKit checks the device itself.
+    var supportsNewSubscriptions: Bool { true }
     func finishedEntitlementDeadline(for event: LitePurchaseEvent) -> Date? { nil }
 }
 
 /// Server acknowledgment is persisted before StoreKit finish. No local paid flag.
 @MainActor final class LiteNativePurchaseStore: ObservableObject {
+    nonisolated static let restoreOnlyMessage = "這部裝置沒有可用的後置 LiDAR 相機，無法拍攝新紀錄或開始新訂閱。您仍可恢復或管理既有訂閱。"
+    nonisolated static let restoreInstructions = "請使用原服務帳號和購買時的 Apple 帳號恢復訂閱。管理或取消續訂可直接前往 Apple。"
+    var supportsNewSubscriptions: Bool { provider.supportsNewSubscriptions }
     static let appUpdateMessage = "服務無法驗證這部裝置的 App。請檢查是否有更新，再回到 Plus 方案繼續。"
     private static let transactionUpdateMessage = "服務無法驗證這部裝置的 App，訂閱關聯仍待確認。請檢查是否有更新，再用原服務帳號按「恢復購買」。"
     private enum Feedback {
@@ -583,6 +589,7 @@ extension LitePurchaseProvider {
         await reconcile(reportEmpty: false, accountToken: accountToken)
     }
     func loadOffer() async {
+        guard supportsNewSubscriptions else { offer = nil; return }
         // A background transaction lookup does not use the catalog or start a purchase.
         guard !loadingOffer, activity == nil || activity == .observingTransactions else { return }
         loadingOffer = true
@@ -591,7 +598,13 @@ extension LitePurchaseProvider {
     }
 
     func purchase(accepting displayed: LiteMonthlyOffer, for account: LiteNativeSession.PurchaseAccount? = nil) async {
-        guard !busy, !loadingOffer, offer == displayed else { return }
+        guard !busy, !loadingOffer else { return }
+        guard supportsNewSubscriptions else {
+            offer = nil
+            show(Self.restoreOnlyMessage, for: account)
+            return
+        }
+        guard offer == displayed else { return }
         clearRestoreSignInHint()
         let generation = account?.generation ?? accountGeneration()
         activity = .purchasing
@@ -648,6 +661,7 @@ extension LitePurchaseProvider {
         let purchaser = LiteNativeSession.PurchaseAccount(generation: generation, token: c.app_account_token)
         do {
             let outcome = try await provider.purchase(offer: displayed, token: UUID(uuidString:c.app_account_token)!) {
+                guard self.supportsNewSubscriptions else { throw LitePurchaseFailure.captureUnavailable }
                 try self.checkAccount(generation)
                 guard c.isCurrent(at: self.now()) else { throw LitePurchaseFailure.contextExpired }
             }
@@ -659,6 +673,9 @@ extension LitePurchaseProvider {
             case .cancelled:
                 feedback = .account(purchaser, "已取消購買；原紀錄、額度與研究同意不變。")
             }
+        } catch LitePurchaseFailure.captureUnavailable {
+            offer = nil
+            show(Self.restoreOnlyMessage, for: purchaser)
         } catch LitePurchaseFailure.contextExpired {
             show("購買前的帳號核對已逾時。請再按一次訂閱，重新核對帳號與月費。", for: purchaser)
         } catch LitePurchaseFailure.purchaseDistributionUnavailable {

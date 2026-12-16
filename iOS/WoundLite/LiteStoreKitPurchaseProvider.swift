@@ -1,5 +1,6 @@
 import Foundation
 import StoreKit
+import AVFoundation
 
 enum LiteNativePurchaseEnvironment: String {
     case sandbox = "Sandbox"
@@ -16,9 +17,17 @@ enum LiteNativePurchaseEnvironment: String {
     private var finishedEntitlements: [String: Date] = [:]
     private var quotedProduct: (offer: LiteMonthlyOffer, item: Product)?
     private let environment: AppStore.Environment
-    init(serviceEnvironment: LiteNativePurchaseEnvironment = .sandbox) { environment = serviceEnvironment.storeKit }
+    let supportsNewSubscriptions: Bool
+    init(serviceEnvironment: LiteNativePurchaseEnvironment = .sandbox) {
+        environment = serviceEnvironment.storeKit
+        // Match LiteRootView even when the adapter is called outside SwiftUI.
+        supportsNewSubscriptions = AVCaptureDevice.default(.builtInLiDARDepthCamera, for: .video, position: .back) != nil
+    }
     #if DEBUG && targetEnvironment(simulator)
-    init(xcodeTest:Bool) { environment = xcodeTest ? .xcode : .sandbox }
+    init(xcodeTest:Bool) {
+        environment = xcodeTest ? .xcode : .sandbox
+        supportsNewSubscriptions = true
+    }
     #endif
     private func event(_ result:VerificationResult<Transaction>) throws -> LitePurchaseEvent {
         guard case .verified(let t)=result, t.productID == LiteMonthlyOffer.productID,
@@ -31,6 +40,7 @@ enum LiteNativePurchaseEnvironment: String {
     }
     func monthlyOffer() async throws -> LiteMonthlyOffer {
         quotedProduct = nil
+        guard supportsNewSubscriptions else { throw LitePurchaseFailure.captureUnavailable }
         guard let storefront = await Storefront.current,
               let item = try await Product.products(for: [LiteMonthlyOffer.productID]).first,
               item.id == LiteMonthlyOffer.productID, item.type == .autoRenewable,
@@ -54,6 +64,7 @@ enum LiteNativePurchaseEnvironment: String {
     }
 
     func purchase(offer: LiteMonthlyOffer, token: UUID, checkAccount: @MainActor () throws -> Void) async throws -> LitePurchaseOutcome {
+        guard supportsNewSubscriptions else { throw LitePurchaseFailure.captureUnavailable }
         // An app transaction exists before the first subscription; payloadValue rejects unverified data.
         let distribution = try? await AppTransaction.shared.payloadValue
         try checkPurchaseDistribution(distribution?.environment, bundleID: distribution?.bundleID)

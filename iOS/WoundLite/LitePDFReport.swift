@@ -24,7 +24,7 @@ enum LitePDFReport {
     static func areaSeries(_ record: LiteRecord, polygons: [[[Int]]]?) -> LiteAreaSeries? {
         guard polygons != nil else { return nil }
         if record.areaSeries == .legacy {
-            guard record.surfaceCm2 > 0, record.projectedCm2 > 0,
+            guard let surface = record.surfaceCm2, let projected = record.projectedCm2, surface > 0, projected > 0,
                   record.depthName?.isEmpty == false || record.cloudSync?.binding != nil else { return nil }
         }
         return record.areaSeries
@@ -38,19 +38,20 @@ enum LitePDFReport {
         let copy = LiteReportCopy(locale: locale)
         let area = record.savedArea
         if case .unavailable(let reason) = area { return [copy.format("未提供面積：%@", copy.warning(reason))] }
-        guard let series = areaSeries(record, polygons: polygons) else {
+        guard let series = areaSeries(record, polygons: polygons),
+              let surface = record.surfaceCm2, let projected = record.projectedCm2 else {
             return [copy.text("未提供面積：本筆的尺度、影像或圈選資料無法核對。")]
         }
         if series == .legacy {
-            return [copy.format("舊版 LiDAR 表面積：%@ cm²", copy.decimal(record.surfaceCm2)),
-                    copy.format("舊版相機方向投影：%@ cm²", copy.decimal(record.projectedCm2)),
+            return [copy.format("舊版 LiDAR 表面積：%@ cm²", copy.decimal(surface)),
+                    copy.format("舊版相機方向投影：%@ cm²", copy.decimal(projected)),
                     copy.text("沿用拍攝時保存的數值，舊版拍攝品質資料不完整。")]
         }
         guard case .current(let verdict) = area, let c = record.measurementContext else {
             return [copy.text("未提供面積：保存的面積來源無法核對。")]
         }
-        var lines = [copy.format("LiDAR 表面積估算：%@ cm²", copy.decimal(record.surfaceCm2)),
-                     copy.format("相機方向投影估算：%@ cm²", copy.decimal(record.projectedCm2)),
+        var lines = [copy.format("LiDAR 表面積估算：%@ cm²", copy.decimal(surface)),
+                     copy.format("相機方向投影估算：%@ cm²", copy.decimal(projected)),
                      copy.text("來源：免貼紙 LiDAR 深度估算；不同於貼紙校正面積。"),
                      copy.text("資料對應檢查不代表實物精度驗證；尚無固定誤差保證。")]
         for warning in c.warnings + verdict.warnings {

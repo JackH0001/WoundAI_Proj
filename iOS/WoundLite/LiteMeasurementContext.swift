@@ -102,6 +102,8 @@ extension LiteRecord {
     }
 
     var savedArea: LiteSavedArea {
+        if isOutlineOnly { return .unavailable("深度品質資訊不足。") }
+        guard let surfaceCm2, let projectedCm2 else { return .unavailable("這筆紀錄的面積來源無法核對。") }
         guard let context = measurementContext else {
             guard surfaceCm2.isFinite, projectedCm2.isFinite, surfaceCm2 >= 0, projectedCm2 >= 0
             else { return .unavailable("舊紀錄的面積數值無法核對。") }
