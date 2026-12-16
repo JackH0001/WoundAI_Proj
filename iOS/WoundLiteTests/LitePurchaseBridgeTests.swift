@@ -1573,12 +1573,17 @@ import StoreKitTest
         defer { session.clearTransactions() }
         let originalService = PurchaseService()
         let originalStore = purchaseStore(originalService, journal: PurchaseJournal())
+        // Match the signed-in app before the first purchase. The original account
+        // must be offline for the renewal so only the second device can recover it.
+        await originalStore.observePurchases(accountToken: originalService.token)
+        defer { originalStore.stopObserving() }
         await originalStore.purchaseDisplayedTestOffer()
         XCTAssertEqual(originalService.calls, 1)
         let initialEntitlements = try await originalStore.provider.knownPurchases()
         XCTAssertEqual(initialEntitlements.count, 1)
         let initial = try XCTUnwrap(initialEntitlements.first)
 
+        originalStore.stopObserving()
         try session.forceRenewalOfSubscription(productIdentifier: purchaseProduct)
         // Wait for StoreKit to publish the renewal while the original account is away.
         var renewal: LitePurchaseEvent?
