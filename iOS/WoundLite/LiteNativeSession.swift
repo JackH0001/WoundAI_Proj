@@ -63,6 +63,26 @@ private struct LiteSandboxScopeTransport: LiteAccountBoundServiceTransport {
     let access: LiteSandboxAccess
     let ordinary: Bool
     var balanceBinding: LiteBalanceRead?
+
+    // Only the service's exact "not submitted" reply is read-only for display.
+    // A routing 404, ambiguous payload or any known receipt must invalidate it.
+    static func unsubmitted(_ data: Data, _ response: HTTPURLResponse) -> Bool {
+        guard response.statusCode == 404, response.mimeType == "application/json",
+              data.count <= 512, let text = String(data: data, encoding: .utf8) else { return false }
+        let scanner = Scanner(string: text)
+        scanner.caseSensitive = true
+        scanner.charactersToBeSkipped = CharacterSet(charactersIn: " \t\r\n")
+        var fields = ["\"error\"": "\"lite_operation_unknown\"", "\"keep_local\"": "true", "\"retry_action\"": "\"prepare\""]
+        guard scanner.scanString("{") != nil else { return false }
+        while !fields.isEmpty {
+            guard let key = fields.keys.first(where: { scanner.scanString($0) != nil }),
+                  scanner.scanString(":") != nil, let literal = fields.removeValue(forKey: key),
+                  scanner.scanString(literal) != nil, scanner.scanString(fields.isEmpty ? "}" : ",") != nil
+            else { return false }
+        }
+        return scanner.isAtEnd
+    }
+
     func installation() async throws -> String {
         // Reading the already registered installation never enrolls or renews.
         // Admission is checked around HTTP, not repeatedly for local identity reads.
@@ -91,13 +111,17 @@ private struct LiteSandboxScopeTransport: LiteAccountBoundServiceTransport {
         // Includes saved-photo recognition, status recovery and purchase confirmation.
         // A lost reply can still have changed the server. Fence both sides of the await.
         let mayChange = ordinary && balanceBinding == nil
+        let probing = mayChange && expectedAccount == nil && url.path == "/api/v1/lite/service/status"
+            && access.changingBalance == 0 && access.lastBalance?.value != nil
+        var unchanged = false
         if mayChange {
-            access.lastBalance = nil
+            // Freeze the old slot during a probe. Never put it back if another request clears it.
+            if !probing { access.lastBalance = nil }
             access.changingBalance += 1
         }
         defer {
             if mayChange {
-                access.lastBalance = nil
+                if !unchanged { access.lastBalance = nil }
                 access.changingBalance -= 1
             }
         }
@@ -117,6 +141,7 @@ private struct LiteSandboxScopeTransport: LiteAccountBoundServiceTransport {
         if ordinary {
             guard let permit, await access.matches(permit, owner: owner) else { throw LiteAccountFailure.conflict }
         }
+        unchanged = probing && !Task.isCancelled && Self.unsubmitted(reply.0, reply.1)
         balanceBinding?.permit = permit
         return (reply.0, reply.1, permit)
     }
@@ -638,17 +663,17 @@ struct LiteSandboxSignedTransport: LiteAuthenticatedTransport {
         return context
     }
 
-    /// Only the idle measurement tab may reuse a positive display. Purchases,
+    /// Only an idle measurement or stable photo may reuse a positive display. Purchases,
     /// sponsor eligibility, manual checks and recognition always use live admission.
     func measurementBalance(automatic: Bool) async throws -> (value: LitePersonalBalance, reused: Bool) {
         let generation = identity.generation
-        if automatic, let read = access.lastBalance, let value = read.value,
+        if automatic, access.changingBalance == 0, let read = access.lastBalance, let value = read.value,
            let permit = read.permit, let account = purchaseObservationAccount,
            account.generation == read.generation, account.token == permit.session.app_account_token,
            balanceRetryDeadline == nil, !purchases.busy, !identity.busy,
            try await identity.localServiceContext() == read.context,
            await access.matches(permit, owner: read.context.installation),
-           access.lastBalance === read, purchaseObservationAccount == account,
+           access.changingBalance == 0, access.lastBalance === read, purchaseObservationAccount == account,
            read.purchases == purchases.confirmedUpdates, !purchases.busy,
            balanceRetryDeadline == nil,
            read.started.duration(to: .now) < .seconds(30),

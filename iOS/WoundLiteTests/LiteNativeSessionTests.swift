@@ -86,6 +86,10 @@ private actor SessionWire: LiteAuthenticatedTransport {
     func budget(_ path: String?, seconds: Int = 60, reason: String = "lite_service_budget") {
         budgetPath = path; budgetSeconds = seconds; budgetReason = reason
     }
+    private var photoStatusReply: (String, String, Int)?
+    func replyToPhotoStatus(_ body: String, type: String = "application/json", code: Int = 404) {
+        photoStatusReply = (body, type, code)
+    }
     private var testDenial: (path: String?, reason: String, keep: Bool, status: Int)?
     func denyTestAccess(_ path: String?, reason: String, keep: Bool = true, status: Int = 403) {
         testDenial = (path, reason, keep, status)
@@ -248,6 +252,10 @@ private actor SessionWire: LiteAuthenticatedTransport {
             let callback = beforeServiceStatus
             beforeServiceStatus = nil
             await callback?()
+            if let (body, type, code) = photoStatusReply {
+                return (Data(body.utf8), HTTPURLResponse(url: request.url!, statusCode: code, httpVersion: nil,
+                                                       headerFields: ["Content-Type": type])!)
+            }
             if complexResultOnStatus {
                 code = 422
                 result = ["error": "lite_result_too_complex", "retry_action": "none", "keep_local": true]
@@ -4190,6 +4198,112 @@ extension LiteNativeSessionTests {
         await session.identity.signIn()
         try await observeCurrentSlotAccount(session)
         return session
+    }
+
+    private var noPhotoJob: String {
+        #"{ "retry_action":"prepare", "keep_local":true, "error":"lite_operation_unknown" }"#
+    }
+
+    private func unsubmittedPhoto(_ wire: SessionWire) async throws -> (LiteNativeSession, String) {
+        let journal = SessionJournal()
+        let initial = try runtime(wire, journal)
+        let id = await wire.capture()
+        _ = try await initial.service.enqueue(captureID: id, jpeg: await wire.image())
+        let interrupted = try await initial.service.resume(id) { _ in XCTFail(); return nil }
+        XCTAssertEqual(interrupted.next, "status")
+        let session = try runtime(wire, journal, time: sessionTime + 10)
+        await session.checkExistingRegistration()
+        await session.identity.signIn()
+        try await observeCurrentSlotAccount(session)
+        let first = try await session.measurementBalance(automatic: true)
+        XCTAssertFalse(first.reused)
+        return (session, id)
+    }
+
+    func testPhotoAllowanceUnknownHasNoChargeAndManualRefreshStillReadsServer() async throws {
+        let wire = try SessionWire()
+        let (session, id) = try await unsubmittedPhoto(wire)
+        await wire.replyToPhotoStatus(noPhotoJob)
+        let result = try await session.service.resume(id, statusOnly: true) { _ in XCTFail(); return nil }
+        XCTAssertTrue(result.permitsRecentAllowance(at: session.identity.now()))
+        for automatic in [true, true, false] {
+            let value = try await session.measurementBalance(automatic: automatic)
+            XCTAssertEqual(value.reused, automatic)
+        }
+        let calls = await wire.counts()
+        XCTAssertEqual(calls["service/balance"], 2)
+        XCTAssertEqual(calls["account/status"], 3)
+        XCTAssertEqual(calls["service/status"], 1)
+        XCTAssertNil(calls["service/prepare"])
+        XCTAssertNil(calls["service/run"])
+    }
+
+    func testPhotoAllowanceUnknownCannotHideAnAmbiguousResponse() async throws {
+        for (body, type, code) in [
+            (noPhotoJob, "text/plain", 404), (noPhotoJob, "application/json", 502),
+            (#"{"detail":"Not Found"}"#, "application/json", 404),
+            (#"{"error":"lite_operation_unknown"}"#, "application/json", 404),
+            (#"{"error":"lite_operation_unknown","keep_local":true,"retry_action":"run"}"#, "application/json", 404),
+            (#"{"error":"lite_operation_unknown","keep_local":true,"retry_action":"prepare","other":0}"#, "application/json", 404),
+            (#"{"error":"lite_operation_unknown","keep_local":true,"retry_action":"prepare","keep_local":true}"#, "application/json", 404)
+        ] {
+            let wire = try SessionWire()
+            let (session, id) = try await unsubmittedPhoto(wire)
+            await wire.replyToPhotoStatus(body, type: type, code: code)
+            _ = try await session.service.resume(id, statusOnly: true) { _ in XCTFail(); return nil }
+            let result = try await session.measurementBalance(automatic: true)
+            XCTAssertFalse(result.reused)
+            let calls = await wire.counts()
+            XCTAssertEqual(calls["service/balance"], 2)
+            XCTAssertNil(calls["service/run"])
+        }
+    }
+
+    func testPhotoAllowanceReadDuringProbeCannotResurrectOldValue() async throws {
+        let wire = try SessionWire()
+        let (session, id) = try await unsubmittedPhoto(wire)
+        await wire.replyToPhotoStatus(noPhotoJob)
+        await wire.onServiceStatus {
+            do {
+                let live = try await session.measurementBalance(automatic: true)
+                XCTAssertFalse(live.reused)
+            } catch { XCTFail("Concurrent read unexpectedly failed") }
+        }
+        _ = try await session.service.resume(id, statusOnly: true) { _ in XCTFail(); return nil }
+        let fresh = try await session.measurementBalance(automatic: true)
+        XCTAssertFalse(fresh.reused)
+        let calls = await wire.counts()
+        XCTAssertEqual(calls["service/balance"], 3)
+    }
+
+    func testPhotoAllowanceConfirmedWorkNeedsLiveSettlementBeforeReuse() async throws {
+        let wire = try SessionWire(), session = try await balanceSession(wire)
+        _ = try await session.measurementBalance(automatic: true)
+        let id = await wire.capture(), image = await wire.image()
+        var local = try await session.service.enqueue(captureID: id, jpeg: image)
+        let now = session.identity.now()
+        XCTAssertTrue(local.permitsRecentAllowance(at: now))
+        for note in ["pending", "quota", "capacity", "unavailable", "recovering", "rejected", "confirmed"] {
+            local.note = note
+            XCTAssertFalse(local.permitsRecentAllowance(at: now))
+        }
+        local.note = "local"
+        local.retryAt = now.timeIntervalSince1970 + 1
+        XCTAssertFalse(local.permitsRecentAllowance(at: now))
+        local.retryAt = 0
+        local.requestDigest = sessionHash
+        XCTAssertFalse(local.permitsRecentAllowance(at: now))
+        var completed = try await session.service.resume(id) { _ in image }
+        XCTAssertTrue(completed.permitsRecentAllowance(at: now))
+        let live = try await session.measurementBalance(automatic: true)
+        let again = try await session.measurementBalance(automatic: true)
+        XCTAssertFalse(live.reused)
+        XCTAssertTrue(again.reused)
+        completed.successQuotaState = .pending
+        XCTAssertFalse(completed.permitsRecentAllowance(at: now))
+        completed.successQuotaState = .used
+        completed.attemptLimitReached = true
+        XCTAssertFalse(completed.permitsRecentAllowance(at: now))
     }
 
     func testAllowanceDisplayReusesOnlyAutomaticChecksAndDoesNotWriteJournal() async throws {

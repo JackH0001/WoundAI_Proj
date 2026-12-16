@@ -135,6 +135,24 @@ struct LitePendingCaptureScope: Equatable {
     }
 }
 
+extension LiteServiceRecord {
+    /// Only stable photos can display a recent positive allowance. An in-flight job,
+    /// a hold or an ambiguous result needs a fresh read, even on a foreground return.
+    func permitsRecentAllowance(at date: Date) -> Bool {
+        guard retryAt <= date.timeIntervalSince1970, attemptLimitReached != true, successQuotaState != .pending,
+              lastRequestFailedAppVerification != true, lastRequestWasOffline != true,
+              resubmitRequested != true else { return false }
+        switch (note, next) {
+        case ("local", "prepare"):
+            return operation == captureID && day == nil && reply == nil && requestDigest == nil
+                && accountSHA256 == nil && (recoveryHistory?.isEmpty ?? true)
+        case ("confirmed", "none"):
+            return reply?.state == "completed" && reply?.receipt?.operation == operation
+        default: return false
+        }
+    }
+}
+
 /// The measurement tab reads the personal allowance only for its current signed-in session.
 struct LiteMeasureAllowanceView: View {
     @Environment(\.liteRearLiDARAvailable) private var canCapture
@@ -227,7 +245,11 @@ struct LiteMeasureAllowanceView: View {
             balance = nil
             checked = nil
             guard request.account != nil, request.account?.generation == identity.generation else { return }
-            let automatic = request.refresh == requestedRefresh && request.operation == nil
+            let record = measure.serviceResult
+            let automatic = request.refresh == requestedRefresh && !captureChanged
+                && !measure.serviceUnreadable && !measure.draftNeedsReload
+                && record?.operation == request.operation && record?.revision == request.revision
+                && (record?.permitsRecentAllowance(at: identity.now()) ?? true)
             requestedRefresh = request.refresh
             let reply = try? await session.measurementBalance(automatic: automatic)
             guard !Task.isCancelled, query == request else { return }
