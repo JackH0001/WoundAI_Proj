@@ -928,7 +928,9 @@ final class LiteServiceOperationTests: XCTestCase {
     }
     func testExpiredResultStopsAndPreservesLocalJournal() async throws {
         let (f,w,m,c)=try await setup()
-        await w.plan([ServiceStep(action:"prepare",data:error("lite_operation_expired"),code:410)])
+        await w.plan([ServiceStep(action:"prepare",
+            data:Data(#"{"error":"lite_operation_expired","retry_action":"none","keep_local":true}"#.utf8),
+            code:410,contentType:"application/json")])
         let r=try await c.resume(f.capture_id) { _ in nil };XCTAssertEqual(r.note,"expired")
         XCTAssertEqual(r.next, "none")
         XCTAssertFalse(r.canResubmit)
@@ -1198,7 +1200,7 @@ extension LiteServiceOperationTests {
         let body = Data(#"{"error":"lite_result_too_complex","retry_action":"none","keep_local":true}"#.utf8)
         for action in ["prepare", "run", "status"] {
             let (fixture, wire, journal, service) = try await setup()
-            let rejection = ServiceStep(action: action, data: body, code: 422)
+            let rejection = ServiceStep(action: action, data: body, code: 422, contentType: "application/json")
             let id = fixture.capture_id, jpeg = fixture.image
             let prepared = ServiceStep(action: "prepare", data: try fixture.bytes(fixture.prepare))
             let terminal: LiteServiceRecord
@@ -1229,18 +1231,19 @@ extension LiteServiceOperationTests {
 
     func testComplexResultRequiresMatchingHTTPCodeAndTerminalDirectives() async throws {
         for (status, fields, note) in [
-            (422, #"{"error":"another","retry_action":"none","keep_local":true}"#, "rejected"),
-            (422, #"{"error":"lite_result_too_complex","retry_action":"status","keep_local":true}"#, "review"),
-            (422, #"{"error":"lite_result_too_complex","retry_action":"none","keep_local":false}"#, "review"),
-            (422, #"{"error":"lite_result_too_complex","retry_action":"none","keep_local":1}"#, "review"),
-            (422, #"{"error":"lite_result_too_complex"}"#, "review"),
+            (422, #"{"error":"another","retry_action":"none","keep_local":true}"#, "unavailable"),
+            (422, #"{"error":"lite_result_too_complex","retry_action":"status","keep_local":true}"#, "unavailable"),
+            (422, #"{"error":"lite_result_too_complex","retry_action":"none","keep_local":false}"#, "unavailable"),
+            (422, #"{"error":"lite_result_too_complex","retry_action":"none","keep_local":1}"#, "unavailable"),
+            (422, #"{"error":"lite_result_too_complex"}"#, "unavailable"),
             (409, #"{"error":"lite_result_too_complex","retry_action":"none","keep_local":true}"#, "review")
         ] {
             let (fixture, wire, _, service) = try await setup()
-            await wire.plan([ServiceStep(action: "prepare", data: Data(fields.utf8), code: status)])
+            await wire.plan([ServiceStep(action: "prepare", data: Data(fields.utf8), code: status, contentType: "application/json")])
             let saved = try await service.resume(fixture.capture_id) { _ in XCTFail(); return nil }
             XCTAssertEqual(saved.note, note, fields)
-            XCTAssertEqual(saved.next, "none")
+            XCTAssertEqual(saved.next, status == 422 ? "status" : "none")
+            XCTAssertEqual(saved.requiresManualStatusCheck, status == 422)
         }
     }
 
@@ -1249,7 +1252,6 @@ extension LiteServiceOperationTests {
         for (code, data, note) in [(404, error("other_business_error"), "review"),
                                    (502, error("other_business_error"), "review"),
                                    (504, Data("{broken receipt".utf8), "review"),
-                                   (410, rejected, "expired"), (422, rejected, "rejected"),
                                    (200, rejected, "review")] {
             let (fixture, wire, journal, service) = try await setup()
             await wire.plan([ServiceStep(action: "prepare", data: data, code: code)])
@@ -1532,5 +1534,96 @@ extension LiteServiceOperationTests {
         let sent = await wire.requests(), after = await journal.load(f.capture_id)
         XCTAssertEqual(sent.count, 3)
         XCTAssertEqual(after, Data())
+    }
+}
+
+extension LiteServiceOperationTests {
+    private func ambiguousTerminalStatus(_ code: Int) async throws {
+        let (f, wire, memory, _) = try await setup(), signed = VerifiedServiceWire(wire)
+        let image = f.image
+        await wire.plan([
+            ServiceStep(action: "prepare", data: try f.bytes(f.prepare)),
+            ServiceStep(action: "run", data: Data(), networkError: .networkConnectionLost),
+            ServiceStep(action: "status", data: Data("<html>Unavailable</html>".utf8), code: code, contentType: "text/html"),
+            ServiceStep(action: "status", data: try f.bytes(f.completed), contentType: "application/json")
+        ])
+        let original = try await client(signed, memory).resume(f.capture_id) { _ in image }
+        XCTAssertEqual(original.next, "status")
+        let check = try await client(signed, memory, 1006).resume(f.capture_id, statusOnly: true) { _ in XCTFail(); return nil }
+        XCTAssertEqual(check.note, "unavailable")
+        XCTAssertEqual(check.next, "status")
+        XCTAssertTrue(check.requiresManualStatusCheck)
+        XCTAssertEqual(check.reply, original.reply)
+        XCTAssertEqual(check.expectedAccount, original.expectedAccount)
+        XCTAssertFalse(check.canResubmit)
+        let same = try await client(signed, memory, 1007).stored(f.capture_id)
+        XCTAssertEqual(same,check)
+        let done = try await client(signed, memory, 1016).resume(f.capture_id, statusOnly: true, expectedOperation: original.operation) { _ in
+            XCTFail("Checking the same operation must not touch the photo")
+            return nil
+        }
+        XCTAssertEqual(done.reply, f.completed)
+        XCTAssertFalse(done.requiresManualStatusCheck)
+        let requests = await wire.requests()
+        XCTAssertEqual(requests.map { $0.url!.lastPathComponent }, ["prepare","run","status","status"])
+    }
+
+    func testAmbiguousTerminalHTML410DoesNotLoseCompletedWork() async throws {
+        try await ambiguousTerminalStatus(410)
+    }
+
+    func testAmbiguousTerminalHTML422DoesNotLoseCompletedWork() async throws {
+        try await ambiguousTerminalStatus(422)
+    }
+
+    func testAmbiguousTerminalRejectsMissingDuplicateContradictoryAndOversizeFields() async throws {
+        let valid = #"{"error":"lite_operation_expired","keep_local":true,"retry_action":"none"}"#
+        let rows: [(Int,String,String?)] = [
+            (410,valid,nil), (410,valid,"text/html"), (422,valid,"application/json"),
+            (410,#"{"error":"lite_operation_expired"}"#,"application/json"),
+            (410,#"{"error":"lite_operation_expired","keep_local":true,"keep_local":true,"retry_action":"none"}"#,"application/json"),
+            (410,valid + String(repeating:" ",count:33_000),"application/json"),
+            (422,#"{"error":"lite_image_rejected","retry_action":"run","keep_local":true}"#,"application/json"),
+            (422,#"{"error":"lite_image_rejected","retry_action":"none","keep_local":1}"#,"application/json"),
+            (422,#"{"error":"lite_image_rejected","retry_action":"none","keep_local":true,"receipt":{}}"#,"application/json")
+        ]
+        for (code,text,type) in rows {
+            let (f, wire, _, c) = try await setup()
+            await wire.plan([ServiceStep(action:"prepare",data:Data(text.utf8),code:code,contentType:type)])
+            let next = try await c.resume(f.capture_id) { _ in XCTFail(); return nil }
+            XCTAssertTrue(next.requiresManualStatusCheck && next.next == "status" && next.note == "unavailable")
+            let sent = await wire.requests()
+            XCTAssertEqual(sent.count,1)
+        }
+    }
+
+    func testAmbiguousTerminalRunThenExpiredRemainsBoundAndStopsOnlyOnProof() async throws {
+        let (f, wire, memory, _) = try await setup(), signed = VerifiedServiceWire(wire)
+        let image = f.image
+        await wire.plan([
+            ServiceStep(action:"prepare",data:try f.bytes(f.prepare)),
+            ServiceStep(action:"run",data:Data(),code:410),
+            ServiceStep(action:"status",data:Data(#"{"retry_action":"none","keep_local":true,"error":"lite_operation_expired"}"#.utf8),
+                        code:410,contentType:"application/json; charset=utf-8")
+        ])
+        let check = try await client(signed, memory).resume(f.capture_id) { _ in image }
+        XCTAssertTrue(check.requiresManualStatusCheck)
+        let after = try await client(signed, memory, 1010).resume(f.capture_id,statusOnly:true) { _ in XCTFail(); return nil }
+        XCTAssertEqual(after.note, "expired")
+        XCTAssertEqual(after.next, "none")
+        XCTAssertEqual(after.reply, f.prepare)
+        XCTAssertEqual(after.expectedAccount, check.expectedAccount)
+        let requests = await wire.requests()
+        XCTAssertEqual(requests.map { $0.url!.lastPathComponent }, ["prepare","run","status"])
+    }
+
+    func testAmbiguousTerminalWellFormedImageRejectionRemainsTerminal() async throws {
+        let (f, wire, _, c) = try await setup()
+        let body = Data(#"{"error":"lite_image_rejected","retry_action":"none","keep_local":true}"#.utf8)
+        await wire.plan([ServiceStep(action:"prepare",data:body,code:422,contentType:"application/json")])
+        let rejection = try await c.resume(f.capture_id) { _ in XCTFail(); return nil }
+        XCTAssertEqual(rejection.note,"rejected")
+        XCTAssertEqual(rejection.next,"none")
+        XCTAssertFalse(rejection.requiresManualStatusCheck)
     }
 }

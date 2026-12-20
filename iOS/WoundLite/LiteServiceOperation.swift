@@ -61,10 +61,20 @@ enum LiteServiceBytes {
     static func isSingleFieldJSON(_ text: String, key: String, value: String) -> Bool {
         exactObject(text, [key:"\"\(value)\""])
     }
-    static func expiredOperation(_ data: Data, _ response: HTTPURLResponse) -> Bool {
-        guard response.statusCode == 410, response.mimeType == "application/json",
-              data.count <= 512, let text = String(data:data,encoding:.utf8) else { return false }
-        return exactObject(text, ["error":"\"lite_operation_expired\"", "keep_local":"true", "retry_action":"\"none\""])
+    enum TerminalReply { case expired, imageRejected, resultTooComplex }
+    /// Only the service's exact disposition can end the user's recovery path.
+    static func terminalReply(_ data: Data, _ response: HTTPURLResponse) -> TerminalReply? {
+        guard response.mimeType == "application/json", data.count <= 512,
+              let text = String(data:data, encoding:.utf8) else { return nil }
+        func matches(_ code: String) -> Bool {
+            exactObject(text, ["error":"\"\(code)\"", "keep_local":"true", "retry_action":"\"none\""])
+        }
+        switch response.statusCode {
+        case 410 where matches("lite_operation_expired"): return .expired
+        case 422 where matches("lite_image_rejected"): return .imageRejected
+        case 422 where matches("lite_result_too_complex"): return .resultTooComplex
+        default: return nil
+        }
     }
     static func signInRequired(_ data: Data, _ response: HTTPURLResponse) -> Bool {
         guard response.statusCode == 401, response.mimeType == "application/json",
@@ -496,7 +506,7 @@ actor LiteServiceClient {
             expectedAccount: account, mayBeUnsubmitted: false)
         try await unchanged()
         guard reply.accountSHA256 == account, reply.http.url == request.url else { throw LiteServiceFailure.conflict }
-        if LiteServiceBytes.expiredOperation(reply.data, reply.http) { throw LiteReceiptCheckFailure.expired }
+        if LiteServiceBytes.terminalReply(reply.data, reply.http) == .expired { throw LiteReceiptCheckFailure.expired }
         if LiteServiceBytes.signInRequired(reply.data, reply.http) { throw LiteReceiptCheckFailure.signIn }
         guard reply.http.statusCode == 200, reply.data.count <= 32_768, reply.http.mimeType == "application/json",
               Self.uniqueReceiptFields(reply.data) else { throw LiteReceiptCheckFailure.unavailable }
@@ -606,11 +616,6 @@ actor LiteServiceClient {
         r.serviceBudget = nil
         r.resubmitRequested=true;r.next="resubmit";r.note="resubmitting";r.retryAt=0
         try await save(&r,previous:&previous);return r
-    }
-
-    private struct FailureDisposition: Decodable {
-        let retry_action: String
-        let keep_local: Bool
     }
 
     /// Only an intermediary's response is ambiguous. An application error or malformed
@@ -734,6 +739,23 @@ actor LiteServiceClient {
                 r.note="unavailable";r.retryAt=now().timeIntervalSince1970+5
                 try await save(&r,previous:&previous); return r
             }
+            if http.url == request.url, http.statusCode == 410 || http.statusCode == 422 {
+                r.retryAt = 0
+                switch LiteServiceBytes.terminalReply(data, http) {
+                case .expired: r.next = "none"; r.note = "expired"
+                case .imageRejected: r.next = "none"; r.note = "rejected"
+                case .resultTooComplex where ["prepare", "run", "status"].contains(action):
+                    r.next = "none"; r.note = "resultTooComplex"
+                default:
+                    // Preserve the original receipt and operation. Only an explicit
+                    // status lookup may follow an ambiguous terminal response.
+                    r.next = "status"
+                    r.note = "unavailable"
+                    r.unverifiedStatusReply = true
+                }
+                try await save(&r, previous: &previous)
+                return r
+            }
             guard http.url == request.url, data.count <= 32_768 else {
                 r.note="review";r.next="none";try await save(&r,previous:&previous);return r
             }
@@ -809,14 +831,8 @@ actor LiteServiceClient {
                 }
                 // A rejected initial prepare can be retried with the same id/hash.
                 if http.statusCode == 429, action == "prepare", r.requestDigest == nil { r.next="prepare" }
-            } else if http.statusCode == 422, error?["error"] as? String == "lite_result_too_complex",
-                      ["prepare", "run", "status"].contains(action) {
-                let disposition = try? JSONDecoder().decode(FailureDisposition.self, from: data)
-                r.next = "none"
-                r.retryAt = 0
-                r.note = disposition?.retry_action == "none" && disposition?.keep_local == true ? "resultTooComplex" : "review"
             } else {
-                r.next="none";r.note=http.statusCode == 410 ? "expired" : http.statusCode == 422 ? "rejected" : "review"
+                r.next = "none"; r.note = "review"
             }
             try await save(&r,previous:&previous);return r
         }

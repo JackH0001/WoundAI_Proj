@@ -194,7 +194,7 @@
 "預留已逾時。請先查詢這次辨識結果，確認後才可重新送出。" = "The reservation expired. Check the result for this photo before submitting again.";
 "核對雲端收據（不傳照片）" = "Check cloud receipt without sending the photo";
 "正在核對雲端收據…" = "Checking cloud receipt…";
-"雲端收據和辨識結果與手機一致。" = "The cloud receipt and result match this phone’s record.";
+"雲端收據與手機保存的原始辨識結果相符。手繪圈選不變。" = "The cloud receipt matches the original analysis saved on this phone. Manual outlines are unchanged.";
 "雲端結果已過期。手機上的圈選仍保留。" = "The cloud result expired. Your local outline is still saved.";
 "請用原本的個人服務帳號登入後再核對。" = "Sign in to the original Personal Service account to check this receipt.";
 "雲端結果與手機紀錄不一致，已保留手機原紀錄。" = "The cloud result differs from the record on this phone. Your local record is unchanged.";

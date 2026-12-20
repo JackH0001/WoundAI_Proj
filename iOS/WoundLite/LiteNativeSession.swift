@@ -924,7 +924,7 @@ struct LiteOwnerReceiptCheck: View {
                             }
                             guard start == identity.generation, !Task.isCancelled else { return }
                             try await service.compareStoredReceipt(record)
-                            message = "雲端收據和辨識結果與手機一致。"
+                            message = "雲端收據與手機保存的原始辨識結果相符。手繪圈選不變。"
                         } catch LiteReceiptCheckFailure.expired {
                             message = "雲端結果已過期。手機上的圈選仍保留。"
                         } catch is LiteRecognitionAccountMismatch {

@@ -288,7 +288,8 @@ private actor SessionWire: LiteAuthenticatedTransport {
                 "account_deleted": false, "subscription_cancelled": false, "local_records_preserved": true, "research_withdrawal":"requested"]
         default: XCTFail("Unexpected route " + path); throw LiteAccountFailure.invalid
         }
-        return (try JSONSerialization.data(withJSONObject: result), HTTPURLResponse(url: request.url!, statusCode: code, httpVersion: nil, headerFields: nil)!)
+        return (try JSONSerialization.data(withJSONObject: result), HTTPURLResponse(url: request.url!, statusCode: code,
+            httpVersion: nil, headerFields: code == 422 ? ["Content-Type":"application/json"] : nil)!)
     }
     func image() -> Data { Data(base64Encoded: golden["jpeg"] as! String)! }
     func capture() -> String { golden["capture_id"] as! String }
