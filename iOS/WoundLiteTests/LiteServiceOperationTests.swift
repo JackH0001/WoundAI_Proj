@@ -199,7 +199,12 @@ extension LiteServiceOperationTests {
         await wire.plan([ServiceStep(action: "status", data: try fixture.bytes(fixture.cancelled))])
         let pending = try await client.resume(fixture.capture_id, statusOnly: true) { _ in XCTFail(); return nil }
         XCTAssertEqual(pending.next, "resubmit")
-        XCTAssertEqual(pending.message, "已保留重送選擇。請點「送出原照片繼續辨識」，重新確認額度。")
+        XCTAssertTrue(pending.needsLegacyAccountCheck)
+        XCTAssertEqual(pending.message, "請點「查詢這次辨識結果」查看進度。查詢不會重送照片。")
+        var bound = pending
+        bound.dispatchAccountSHA256 = String(repeating: "a", count: 64)
+        XCTAssertFalse(bound.needsLegacyAccountCheck)
+        XCTAssertEqual(bound.message, "已保留重送選擇。請點「送出原照片繼續辨識」，重新確認額度。")
         XCTAssertEqual(pending.operation, fixture.capture_id)
         XCTAssertFalse(pending.canResubmit)
         let checked = try await client.resume(fixture.capture_id, statusOnly: true) { _ in XCTFail(); return nil }
@@ -321,6 +326,10 @@ private actor VerifiedServiceWire: LiteAccountBoundServiceTransport {
     private(set) var expectations: [String?] = []
     init(_ wire: ServiceWire) { self.wire = wire }
     func installation() async throws -> String { await wire.installation() }
+    func localRecognitionAccount(installation: String) async throws -> String {
+        guard await wire.installation() == installation else { throw LiteServiceFailure.conflict }
+        return account
+    }
     func verifyRecognitionAccount(_ expected: String, installation: String) async throws {
         guard expected == account, await wire.installation() == installation else { throw LiteServiceFailure.conflict }
     }
@@ -328,7 +337,8 @@ private actor VerifiedServiceWire: LiteAccountBoundServiceTransport {
         XCTFail("Account-aware transport must verify every recognition request")
         throw LiteServiceFailure.conflict
     }
-    func sendRecognition(_ request: URLRequest, installation: String, expectedAccount: String?) async throws
+    func sendRecognition(_ request: URLRequest, installation: String, expectedAccount: String?,
+                         mayBeUnsubmitted: Bool) async throws
         -> (data: Data, http: HTTPURLResponse, accountSHA256: String) {
         actions.append(request.url!.lastPathComponent)
         expectations.append(expectedAccount)
@@ -553,7 +563,7 @@ final class LiteServiceOperationTests: XCTestCase {
         XCTAssertEqual(done.accountSHA256, account)
         let actions = await checked.actions, expected = await checked.expectations
         XCTAssertEqual(actions, ["prepare", "resubmit", "prepare", "run"])
-        XCTAssertEqual(expected, [nil, account, account, account])
+        XCTAssertEqual(expected, [account, account, account, account])
     }
 
     func testBoundReceiptRefusesLegacyTransportWithoutDispatch() async throws {
@@ -654,8 +664,11 @@ final class LiteServiceOperationTests: XCTestCase {
         let (f,w,m,c)=try await setup();let image=f.image
         await w.plan([ServiceStep(action:"prepare",data:Data(),networkError:.timedOut)])
         _=try await c.resume(f.capture_id) { _ in image }
-        await w.plan([ServiceStep(action:"status",data:error("lite_operation_unknown"),code:404)]+(try doneSteps(f)))
-        let result=try await client(w,m,1006).resume(f.capture_id) { _ in image }
+        await w.plan([unsubmittedStatus]+(try doneSteps(f)))
+        let resumed = try client(w,m,1006)
+        let waiting = try await resumed.resume(f.capture_id) { _ in XCTFail(); return nil }
+        XCTAssertEqual(waiting.next,"prepare")
+        let result=try await resumed.resume(f.capture_id) { _ in image }
         XCTAssertEqual(result.note,"confirmed")
         let sent=await w.requests();let a=try JSONSerialization.jsonObject(with:sent[0].httpBody!) as! [String:String]
         let b=try JSONSerialization.jsonObject(with:sent[2].httpBody!) as! [String:String];XCTAssertEqual(a,b)
@@ -812,7 +825,7 @@ final class LiteServiceOperationTests: XCTestCase {
         let (f,w,m,c)=try await setup();let image=f.image
         await w.plan([ServiceStep(action:"prepare",data:try f.bytes(f.prepare)),ServiceStep(action:"run",data:Data(),networkError:.timedOut)])
         _=try await c.resume(f.capture_id) { _ in image }
-        await w.plan([ServiceStep(action:"status",data:error("lite_operation_unknown"),code:404)])
+        await w.plan([unsubmittedStatus])
         let r=try await client(w,m,1006).resume(f.capture_id) { _ in nil }
         XCTAssertEqual(r.note,"review");XCTAssertEqual(r.next,"none")
         let sent=await w.requests();XCTAssertEqual(sent.count,3)
@@ -864,7 +877,7 @@ final class LiteServiceOperationTests: XCTestCase {
             let done = ServiceStep(action: "status", data: try f.bytes(f.completed))
             // A rejected prepare did not create a reservation. The same operation must be queried first.
             if rejectedAction == "prepare" {
-                await wire.plan([ServiceStep(action: "status", data: error("lite_operation_unknown"), code: 404)])
+                await wire.plan([unsubmittedStatus])
                 let unknown = try await resumed.resume(f.capture_id, statusOnly: true) { _ in nil }
                 XCTAssertEqual(unknown.next, "prepare"); XCTAssertNotEqual(unknown.message, message)
                 await wire.plan(try doneSteps(f))
@@ -1256,7 +1269,7 @@ extension LiteServiceOperationTests {
         let (f, wire, journal, service) = try await setup()
         await wire.plan([ServiceStep(action: "prepare", data: Data(), networkError: .timedOut)])
         _ = try await service.resume(f.capture_id) { _ in XCTFail(); return nil }
-        await wire.plan([ServiceStep(action: "status", data: error("lite_operation_unknown"), code: 404)])
+        await wire.plan([unsubmittedStatus])
         let resumed = try client(wire, journal, 1006)
         let waiting = try await resumed.resume(f.capture_id, statusOnly: true) { _ in XCTFail(); return nil }
         XCTAssertEqual(waiting.next, "prepare")
@@ -1288,5 +1301,236 @@ extension LiteServiceOperationTests {
         XCTAssertEqual(done.note, "confirmed"); XCTAssertEqual(done.recoveryHistory?.count, 1)
         let requests = await wire.requests()
         XCTAssertEqual(requests.compactMap { $0.url?.lastPathComponent }, ["prepare","status","recover","prepare","run"])
+    }
+}
+
+extension LiteServiceOperationTests {
+    private var unsubmittedStatus: ServiceStep {
+        ServiceStep(action:"status",data:Data(#"{"error":"lite_operation_unknown","retry_action":"prepare","keep_local":true}"#.utf8),
+                    code:404,contentType:"application/json")
+    }
+
+    func testUnsubmittedOnPrepareCannotRepeatPrepare() async throws {
+        let (f,wire,_,service) = try await setup()
+        let wrong = ServiceStep(action:"prepare", data:unsubmittedStatus.data,code:404,contentType:"application/json")
+        await wire.plan([wrong,wrong,wrong])
+        let result = try await service.resume(f.capture_id) { _ in XCTFail();return nil }
+        XCTAssertNotEqual(result.next,"prepare")
+        let sent = await wire.requests()
+        XCTAssertEqual(sent.count,1)
+    }
+
+    func testUnsubmittedStatusAlwaysReturnsBeforeSendingOriginalPhoto() async throws {
+        let (f,wire,journal,service) = try await setup()
+        await wire.plan([ServiceStep(action:"prepare",data:Data(),networkError:.timedOut)])
+        _ = try await service.resume(f.capture_id) { _ in XCTFail();return nil }
+        await wire.plan([unsubmittedStatus] + (try doneSteps(f)))
+        let result = try await client(wire,journal,1006).resume(f.capture_id) { _ in f.image }
+        XCTAssertEqual(result.next,"prepare")
+        let sent = await wire.requests()
+        XCTAssertEqual(sent.map { $0.url!.lastPathComponent },["prepare","status"])
+    }
+
+    func testIncompleteUnknownReplyCannotAuthorizeAnotherUpload() async throws {
+        for (body, mime) in [
+            (unsubmittedStatus.data,"text/plain"),
+            (error("lite_operation_unknown"),"application/json"),
+            (Data(#"{"error":"lite_operation_unknown","retry_action":"run","keep_local":true}"#.utf8),"application/json"),
+            (Data(#"{"error":"lite_operation_unknown","retry_action":"prepare","keep_local":false}"#.utf8),"application/json"),
+            (Data(#"{"error":"lite_operation_unknown","retry_action":"prepare","keep_local":true,"keep_local":true}"#.utf8),"application/json")
+        ] {
+            let (f,wire,journal,service) = try await setup()
+            await wire.plan([ServiceStep(action:"prepare", data:Data(), networkError:.timedOut)])
+            _ = try await service.resume(f.capture_id) { _ in XCTFail();return nil }
+            let invalid = ServiceStep(action:"status", data:body, code:404, contentType:mime)
+            await wire.plan([invalid] + (try doneSteps(f)))
+            let result = try await client(wire,journal,1006).resume(f.capture_id) { _ in f.image }
+            XCTAssertEqual(result.operation, f.capture_id)
+            XCTAssertTrue(result.needsStatusCheck)
+            XCTAssertTrue(result.requiresManualStatusCheck)
+            let sent = await wire.requests()
+            XCTAssertEqual(sent.map { $0.url!.lastPathComponent },["prepare","status"])
+            await wire.plan([unsubmittedStatus])
+            let again = try await client(wire,journal,1012).resume(f.capture_id,statusOnly:true) { _ in XCTFail();return nil }
+            XCTAssertEqual(again.next,"prepare")
+            XCTAssertFalse(again.requiresManualStatusCheck)
+        }
+    }
+}
+
+extension LiteServiceOperationTests {
+    func testMissingSuccessorAfterMidnightDoesNotRecreateIt() async throws {
+        let (f, wire, journal, service) = try await recoverySetup()
+        let timeout = ServiceStep(action:"prepare",data:Data(),networkError:.timedOut)
+        try await wire.plan(recoveryStart(f) + [timeout])
+        let waiting = try await service.resume(f.capture_id) { _ in XCTFail(); return nil }
+        XCTAssertEqual(waiting.operation, f.prepare.operation)
+        XCTAssertNotNil(waiting.day)
+        XCTAssertNil(waiting.requestDigest)
+        await wire.plan([unsubmittedStatus])
+        let reopened = try client(wire, journal, 1006)
+        let missing = try await reopened.resume(f.capture_id,statusOnly:true) { _ in XCTFail(); return nil }
+        XCTAssertTrue(missing.requiresManualStatusCheck)
+        XCTAssertEqual(missing.next,"status")
+        XCTAssertEqual(missing.operation,waiting.operation)
+        XCTAssertEqual(missing.recoveryHistory,waiting.recoveryHistory)
+        await wire.plan([ServiceStep(action:"status",data:try f.bytes(f.prepare))])
+        let status = try await reopened.resume(f.capture_id,statusOnly:true) { _ in XCTFail(); return nil }
+        XCTAssertEqual(status.next,"run")
+        XCTAssertFalse(status.requiresManualStatusCheck)
+        await wire.plan([ServiceStep(action:"run",data:try f.bytes(f.completed))])
+        let done = try await reopened.resume(f.capture_id) { _ in f.image }
+        XCTAssertEqual(done.note,"confirmed")
+        let paths = await wire.requests().map { $0.url!.lastPathComponent }
+        XCTAssertEqual(paths,["prepare","recover","prepare","status","status","run"])
+    }
+
+    func testMissingSuccessorAfterExplicitResubmitCannotResetHistory() async throws {
+        let (f, wire, journal, service) = try await expiredSetup()
+        _ = try await service.requestResubmission(f.capture_id)
+        await wire.plan([ServiceStep(action:"resubmit",data:try f.bytes(f.authorization)),
+                         ServiceStep(action:"prepare",data:Data(),networkError:.timedOut)])
+        let waiting = try await service.resume(f.capture_id) { _ in XCTFail();return nil }
+        XCTAssertEqual(waiting.operation,f.prepare.operation)
+        XCTAssertEqual(waiting.recoveryHistory?.first?.authorization.version,2)
+        XCTAssertNil(waiting.requestDigest)
+        await wire.plan([unsubmittedStatus, unsubmittedStatus])
+        for timestamp in [1006.0,1012.0] {
+            let reopened = try client(wire,journal,timestamp)
+            let status = try await reopened.resume(f.capture_id,statusOnly:true) { _ in XCTFail(); return nil }
+            XCTAssertEqual(status.next,"status")
+            XCTAssertTrue(status.requiresManualStatusCheck)
+            XCTAssertEqual(status.operation,waiting.operation)
+            XCTAssertEqual(status.recoveryHistory,waiting.recoveryHistory)
+            XCTAssertFalse(status.canResubmit)
+        }
+        let paths = await wire.requests().map { $0.url!.lastPathComponent }
+        XCTAssertEqual(paths,["prepare","resubmit","prepare","status","status"])
+    }
+}
+
+// A local re-open and a signed comparison are distinct operations.
+extension LiteServiceOperationTests {
+    private func receiptFixture() async throws -> (ServiceFixture, ServiceWire, ServiceMemory, VerifiedServiceWire, LiteServiceRecord) {
+        let (f, wire, journal, _) = try await setup(), signed = VerifiedServiceWire(wire)
+        try await wire.plan(doneSteps(f))
+        let image = f.image
+        let record = try await client(signed, journal).resume(f.capture_id) { _ in image }
+        XCTAssertEqual(record.note, "confirmed")
+        return (f, wire, journal, signed, record)
+    }
+
+    func testReceiptExplicitStatusOnlyReadsOriginalOperationAndDoesNotRewrite() async throws {
+        let (f, wire, journal, signed, record) = try await receiptFixture()
+        let original = await journal.load(f.capture_id), writes = await journal.writes
+        let reopened = try client(signed, journal)
+        let local = try await reopened.resume(f.capture_id) { _ in XCTFail(); return nil }
+        let previous = await wire.requests()
+        XCTAssertEqual(previous.count, 2)
+        XCTAssertEqual(local, record)
+        await wire.plan([ServiceStep(action: "status", data: try f.bytes(f.completed), contentType: "application/json; charset=utf-8")])
+        try await reopened.compareStoredReceipt(local)
+        let requests = await wire.requests(), accounts = await signed.expectations
+        XCTAssertEqual(requests.map { $0.url?.lastPathComponent }, ["prepare","run","status"])
+        let request = try XCTUnwrap(requests.last), body = try XCTUnwrap(request.httpBody)
+        XCTAssertEqual(request.httpMethod, "POST")
+        XCTAssertEqual(request.url?.path, "/api/v1/lite/service/status")
+        XCTAssertEqual(try JSONDecoder().decode([String:String].self, from: body),
+                       ["anon_id":f.installation, "operation":record.operation])
+        XCTAssertNil(body.range(of: f.image))
+        XCTAssertEqual(accounts.last ?? nil, record.accountSHA256)
+        let after = await journal.load(f.capture_id), count = await journal.writes
+        XCTAssertEqual(after, original)
+        XCTAssertEqual(count, writes)
+    }
+
+    func testReceiptHTTPAndMalformedResponsesNeverReplaceStoredEvidence() async throws {
+        let (f, wire, journal, signed, record) = try await receiptFixture()
+        let c = try client(signed, journal), original = await journal.load(f.capture_id), writes = await journal.writes
+        let valid = try f.bytes(f.completed)
+        let duplicate = Data(#"{"\u0073tate":"completed","#.utf8) + valid.dropFirst()
+        var object = try XCTUnwrap(JSONSerialization.jsonObject(with: valid) as? [String:Any])
+        var receipt = try XCTUnwrap(object["receipt"] as? [String:Any])
+        receipt["grant_sha256"] = String(repeating: "9", count: 64)
+        object["receipt"] = receipt
+        let different = try JSONSerialization.data(withJSONObject: object)
+        var cases = [401, 410, 202, 503].map { ServiceStep(action: "status", data: valid, code: $0, contentType: "application/json") }
+        cases.append(ServiceStep(action: "status", data: valid, networkError: .timedOut))
+        cases.append(ServiceStep(action: "status", data: valid, contentType: "text/plain"))
+        for data in [duplicate, different, Data(), valid + Data(repeating: 32, count: 33000), try f.bytes(f.prepare)] {
+            cases.append(ServiceStep(action: "status", data: data, contentType: "application/json"))
+        }
+        for s in cases {
+            await wire.plan([s])
+            do {
+                try await c.compareStoredReceipt(record)
+                XCTFail("Unverified response matched")
+            } catch LiteReceiptCheckFailure.expired { XCTFail("Invalid 410 should not mean expiry") }
+              catch LiteReceiptCheckFailure.signIn { XCTFail("Invalid 401 should not mean sign-in") }
+              catch LiteReceiptCheckFailure.mismatch { XCTAssertEqual(s.data, different) }
+              catch { XCTAssertNotEqual(s.data, different) }
+        }
+        let after = await journal.load(f.capture_id), count = await journal.writes, actions = await signed.actions
+        XCTAssertEqual(after, original)
+        XCTAssertEqual(count, writes)
+        XCTAssertEqual(Array(actions.dropFirst(2)), Array(repeating:"status",count:cases.count))
+    }
+
+    func testReceiptOnlyRecognizesDocumentedExpiryOrSignInResponses() async throws {
+        let (f, wire, journal, signed, record) = try await receiptFixture()
+        let c = try client(signed, journal), writes = await journal.writes
+        let expiry = Data(#"{"error":"lite_operation_expired","retry_action":"none","keep_local":true}"#.utf8)
+        let login = Data(#"{"keep_local":true,"error":"lite_sign_in_required"}"#.utf8)
+        for (status, body) in [(410, expiry), (401, login)] {
+            await wire.plan([ServiceStep(action:"status", data:body, code:status, contentType:"application/json")])
+            do { try await c.compareStoredReceipt(record); XCTFail() }
+            catch LiteReceiptCheckFailure.expired { XCTAssertEqual(status, 410) }
+            catch LiteReceiptCheckFailure.signIn { XCTAssertEqual(status, 401) }
+        }
+        let after = try await c.stored(f.capture_id), count = await journal.writes
+        XCTAssertEqual(after, record)
+        XCTAssertEqual(count, writes)
+    }
+
+    func testReceiptRefusesUnverifiedTransportOrStaleViewOrOtherInstallationBeforeSending() async throws {
+        let (f, wire, journal, signed, record) = try await receiptFixture()
+        let c = try client(signed, journal)
+        do { try await client(wire, journal).compareStoredReceipt(record); XCTFail() } catch {}
+        var stale = record
+        stale.revision += 1
+        do { try await c.compareStoredReceipt(stale); XCTFail() } catch {}
+        await wire.changeOwner()
+        do { try await c.compareStoredReceipt(record); XCTFail() } catch is LiteRecognitionAccountMismatch {}
+        let sent = await wire.requests(), saved = try await c.stored(f.capture_id)
+        XCTAssertEqual(sent.count, 2)
+        XCTAssertEqual(saved, record)
+    }
+
+    func testReceiptRequiresCompletedAndAccountBoundJournal() async throws {
+        let (f, wire, journal, local) = try await setup()
+        let c = try client(VerifiedServiceWire(wire), journal)
+        let pending = try await local.stored(f.capture_id)
+        do { try await c.compareStoredReceipt(pending); XCTFail() } catch {}
+        try await wire.plan(doneSteps(f))
+        let image = f.image
+        let unbound = try await local.resume(f.capture_id) { _ in image }
+        XCTAssertNil(unbound.expectedAccount)
+        do { try await c.compareStoredReceipt(unbound); XCTFail() } catch {}
+        let sent = await wire.requests()
+        XCTAssertEqual(sent.count, 2)
+    }
+
+    func testReceiptRefusesConcurrentTapAndDiscardDuringFlight() async throws {
+        let (f, wire, journal, signed, record) = try await receiptFixture()
+        let c = try client(signed, journal)
+        await wire.plan([ServiceStep(action:"status",data:try f.bytes(f.completed),delay:true,contentType:"application/json")])
+        let lookup = Task { try await c.compareStoredReceipt(record) }
+        for _ in 0..<100 where await wire.requests().count < 3 { try await Task.sleep(nanoseconds:1_000_000) }
+        do { try await c.compareStoredReceipt(record); XCTFail() } catch LiteServiceFailure.busy {}
+        await journal.corrupt(f.capture_id, Data())
+        do { try await lookup.value; XCTFail() } catch LiteServiceFailure.conflict {}
+        let sent = await wire.requests(), after = await journal.load(f.capture_id)
+        XCTAssertEqual(sent.count, 3)
+        XCTAssertEqual(after, Data())
     }
 }

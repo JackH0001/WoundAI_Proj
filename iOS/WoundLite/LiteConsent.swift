@@ -280,6 +280,21 @@ private struct LitePhoneDataView: View {
     }
 }
 
+extension LiteResearchCopy {
+    func withdrawalLimits(personal: Bool) -> String {
+        let limits = text("撤回後，這部手機不會自動建立新的研究身分或恢復研究上傳。歷史版本、備份、既有研究標註及已訓練模型的處理尚未完成驗證，不能保證全部刪除。")
+        guard personal else { return limits }
+        return text("單獨撤回研究會保留個人服務帳號，也不會取消 Apple 訂閱。") + "\n" + limits
+    }
+
+    func withdrawalWait(until deadline: Date) -> String {
+        // Rounding down would advertise a check before the saved deadline.
+        let display = Date(timeIntervalSince1970: deadline.timeIntervalSince1970.rounded(.up))
+        let when = Date.FormatStyle(date: .numeric, time: .standard).locale(locale).format(display)
+        return format("等待查核撤回。可於 %@ 再試，App 在前景時會自動查核。", when)
+    }
+}
+
 private struct LiteResearchManagementView: View {
     @ObservedObject var withdrawal: LiteWithdrawalModel
     @Environment(\.locale) private var locale
@@ -296,7 +311,6 @@ private struct LiteResearchManagementView: View {
     @State private var submittingRenewal = false
     @State private var showRenewalResult = false
     @State private var renewalSucceeded = false
-    @State private var renewalResult: String?
     @State private var checkingConnection = false
     @State private var connectionMessage: String?
     @State private var mayRepairRegistration = false
@@ -341,13 +355,41 @@ private struct LiteResearchManagementView: View {
         }
     }
 
+    @ViewBuilder private var withdrawalControl: some View {
+        let now = Date.now
+        if !withdrawal.busy, let due = withdrawal.record?.waitingUntil(at: now) {
+            // Only refresh the presentation. LiteRootView owns automatic requests.
+            TimelineView(.explicit([now, due])) { tick in
+                if tick.date < due {
+                    Text(copy.withdrawalWait(until: due))
+                        .font(.footnote)
+                        .accessibilityIdentifier("lite.research.withdrawal.wait")
+                } else {
+                    withdrawalButton
+                }
+            }
+            .id(due)
+        } else {
+            withdrawalButton
+        }
+    }
+
+    private var withdrawalButton: some View {
+        let newRequest = withdrawal.record == nil || withdrawal.cancelledBeforeSubmission || withdrawal.renewed
+        return Button(copy.text(withdrawal.busy ? "處理中…" : (newRequest ? "撤回研究並要求清除雲端媒體" : "重試／查核撤回")), role: .destructive) {
+            if newRequest { confirmWithdrawal = true }
+            else { Task { await withdrawal.request(server: AppSettings.backendURL()) } }
+        }
+        .disabled(withdrawal.busy || withdrawal.finished || submittingRenewal)
+        .accessibilityIdentifier("lite.research.withdrawal.request")
+    }
+
     // Begin only after the disclosure sheet has dismissed, so its presentation
     // cannot hide the completion alert. Swiping away/declining sends nothing.
     @MainActor private func submitConfirmedRenewal() {
         guard confirmedRenewalChoice, !submittingRenewal else { return }
         confirmedRenewalChoice = false
         submittingRenewal = true
-        renewalResult = nil
         let server = AppSettings.backendURL()
         Task {
             defer { submittingRenewal = false }
@@ -365,7 +407,6 @@ private struct LiteResearchManagementView: View {
             }
             if restored { LitePrefs.researchConsent = true }
             renewalSucceeded = restored
-            renewalResult = withdrawal.message ?? LiteWithdrawalFailure.renewalUnconfirmed.localizedDescription
             showRenewalResult = true
         }
     }
@@ -415,8 +456,10 @@ private struct LiteResearchManagementView: View {
                 }
                 if let message = withdrawal.message {
                     Text(copy.withdrawalStatus(message)).font(.footnote).textSelection(.enabled)
+                        .accessibilityIdentifier(withdrawal.renewed || withdrawal.cancelledBeforeSubmission
+                            ? "lite.research.rejoin.result" : "lite.research.withdrawal.result")
                 }
-                Text(copy.text("歷史版本、備份、既有研究標註及已訓練模型的處理尚未完成驗證，不能保證全部刪除。撤回後本安裝維持離線，不會自動建立新身分或恢復研究上傳。"))
+                Text(copy.withdrawalLimits(personal: LiteNativeBuild.includesService))
                     .font(.footnote).foregroundStyle(.secondary)
                 if withdrawal.mayReviewUnsentCancellation {
                     Button(copy.text("閱讀說明並重新同意研究上傳")) { confirmedRenewalChoice = false; reviewRenewedConsent = true }
@@ -433,15 +476,7 @@ private struct LiteResearchManagementView: View {
                     ProgressView(copy.text("正在核對重新加入；取得確認前，研究上傳保持關閉。"))
                         .accessibilityIdentifier("lite.research.rejoin.progress")
                 }
-                if let renewalResult {
-                    Text(copy.withdrawalStatus(renewalResult)).font(.footnote).textSelection(.enabled)
-                        .accessibilityIdentifier("lite.research.rejoin.result")
-                }
-                Button(copy.text(withdrawal.busy ? "處理中…" : (withdrawal.record == nil || withdrawal.cancelledBeforeSubmission || withdrawal.renewed ? "撤回研究並要求清除雲端媒體" : "重試／查核撤回")), role: .destructive) {
-                    if withdrawal.record == nil || withdrawal.cancelledBeforeSubmission || withdrawal.renewed { confirmWithdrawal = true }
-                    else { Task { await withdrawal.request(server: AppSettings.backendURL()) } }
-                }
-                .disabled(withdrawal.busy || withdrawal.finished)
+                withdrawalControl
                 Link(copy.text("聯絡資料處理支援"), destination: URL(string: "mailto:jack.hou@gmail.com")!)
                 .confirmationDialog(copy.text("撤回研究並要求清除雲端媒體？"), isPresented: $confirmWithdrawal,
                                     titleVisibility: .visible) {
@@ -502,7 +537,7 @@ private struct LiteResearchManagementView: View {
         .alert(copy.text(renewalSucceeded ? "已確認重新加入研究" : "重新加入尚未完成"), isPresented: $showRenewalResult) {
             Button(copy.text("確定"), role: .cancel) { }
         } message: {
-            Text(copy.withdrawalStatus(renewalResult ?? LiteWithdrawalFailure.renewalUnconfirmed.localizedDescription))
+            Text(copy.withdrawalStatus(withdrawal.message ?? LiteWithdrawalFailure.renewalUnconfirmed.localizedDescription))
         }
     }
 }

@@ -85,9 +85,28 @@ import XCTest
     func testVisibleMediaRemovalDoesNotClaimCompleteDeletion() {
         let title = en.text("已確認清除目前可見媒體")
         XCTAssertTrue(title.lowercased().contains("currently visible"))
-        let limit = en.text("歷史版本、備份、既有研究標註及已訓練模型的處理尚未完成驗證，不能保證全部刪除。撤回後本安裝維持離線，不會自動建立新身分或恢復研究上傳。")
-        for word in ["backups", "trained models", "complete deletion cannot be guaranteed", "research installation"] {
+        let limit = en.withdrawalLimits(personal: true)
+        for word in ["backups", "trained models", "complete deletion cannot be guaranteed",
+                     "research identity", "personal service account", "does not cancel your Apple subscription"] {
             XCTAssertTrue(limit.contains(word), word)
+        }
+        XCTAssertFalse(limit.contains("stays offline"))
+        XCTAssertTrue(zh.withdrawalLimits(personal: true).contains("不會取消 Apple 訂閱"))
+        XCTAssertFalse(zh.withdrawalLimits(personal: true).contains("維持離線"))
+        for copy in [zh, en] {
+            XCTAssertFalse(copy.withdrawalLimits(personal: false).contains("Apple"))
+        }
+    }
+
+    func testWithdrawalWaitIncludesTheNextWholeSecondInBothLanguages() {
+        let deadline = Date(timeIntervalSince1970: 1_800_000_000.25)
+        for copy in [zh, en] {
+            let time = Date.FormatStyle(date: .numeric, time: .standard).locale(copy.locale)
+                .format(Date(timeIntervalSince1970: 1_800_000_001))
+            let text = copy.withdrawalWait(until: deadline)
+            XCTAssertTrue(text.contains(time))
+            XCTAssertFalse(text.contains("%@"))
+            XCTAssertTrue(text.contains(copy.locale == zh.locale ? "自動查核" : "checks automatically"))
         }
     }
 

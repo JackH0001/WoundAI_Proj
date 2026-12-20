@@ -38,7 +38,10 @@ import SwiftUI
         XCTAssertNotNil(a["無法核對這筆服務紀錄。請先重讀本機服務紀錄。"])
         XCTAssertEqual(a["都不符合，改用手動圈選"], "None of these fit. Draw an outline")
         XCTAssertEqual(b["都不符合，改用手動圈選"], "都不符合，改用手動圈選")
-        XCTAssertEqual(a.count, 189); XCTAssertEqual(Set(a.keys), Set(b.keys))
+        XCTAssertEqual(a[LiteRecognitionAccountMismatch.message],
+                       "Switch back to the original Personal Service account to continue with this photo.")
+        XCTAssertEqual(a["核對雲端收據（不傳照片）"], "Check cloud receipt without sending the photo")
+        XCTAssertEqual(a.count, 198); XCTAssertEqual(Set(a.keys), Set(b.keys))
         for (key, value) in a {
             XCTAssertEqual(b[key],key); XCTAssertFalse(value.isEmpty)
             XCTAssertEqual(key.components(separatedBy: "%@").count,value.components(separatedBy: "%@").count)
@@ -153,6 +156,13 @@ import SwiftUI
         var row = LiteServiceRecord(captureID: id, operation: id, origin: "https://service.invalid",
                                     installation: "synthetic", imageSHA256: String(repeating: "b", count: 64),
                                     width: 16, height: 16)
+        row.note = "ready"
+        row.next = "run"
+        XCTAssertEqual(LiteNativeSession.SavedRecordAction(displayed: row), .status)
+        let query = LiteNativeSession.SavedRecordAction.status.rawValue
+        XCTAssertTrue(zh.message(row.message).contains("「" + zh.text(query) + "」"))
+        XCTAssertTrue(en.message(row.message).contains("“" + en.text(query) + "”"))
+        row.dispatchAccountSHA256 = String(repeating: "c", count: 64)
         let button = LiteNativeSession.SavedRecordAction.send.rawValue
         for (note, next) in [("local", "prepare"), ("ready", "prepare"), ("ready", "run"),
                              ("recovering", "recover"), ("recovering", "prepare"), ("resubmitting", "resubmit")] {

@@ -5,6 +5,35 @@ final class LiteGuideCopyTests: XCTestCase {
     private let en = Locale(identifier: "en_US")
     private let zh = Locale(identifier: "zh_Hant_TW")
 
+    func testAreaAndReportAnswersUseTheVisibleControlsInBothLanguages() throws {
+        for language in [zh, en] {
+            let capture = LiteCaptureCopy(locale: language)
+            let report = LiteReportCopy(locale: language)
+            for personal in [true, false] {
+                let topics = LiteHelpTopic.topics(personal: personal, locale: language)
+                let area = try XCTUnwrap(topics.first { $0.id == "area" }).steps
+                let pdf = try XCTUnwrap(topics.first { $0.id == "report" }).steps
+                XCTAssertTrue(area.contains(capture.text("存入照片與圈選（無面積）")))
+                XCTAssertTrue(area.contains(capture.text("確認存成無面積紀錄")))
+                XCTAssertTrue(pdf.contains(report.text("附上照片與圈選")))
+                XCTAssertFalse(pdf.contains(report.text("產生並分享 PDF")))
+                XCTAssertTrue(pdf.contains(language == zh ? "筆數" : "record count"))
+                XCTAssertTrue(pdf.contains(language == zh ? "照片無法讀取" : "photos are unavailable"))
+            }
+        }
+    }
+
+    func testGuideKeepsWithdrawalAndRestoreVisibleWhenCaptureIsUnavailable() throws {
+        for language in [zh, en] {
+            let topics = LiteHelpTopic.topics(personal: true, locale: language, canCapture: false)
+            let plan = try XCTUnwrap(topics.first { $0.id == "subscription" })
+            XCTAssertEqual(plan.title, LiteServiceCopy.text("恢復與管理訂閱", locale: language))
+            let research = try XCTUnwrap(topics.first { $0.id == "research" })
+            XCTAssertTrue(research.steps.contains(language == zh ? "若此版本開放" : "If this version offers"))
+            XCTAssertTrue(research.steps.contains(language == zh ? "資料與撤回" : "Data and withdrawal"))
+        }
+    }
+
     func testBothReviewedTablesArePackagedWithMatchingArguments() throws {
         func table(_ language: String) throws -> [String: String] {
             let url = try XCTUnwrap(Bundle.main.url(forResource: "LiteGuide", withExtension: "strings", subdirectory: nil, localization: language))

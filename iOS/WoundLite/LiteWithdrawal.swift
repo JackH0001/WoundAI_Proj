@@ -32,6 +32,12 @@ struct LiteWithdrawalRecord: Codable, Equatable {
     var researchEpoch: String? = nil
     var reconsentAudit: String? = nil
     var verificationRejected: Bool? = nil
+
+    /// Display only. The request path independently enforces the stored wait.
+    func waitingUntil(at now: Date) -> Date? {
+        guard phase == .pending, let retryAt, retryAt > now else { return nil }
+        return retryAt
+    }
 }
 
 private struct LiteUnsentWithdrawalCancellation: Codable {
@@ -342,6 +348,8 @@ final class LiteWithdrawalModel: ObservableObject {
     func request(server: String) async {
         guard !busy, !finished, !(record?.retryAt.map { $0 > Date() } ?? false) else { return }
         busy = true; defer { busy = false }
+        // A previous rejoin result no longer describes this withdrawal.
+        message = nil
         stopUploads()
         do {
             // A retry always retains its ORIGINAL origin/owner, even after settings change.

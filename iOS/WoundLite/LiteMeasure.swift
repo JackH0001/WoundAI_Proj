@@ -451,8 +451,8 @@ final class LiteMeasureVM: ObservableObject {
     }
 
     var recognitionButtonTitle: String {
+        if serviceResult?.needsStatusCheck == true { return "查詢這次辨識結果" }
         switch serviceResult?.next {
-        case "status": return "查詢這次辨識結果"
         case "run", "prepare", "recover", "resubmit": return "送出原照片繼續辨識"
         case nil: return "使用個人雲端辨識"
         default: return "繼續辨識這張照片"
@@ -472,7 +472,7 @@ final class LiteMeasureVM: ObservableObject {
         }
         let generation = gen
         let captureImage = image
-        let queryRequested = queryOperation != nil || serviceResult?.next == "status"
+        let queryRequested = queryOperation != nil || serviceResult?.needsStatusCheck == true
         func sameCapture() -> Bool {
             // Local outline edits can increment gen while a read for the same JPEG is in flight.
             self.draft?.id == draft.id && recordStore?.captureCanResume(draft.id) != false
@@ -490,7 +490,7 @@ final class LiteMeasureVM: ObservableObject {
             guard sameCapture() else { return }
             guard saved != nil || serviceResult == nil else { throw LiteServiceFailure.conflict }
             serviceResult = saved
-            if let queryOperation, saved?.operation != queryOperation || saved?.next != "status" { return }
+            if let queryOperation, saved?.operation != queryOperation || saved?.needsStatusCheck != true { return }
         } catch {
             if sameCapture() { serviceUnreadable = true; note = "辨識回執無法核對，暫停雲端處理；仍可保存本機圈選。" }
             return
@@ -515,7 +515,7 @@ final class LiteMeasureVM: ObservableObject {
         do {
             let id = try LiteNativeSession.captureID(recordID: draft.id)
             let result: LiteServiceRecord
-            if (queryRequested || serviceResult?.next == "status") && !resubmit {
+            if (queryRequested || serviceResult?.needsStatusCheck == true) && !resubmit {
                 // Only this original-operation read can overlap hand drawing. Prepare/run stay exclusive.
                 statusOnly = true
                 queryingRecognitionStatus = true
@@ -535,6 +535,9 @@ final class LiteMeasureVM: ObservableObject {
             }
             guard sameCapture() else { return }
             serviceResult = result
+        } catch is LiteRecognitionAccountMismatch {
+            if sameCapture(), manualEditor == nil { note = LiteRecognitionAccountMismatch.message }
+            return
         } catch {
             do {
                 let saved = try await readRecognitionRecord(native, draft: draft, width: imageW, height: imageH)
@@ -585,7 +588,7 @@ final class LiteMeasureVM: ObservableObject {
               recordStore?.captureCanResume(draft.id) != false, note == initialNote else { return }
         switch access {
         case .account(.available):
-            if let result = serviceResult, result.next == "status" {
+            if let result = serviceResult, result.needsStatusCheck {
                 note = result.requiresManualStatusCheck || result.retryAt > native.identity.now().timeIntervalSince1970
                     ? result.message : "請點「查詢這次辨識結果」查看進度。查詢不會重送照片。"
             } else {
@@ -1422,6 +1425,10 @@ struct LiteMeasureView: View {
                     if let id = vm.draft?.id { Task { await vm.restoreDraft(id, in: store) } }
                 }.disabled(vm.busy)
             } else if vm.serviceResult?.note == "confirmed" {
+                if LiteNativeBuild.showsOwnerReview, let native = vm.native, let journal = vm.serviceResult {
+                    LiteOwnerReceiptCheck(record: journal, service: native.service, identity: native.identity)
+                        .id(journal.operation).disabled(vm.busy)
+                }
                 if let targets = vm.availableTargets, !vm.hasManualContour {
                     Button(copy.format("選擇本次量測的輪廓（%@ 處）", String(targets.polygons.count))) {
                         vm.presentedTargets = targets
@@ -1431,13 +1438,13 @@ struct LiteMeasureView: View {
                     Button(copy.text("套用已保存的辨識圈選")) { confirmServiceReplacement = true }
                         .disabled(vm.busy)
                 }
-            } else if let record = vm.serviceResult, record.canResubmit {
+            } else if let record = vm.serviceResult, record.canResubmit, !record.needsStatusCheck {
                 LiteRecognitionRetryButton(record: record, title: copy.text("預留已逾時：重新送出")) {
                     Task { await vm.recognizeNative(resubmit: true, fromButton: true) }
                 }.disabled(vm.busy)
-            } else if let record = vm.serviceResult, record.next == "status" || record.note == "quota" || record.note == "capacity" {
+            } else if let record = vm.serviceResult, record.needsStatusCheck || record.note == "quota" || record.note == "capacity" {
                 LiteRecognitionRetryButton(record: record, title: copy.text(vm.recognitionButtonTitle)) {
-                    Task { await vm.recognizeNative(fromButton: true, queryOperation: record.next == "status" ? record.operation : nil) }
+                    Task { await vm.recognizeNative(fromButton: true, queryOperation: record.needsStatusCheck ? record.operation : nil) }
                 }.buttonStyle(.borderedProminent).disabled(vm.busy)
                     .accessibilityIdentifier("lite.capture.personalRecognition")
             } else if vm.serviceResult?.next != "none" {

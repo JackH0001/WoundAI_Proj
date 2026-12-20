@@ -271,6 +271,8 @@ final class LiteWithdrawalJournalTests: XCTestCase {
         await first.request(server: server)
         XCTAssertEqual(try journal.load()?.retryAt, due); XCTAssertTrue(journal.blocksUploads)
         let reopened = LiteWithdrawalModel(journal: journal, stopUploads: {}, send: { _, _ in XCTFail("too early"); return .liveMediaRemoved })
+        XCTAssertEqual(reopened.record?.waitingUntil(at: due.addingTimeInterval(-0.01)), due)
+        XCTAssertNil(reopened.record?.waitingUntil(at: due))
         await reopened.request(server: "https://changed.invalid")
         XCTAssertFalse(reopened.finished); XCTAssertEqual(reopened.record?.server,server)
     }
@@ -285,6 +287,19 @@ final class LiteWithdrawalJournalTests: XCTestCase {
         await restarted.request(server:server)
         XCTAssertFalse(restarted.finished); XCTAssertTrue(restarted.blocksUploads)
         XCTAssertEqual(try journal.load()?.retryAt, bounded)
+        XCTAssertEqual(restarted.record?.waitingUntil(at: bounded.addingTimeInterval(-1)), bounded)
+        XCTAssertNil(restarted.record?.waitingUntil(at: bounded))
+        XCTAssertNil(restarted.record?.waitingUntil(at: bounded.addingTimeInterval(1)))
+    }
+    func testNoWaitIsAdvertisedForMissingDeadlinesOrNonPendingPhases() {
+        let now = Date.now
+        var record = LiteWithdrawalRecord(server: server)
+        XCTAssertNil(record.waitingUntil(at: now))
+        record.retryAt = now.addingTimeInterval(90)
+        for phase in [LiteWithdrawalRecord.Phase.liveMediaRemoved, .cancelledBeforeSubmission, .reconsented] {
+            record.phase = phase
+            XCTAssertNil(record.waitingUntil(at: now))
+        }
     }
     func test202RemainsPendingAcrossRestart() async throws {
         let model = LiteWithdrawalModel(journal:journal, stopUploads:{}, owner:{ _ in self.owner }, send:{ _,_ in .pending })

@@ -87,6 +87,7 @@ private actor SessionWire: LiteAuthenticatedTransport {
         budgetPath = path; budgetSeconds = seconds; budgetReason = reason
     }
     private var photoStatusReply: (String, String, Int)?
+    func useSavedStatusAgain() { photoStatusReply = nil }
     func replyToPhotoStatus(_ body: String, type: String = "application/json", code: Int = 404) {
         photoStatusReply = (body, type, code)
     }
@@ -160,6 +161,11 @@ private actor SessionWire: LiteAuthenticatedTransport {
             result = ["error": budgetReason, "retry_after": budgetSeconds]
         case _ where path == testDenial?.path:
             code = testDenial!.status
+            if code == 401 && testDenial!.reason == "lite_sign_in_required" {
+                let rejection = #"{"keep_local":true, "error":"lite_sign_in_required"}"# + "\n"
+                return (Data(rejection.utf8), HTTPURLResponse(url: request.url!, statusCode: code,
+                    httpVersion:nil, headerFields:["Content-Type":"application/json; charset=utf-8"])!)
+            }
             result = ["error": testDenial!.reason, "keep_local": testDenial!.keep]
         case _ where path == appDeniedOnAccountPath:
             code = 401
@@ -1774,6 +1780,169 @@ private actor SessionWire: LiteAuthenticatedTransport {
         XCTAssertEqual(calls, requests)
     }
 
+    func testOldReadyDraftMustQueryAndThenWaitForTheOriginalAccount() async throws {
+        let wire = try SessionWire(), journal = SessionJournal()
+        let id = await wire.capture(), image = await wire.image()
+        let first = try runtime(wire, journal)
+        await first.identity.signIn()
+        await wire.losePrepareBeforeReady()
+        _ = try await first.service.enqueue(captureID: id, jpeg: image)
+        _ = try await first.service.resume(id) { _ in XCTFail(); return nil }
+        let read = try runtime(wire, journal, time: sessionTime + 8)
+        let ready = try await read.service.resume(id, statusOnly: true) { _ in XCTFail(); return nil }
+        XCTAssertEqual(ready.dispatchAccountSHA256, sessionHash)
+        XCTAssertNil(ready.accountSHA256)
+        let rows = await journal.snapshot()
+        let row = try XCTUnwrap(rows.first { (try? JSONDecoder().decode(LiteServiceRecord.self, from: $0.value)) == ready })
+        var legacy = ready
+        legacy.dispatchAccountSHA256 = nil
+        let bytes = try JSONEncoder().encode(legacy)
+        XCTAssertNil((try JSONSerialization.jsonObject(with: bytes) as? [String: Any])?["dispatchAccountSHA256"])
+        try await journal.replace(row.key, expected: row.value, with: bytes)
+        XCTAssertEqual(LiteNativeSession.SavedRecordAction(displayed: legacy), .status)
+        await read.identity.signOut()
+        let other = try runtime(wire, journal, time: sessionTime + 15)
+        await wire.setLoginAccount(String(repeating: "b", count: 64))
+        await other.identity.signIn()
+        await wire.replyToPhotoStatus(noPhotoJob)
+        let unavailable = try await other.service.resume(id) { _ in XCTFail("Old ready receipt requires a query"); return nil }
+        XCTAssertEqual(unavailable.note, "unavailable")
+        XCTAssertEqual(unavailable.message, LiteRecognitionAccountMismatch.message)
+        XCTAssertTrue(unavailable.requiresManualStatusCheck)
+        XCTAssertEqual(unavailable.requestDigest, ready.requestDigest)
+        XCTAssertEqual(unavailable.operation, ready.operation)
+        XCTAssertNil(unavailable.expectedAccount)
+        await other.identity.signOut()
+        let original = try runtime(wire, journal, time: sessionTime + 25)
+        await wire.setLoginAccount(sessionHash)
+        await wire.useSavedStatusAgain()
+        await original.identity.signIn()
+        let restored = try await original.service.resume(id, statusOnly: true) { _ in XCTFail(); return nil }
+        XCTAssertEqual(restored.next, "run")
+        XCTAssertEqual(restored.dispatchAccountSHA256, sessionHash)
+        XCTAssertNil(restored.accountSHA256)
+        let before = await wire.counts()
+        XCTAssertEqual(before["service/prepare"], 1)
+        XCTAssertNil(before["service/run"])
+        let done = try await original.service.resume(id) { _ in image }
+        XCTAssertEqual(done.note, "confirmed")
+        XCTAssertEqual(done.operation, ready.operation)
+        let after = await wire.counts()
+        XCTAssertEqual(after["service/run"], 1)
+        XCTAssertEqual(after["service/prepare"], 1)
+    }
+
+    func testWrongAccountForegroundDoesNotPollOrChangeCapture() async throws {
+        let path = captureFiles(); defer { try? FileManager.default.removeItem(at: path) }
+        let wire = try SessionWire(), journal = SessionJournal(), files = LiteCaptureDraftStore(directory: path)
+        let draft = try await captureFixture(wire, in: files)
+        let first = try runtime(wire, journal, captures: files)
+        await first.identity.signIn()
+        await wire.loseRun()
+        let original = try await first.recognizeSaved(recordID: draft.id, jpeg: draft.jpeg)
+        XCTAssertEqual(original.note, "unavailable")
+        await first.identity.signOut()
+        await wire.setLoginAccount(String(repeating: "b", count: 64))
+        let other = try runtime(wire, journal, time: sessionTime + 10, captures: files)
+        await other.identity.signIn()
+        let vm = LiteMeasureVM(native: other)
+        let store = LiteStore(fileURL: path.appendingPathComponent("index.json"))
+        await vm.restoreDraft(draft.id, in: store)
+        let before = await wire.counts(), snapshot = await journal.snapshot()
+        for _ in 0..<2 { await vm.resumePendingRecognition() }
+        XCTAssertEqual(vm.note, LiteRecognitionAccountMismatch.message)
+        await vm.recognizeNative(fromButton: true)
+        XCTAssertEqual(vm.note, LiteRecognitionAccountMismatch.message)
+        XCTAssertFalse(vm.busy)
+        XCTAssertEqual(vm.draft, draft)
+        XCTAssertEqual(vm.serviceResult, original)
+        let counts = await wire.counts(), retained = await journal.snapshot()
+        XCTAssertEqual(counts, before)
+        XCTAssertEqual(retained, snapshot)
+        var forged = original
+        forged.dispatchAccountSHA256 = String(repeating: "b", count: 64)
+        XCTAssertThrowsError(try forged.validate())
+        forged.dispatchAccountSHA256 = "invalid"
+        XCTAssertThrowsError(try forged.validate())
+    }
+
+    func testInterruptedPrepareCannotSendPhotoAfterAccountSwitch() async throws {
+        let wire = try SessionWire(), journal = SessionJournal()
+        let id = await wire.capture(), image = await wire.image()
+        let first = try runtime(wire, journal)
+        await first.identity.signIn()
+        await wire.losePrepareBeforeReady()
+        _ = try await first.service.enqueue(captureID: id, jpeg: image)
+        let uncertain = try await first.service.resume(id) { _ in XCTFail("prepare only"); return nil }
+        XCTAssertEqual(uncertain.next, "status")
+        let relaunch = try runtime(wire, journal, time: sessionTime + 6)
+        let ready = try await relaunch.service.resume(id, statusOnly: true) { _ in XCTFail("read only"); return nil }
+        XCTAssertEqual(ready.next, "run")
+        XCTAssertNil(ready.accountSHA256, "Status is not the original prepare receipt")
+        await relaunch.identity.signOut()
+        let other = try runtime(wire, journal, time: sessionTime + 15)
+        let changed = String(repeating: "b", count: 64)
+        await wire.setLoginAccount(changed)
+        await other.identity.signIn()
+        let context = try await other.identity.savedResearchContext()
+        XCTAssertEqual(context.account, changed)
+        let originalBytes = await journal.snapshot(), originalCalls = await wire.counts()
+        do {
+            _ = try await other.service.resume(id) { _ in XCTFail("Another account should not read the JPEG"); return image }
+            XCTFail("The other account must be refused locally")
+        } catch is LiteRecognitionAccountMismatch {}
+        let retainedBytes = await journal.snapshot(), retainedCalls = await wire.counts()
+        XCTAssertEqual(retainedBytes, originalBytes)
+        XCTAssertEqual(retainedCalls, originalCalls)
+        let moved = await wire.counts()
+        XCTAssertNil(moved["service/run"], "The other account must not dispatch the image")
+        let unchanged = try await other.service.stored(id)
+        XCTAssertEqual(unchanged.next, "run")
+        await other.identity.signOut()
+        let original = try runtime(wire, journal, time: sessionTime + 30)
+        await wire.setLoginAccount(sessionHash)
+        await original.identity.signIn()
+        let done = try await original.service.resume(id) { _ in image }
+        XCTAssertEqual(done.note, "confirmed")
+        XCTAssertEqual(done.operation, uncertain.operation)
+        let final = await wire.counts()
+        XCTAssertEqual(final["service/prepare"], 1)
+        XCTAssertEqual(final["service/status"], 1)
+        XCTAssertEqual(final["service/run"], 1)
+    }
+
+    func testInterruptedPrepareCannotQueryWithAnotherAccount() async throws {
+        let wire = try SessionWire(), journal = SessionJournal()
+        let id = await wire.capture(), image = await wire.image()
+        let first = try runtime(wire, journal)
+        await first.identity.signIn()
+        await wire.losePrepareBeforeReady()
+        _ = try await first.service.enqueue(captureID: id, jpeg: image)
+        let uncertain = try await first.service.resume(id) { _ in XCTFail("prepare only"); return nil }
+        XCTAssertEqual(uncertain.next, "status")
+        await first.identity.signOut()
+        let other = try runtime(wire, journal, time: sessionTime + 10)
+        let changed = String(repeating: "b", count: 64)
+        await wire.setLoginAccount(changed)
+        await other.identity.signIn()
+        let context = try await other.identity.savedResearchContext()
+        XCTAssertEqual(context.account, changed)
+        let originalBytes = await journal.snapshot(), originalCalls = await wire.counts()
+        do {
+            _ = try await other.service.resume(id, statusOnly: true) { _ in XCTFail("read only"); return nil }
+            XCTFail("The other account must be refused locally")
+        } catch is LiteRecognitionAccountMismatch {}
+        let retainedBytes = await journal.snapshot(), retainedCalls = await wire.counts()
+        XCTAssertEqual(retainedBytes, originalBytes)
+        XCTAssertEqual(retainedCalls, originalCalls)
+        let blocked = try await other.service.stored(id)
+        XCTAssertEqual(blocked.next, "status")
+        let counts = await wire.counts()
+        XCTAssertNil(counts["service/status"])
+        XCTAssertNil(counts["service/run"])
+    }
+
+
     func testOtherAccountCannotReplayPreparedRecognitionOnSameInstallation() async throws {
         let wire = try SessionWire(), journal = SessionJournal()
         let first = try runtime(wire, journal)
@@ -1789,7 +1958,15 @@ private actor SessionWire: LiteAuthenticatedTransport {
         await second.identity.signIn()
         let account = try await second.identity.savedResearchContext()
         XCTAssertEqual(account.account, String(repeating: "b", count: 64))
-        let blocked = try await second.service.resume(id) { _ in XCTFail("Wrong account read the photo"); return nil }
+        let originalBytes = await journal.snapshot(), originalCalls = await wire.counts()
+        do {
+            _ = try await second.service.resume(id) { _ in XCTFail("Wrong account read the photo"); return nil }
+            XCTFail("The other account must be refused locally")
+        } catch is LiteRecognitionAccountMismatch {}
+        let retainedBytes = await journal.snapshot(), retainedCalls = await wire.counts()
+        XCTAssertEqual(retainedBytes, originalBytes)
+        XCTAssertEqual(retainedCalls, originalCalls)
+        let blocked = try await second.service.stored(id)
         XCTAssertEqual(blocked.accountSHA256, sessionHash)
         let calls = await wire.counts()
         XCTAssertNil(calls["service/status"])
@@ -2482,6 +2659,55 @@ extension LiteNativeSessionTests {
         let done = await wire.counts()
         XCTAssertEqual(done["service/prepare"], 1)
         XCTAssertEqual(done["service/run"], 1)
+    }
+
+    func testUnboundExpiredReceiptRequiresOriginalStatusBeforeNewIntentOrRetry() async throws {
+        for submitted in [false, true] {
+            let wire = try SessionWire(), journal = SessionJournal()
+            await wire.setLoginAccount(String(repeating: "b", count: 64))
+            let other = try runtime(wire, journal)
+            await other.identity.signIn()
+            let url = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "lite_service_resubmit", withExtension: "json"))
+            struct Fixture: Decodable { let cancelled: LiteServiceReply }
+            let cancel = try JSONDecoder().decode(Fixture.self, from: Data(contentsOf: url)).cancelled
+            let id = cancel.operation
+            var row = try await other.service.enqueue(captureID: id, jpeg: await wire.image())
+            let entries = await journal.snapshot()
+            let entry = try XCTUnwrap(entries.first { (try? JSONDecoder().decode(LiteServiceRecord.self, from: $0.value)) == row })
+            row.reply = cancel; row.day = cancel.day; row.requestDigest = cancel.receipt?.request_digest
+            row.resubmitRequested = submitted ? true : nil
+            row.next = submitted ? "resubmit" : "none"
+            row.note = submitted ? "resubmitting" : "reservationExpired"
+            row.revision += 1
+            try row.validate()
+            try await journal.replace(entry.key, expected: entry.value, with: JSONEncoder().encode(row))
+            XCTAssertEqual(LiteNativeSession.SavedRecordAction(displayed: row), .status)
+            if !submitted {
+                let stale = try await other.service.requestResubmission(id)
+                XCTAssertEqual(stale, row)
+            }
+            await wire.replyToPhotoStatus(noPhotoJob)
+            let blocked = try await other.service.resume(id, statusOnly: !submitted) { _ in XCTFail(); return nil }
+            XCTAssertTrue(blocked.requiresManualStatusCheck)
+            XCTAssertEqual(blocked.reply, cancel)
+            XCTAssertNil(blocked.expectedAccount)
+            XCTAssertEqual(blocked.resubmitRequested, row.resubmitRequested)
+            await other.identity.signOut()
+            await wire.setLoginAccount(sessionHash)
+            let owner = try runtime(wire, journal, time: sessionTime + 15)
+            await owner.identity.signIn()
+            let json = String(decoding: try JSONEncoder().encode(cancel), as: UTF8.self)
+            await wire.replyToPhotoStatus(json, code: 200)
+            let back = try await owner.service.resume(id, statusOnly: true) { _ in XCTFail(); return nil }
+            XCTAssertEqual(back.expectedAccount, sessionHash)
+            XCTAssertNil(back.accountSHA256)
+            XCTAssertEqual(back.reply, cancel)
+            XCTAssertEqual(back.canResubmit, !submitted)
+            XCTAssertEqual(back.next, row.next)
+            let counts = await wire.counts()
+            XCTAssertEqual(counts["service/status"], 2)
+            for action in ["service/prepare", "service/resubmit", "service/run"] { XCTAssertNil(counts[action]) }
+        }
     }
 
     func testExpiredReservationWaitsForAnotherTapAfterAccountThrottle() async throws {
@@ -5240,5 +5466,75 @@ extension LiteNativeSessionTests {
             let final = await wire.counts()
             XCTAssertEqual(final, prior)
         }
+    }
+}
+
+extension LiteNativeSessionTests {
+    func testRejectedLoginStopsReplayThenAllowsOriginalAccountOnNextTap() async throws {
+        for restore in [false, true] {
+            let wire = try SessionWire(), apple = SessionApple(), kit = SessionStoreKit(), journal = SessionJournal()
+            let original = try runtime(wire, journal, apple: apple, storeKit: kit)
+            await wire.denyTestAccess("account/confirm", reason: "lite_sign_in_required", status: 401)
+            if restore {
+                await original.prepareForPurchase(.restore)
+                XCTAssertTrue(original.presentationPurchasePreparation(locale:Locale(identifier:"en")).contains("original Apple Account"))
+            } else {
+                let feedback = await original.signInFromSettings(returnToCapture: { XCTFail() })
+                XCTAssertTrue(try XCTUnwrap(feedback).contains("原來的 Apple 帳號"))
+            }
+            let saved = await journal.snapshot()
+            let check = try JSONDecoder().decode(LiteAccountCheckpoint.self, from:XCTUnwrap(saved.values.first))
+            XCTAssertEqual(check.phase,"reauthenticate")
+            XCTAssertNil(check.credential)
+            XCTAssertNil(check.session)
+            let next = try runtime(wire, journal, apple: apple, storeKit: kit)
+            await next.identity.retry()
+            let rejected = await wire.counts()
+            XCTAssertEqual(rejected["account/confirm"],1)
+            XCTAssertEqual(apple.calls,1)
+            await wire.denyTestAccess(nil,reason:"")
+            var returned = false
+            let response = await next.signInFromSettings(returnToCapture:{returned = true})
+            XCTAssertTrue(returned)
+            XCTAssertEqual(response,"已登入個人服務。")
+            let final = await wire.counts()
+            XCTAssertEqual(apple.calls,2)
+            XCTAssertEqual(final["account/challenge"],2)
+            XCTAssertEqual(final["account/confirm"],2)
+            XCTAssertNil(final["service/run"])
+            XCTAssertNil(final["purchase/context"])
+            XCTAssertEqual(kit.buys + kit.restores,0)
+        }
+    }
+}
+
+extension LiteNativeSessionTests {
+    func testKnownReservationReturningUnknownDropsCachedBalance() async throws {
+        let wire = try SessionWire(), journal = SessionJournal()
+        let first = try runtime(wire,journal)
+        await first.identity.signIn()
+        await wire.loseRun()
+        let id = await wire.capture(), jpeg = await wire.image()
+        _ = try await first.service.enqueue(captureID:id,jpeg:jpeg)
+        let waiting = try await first.service.resume(id) { _ in jpeg }
+        XCTAssertNotNil(waiting.requestDigest)
+        let reopened = try runtime(wire,journal,time:sessionTime+10)
+        await reopened.checkExistingRegistration()
+        try await observeCurrentSlotAccount(reopened)
+        let original = try await reopened.measurementBalance(automatic:true)
+        let cache = try await reopened.measurementBalance(automatic:true)
+        XCTAssertFalse(original.reused)
+        XCTAssertTrue(cache.reused)
+        await wire.replyToPhotoStatus(noPhotoJob)
+        let result = try await reopened.service.resume(id,statusOnly:true) { _ in XCTFail(); return nil }
+        XCTAssertEqual(result.requestDigest,waiting.requestDigest)
+        XCTAssertNotEqual(result.next,"prepare")
+        let checked = try await reopened.measurementBalance(automatic:true)
+        XCTAssertFalse(checked.reused)
+        let calls = await wire.counts()
+        XCTAssertEqual(calls["service/balance"],2)
+        XCTAssertEqual(calls["service/run"],1)
+        XCTAssertEqual(calls["service/status"],1)
+        XCTAssertEqual(calls["service/prepare"],1)
     }
 }

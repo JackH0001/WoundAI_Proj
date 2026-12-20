@@ -4,7 +4,7 @@
 "使用有 LiDAR 的後相機，把一處目標放在中央，約 25–40 公分、盡量正對。等對焦框變綠再拍。這次外測請使用紙上圖形或模擬模型。" = "Use a rear camera with LiDAR. Center one target, approximately 25–40 cm away and as straight on as possible. Wait for the focus frame to turn green before taking the photo. For this beta test, use a paper target or a simulated model.";
 "為什麼這筆沒有面積？" = "Why is there no area for this record?";
 "設定 → 精確度與限制" = "Settings → Accuracy and limitations";
-"確認相機有 LiDAR，畫面清楚，圈選貼合目標。若畫面提示深度或品質不足，依當筆提示調整角度或距離。報告會保留沒有可靠面積的那次紀錄。" = "Check that the camera has LiDAR, the image is clear and the outline fits the target. If depth or quality is insufficient, follow the message for that capture to adjust the angle or distance. The report retains records that have no reliable area.";
+"深度不足時，這張照片可能無法估算面積。如果看見「存入照片與圈選（無面積）」，可選擇保留圈選，再按「確認存成無面積紀錄」。若需要面積，請依畫面提示調整角度或距離後重拍。" = "Insufficient depth can prevent an area estimate. If you see “Save photo and outline without area”, choose it and tap “Save without area” to keep your outline. If you need an estimate, follow the prompts to adjust the angle or distance and take a new photo.";
 "怎麼修正已存的圈選？" = "How do I edit a saved outline?";
 "紀錄 → 選取一筆 → 修正圈選並更新紀錄" = "Records → Select a record → Edit outline and update record";
 "開啟原紀錄，改動邊界後完成，核對面積和保存訊息。沒有修改可直接返回。若曾送研究資料，請分別查看本機保存與雲端確認狀態。" = "Open the original record, edit the boundary and finish. Check the area and save message. If you make no changes, return directly. If research data was submitted, check local saving and cloud confirmation separately.";
@@ -13,14 +13,14 @@
 "日期可核對的最近兩次拍攝會各自標出。畫面較窄時上下排列。拍攝角度、距離及光線會影響外觀，缺少的照片會標明。" = "The two latest captures with verifiable dates are labeled separately. On a narrow screen they appear one above the other. Angle, distance and lighting affect appearance. Missing photos are clearly marked.";
 "如何帶一份報告去看診？" = "How do I share a report at an appointment?";
 "紀錄 → 選一處傷口 → 匯出此傷口時間軸 PDF" = "Records → Select a wound → Export this wound timeline as PDF";
-"選擇全部日期或指定期間，決定是否附上照片與圈選，再按「產生並分享 PDF」。先預覽日期、面積來源及收件對象。本機匯出不需重新辨識。" = "Choose all dates or a date range, decide whether to include photos and outlines, then select “Create and share PDF”. Preview the dates, area sources and recipient before sharing. Local export does not require another recognition.";
+"選擇日期。預設開啟「附上照片與圈選」，可自行關閉。按分享前，核對按鈕上的筆數和是否含照片。若有照片無法讀取，可取消或繼續分享。請確認收件人再送出。匯出不扣辨識次數。" = "Choose the dates. “Include photos and outlines” is on by default. You can turn it off. Check the record count and photo setting on the share button. If any photos are unavailable, cancel or continue sharing. Confirm the recipient before sending. Export uses no recognition credits.";
 "結束追蹤後還能看舊紀錄嗎？" = "Can I view old records after ending tracking?";
 "紀錄 → 管理追蹤" = "Records → Manage tracking";
 "免費可同時追蹤 1 處，Plus 每帳戶最多 5 處。在另一台裝置調整後，可重新核對名額。結束追蹤可空出名額，原時間軸及 PDF 仍可查看。" = "Free accounts can track 1 wound at a time; Plus allows up to 5 per account. After changes on another device, verify the available slots again. Ending tracking frees a slot. The original timeline and PDF remain available.";
 "使用本機免費名額可追蹤 1 處。結束追蹤可空出名額，原時間軸及 PDF 仍可查看。" = "The local free allowance supports tracking 1 wound. Ending tracking frees a slot. The original timeline and PDF remain available.";
 "如何參加研究、停止上傳或撤回？" = "How do I join research, stop uploads or withdraw?";
 "設定 → 管理研究與撤回" = "Settings → Manage research and withdrawal";
-"想參加時，在「管理研究與撤回」開啟研究上傳，閱讀說明後選擇是否同意。關閉開關可停止未來上傳。若要撤回已送資料，請到「資料與撤回」確認並查看進度。手機上的紀錄仍保留。" = "To participate, turn on uploads in Manage research and withdrawal, read the information and choose whether to agree. Turning it off stops future submissions. To withdraw data already sent, open Data and withdrawal, confirm your request and check its progress. Records on your phone are retained.";
+"若此版本開放研究上傳，可在「管理研究與撤回」閱讀說明後選擇是否同意。關閉上傳只會停止之後的傳送。若要撤回已送資料，請到「資料與撤回」確認並查看進度。手機上的紀錄仍保留。" = "If this version offers research uploads, read the information in Manage research and withdrawal and decide whether to participate. Turning off uploads stops future submissions. To withdraw data already sent, open Data and withdrawal, confirm your request and check progress. Records on your phone are retained.";
 "如何核對今天剩餘的辨識次數？" = "How do I check today’s remaining recognitions?";
 "設定 → 查看個人帳號今日額度" = "Settings → View today's personal account quota";
 "登入後查看服務回覆的餘額。每日成功辨識免費 2 次、Plus 共 10 次，由同帳戶所有傷口合計。在手機上保存或匯出 PDF 不會扣次。" = "After signing in, check the balance returned by the service. Free accounts have 2 successful recognitions per day; Plus has a total of 10, shared across all wounds in the account. Saving on your phone or exporting a PDF uses no recognitions.";

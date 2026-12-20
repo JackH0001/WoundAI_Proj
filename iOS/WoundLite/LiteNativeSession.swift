@@ -64,25 +64,6 @@ private struct LiteSandboxScopeTransport: LiteAccountBoundServiceTransport {
     let ordinary: Bool
     var balanceBinding: LiteBalanceRead?
 
-    // Only the service's exact "not submitted" reply is read-only for display.
-    // A routing 404, ambiguous payload or any known receipt must invalidate it.
-    static func unsubmitted(_ data: Data, _ response: HTTPURLResponse) -> Bool {
-        guard response.statusCode == 404, response.mimeType == "application/json",
-              data.count <= 512, let text = String(data: data, encoding: .utf8) else { return false }
-        let scanner = Scanner(string: text)
-        scanner.caseSensitive = true
-        scanner.charactersToBeSkipped = CharacterSet(charactersIn: " \t\r\n")
-        var fields = ["\"error\"": "\"lite_operation_unknown\"", "\"keep_local\"": "true", "\"retry_action\"": "\"prepare\""]
-        guard scanner.scanString("{") != nil else { return false }
-        while !fields.isEmpty {
-            guard let key = fields.keys.first(where: { scanner.scanString($0) != nil }),
-                  scanner.scanString(":") != nil, let literal = fields.removeValue(forKey: key),
-                  scanner.scanString(literal) != nil, scanner.scanString(fields.isEmpty ? "}" : ",") != nil
-            else { return false }
-        }
-        return scanner.isAtEnd
-    }
-
     func installation() async throws -> String {
         // Reading the already registered installation never enrolls or renews.
         // Admission is checked around HTTP, not repeatedly for local identity reads.
@@ -92,19 +73,28 @@ private struct LiteSandboxScopeTransport: LiteAccountBoundServiceTransport {
         let (data, http, _) = try await sendScoped(request, installation: owner, expectedAccount: nil)
         return (data, http)
     }
+    @MainActor func localRecognitionAccount(installation owner: String) async throws -> String {
+        guard ordinary, let identity = access.identity else { throw LiteAccountFailure.unavailable }
+        let context = try await identity.localServiceContext()
+        guard context.installation == owner, context.origin == origin.absoluteString,
+              LiteServiceBytes.hex(context.account) else { throw LiteServiceFailure.conflict }
+        return context.account
+    }
     func verifyRecognitionAccount(_ expected: String, installation owner: String) async throws {
         guard ordinary, let permit = try await access.authorize(owner: owner, ordinary: true, reportBudget: true),
               permit.session.account_sha256 == expected else { throw LiteServiceFailure.conflict }
     }
-    func sendRecognition(_ request: URLRequest, installation owner: String, expectedAccount: String?) async throws
+    func sendRecognition(_ request: URLRequest, installation owner: String, expectedAccount: String?,
+                         mayBeUnsubmitted: Bool) async throws
         -> (data: Data, http: HTTPURLResponse, accountSHA256: String) {
         guard ordinary else { throw LiteServiceFailure.conflict }
-        let (data, http, permit) = try await sendScoped(request, installation: owner, expectedAccount: expectedAccount, recognition: true)
+        let (data, http, permit) = try await sendScoped(request, installation: owner, expectedAccount: expectedAccount,
+                                                        recognition: true, mayBeUnsubmitted: mayBeUnsubmitted)
         guard let permit else { throw LiteServiceFailure.conflict }
         return (data, http, permit.session.account_sha256)
     }
     @MainActor private func sendScoped(_ request: URLRequest, installation owner: String, expectedAccount: String?,
-                                       recognition: Bool = false) async throws
+                                       recognition: Bool = false, mayBeUnsubmitted: Bool = false) async throws
         -> (Data, HTTPURLResponse, LiteSandboxPermit?) {
         guard let url = request.url, request.httpMethod == "POST", paths.contains(url.path),
               url == origin.appendingPathComponent(String(url.path.dropFirst())),
@@ -112,7 +102,8 @@ private struct LiteSandboxScopeTransport: LiteAccountBoundServiceTransport {
         // Includes saved-photo recognition, status recovery and purchase confirmation.
         // A lost reply can still have changed the server. Fence both sides of the await.
         let mayChange = ordinary && balanceBinding == nil
-        let probing = mayChange && expectedAccount == nil && url.path == "/api/v1/lite/service/status"
+        let probing = mayChange && mayBeUnsubmitted && url.path == "/api/v1/lite/service/status"
+            && (expectedAccount == nil || expectedAccount == access.lastBalance?.context.account)
             && access.changingBalance == 0 && access.lastBalance?.value != nil
         var unchanged = false
         if mayChange {
@@ -149,7 +140,7 @@ private struct LiteSandboxScopeTransport: LiteAccountBoundServiceTransport {
         if ordinary {
             guard let permit, await access.matches(permit, owner: owner) else { throw LiteAccountFailure.conflict }
         }
-        unchanged = probing && !Task.isCancelled && Self.unsubmitted(reply.0, reply.1)
+        unchanged = probing && !Task.isCancelled && LiteServiceBytes.unsubmitted(reply.0, reply.1)
         balanceBinding?.permit = permit
         return (reply.0, reply.1, permit)
     }
@@ -779,9 +770,9 @@ struct LiteSandboxSignedTransport: LiteAuthenticatedTransport {
 
         init?(displayed: LiteServiceRecord?) {
             guard let displayed else { self = .first; return }
+            if displayed.needsStatusCheck { self = .status; return }
             guard !displayed.canResubmit else { return nil }
             switch displayed.next {
-            case "status": self = .status
             case "prepare", "run", "recover", "resubmit": self = .send
             default: return nil
             }
@@ -904,6 +895,74 @@ struct LiteNativeSessionView: View {
 
 /// Existing saved records provide durable RGB-D before the first service request.
 /// Opening this view only reads the local journal; transmission needs a button.
+/// Owner QA only. No automatic lookup on navigation, foreground, or sign-in.
+struct LiteOwnerReceiptCheck: View {
+    let record: LiteServiceRecord
+    let service: LiteServiceClient
+    @ObservedObject var identity: LiteAccountIdentityStore
+    @Environment(\.locale) private var locale
+    @State private var request: Task<Void,Never>?
+    @State private var response: String?
+    private var copy: LiteCaptureCopy { LiteCaptureCopy(locale:locale) }
+
+    var body: some View {
+        if LiteNativeBuild.showsOwnerReview && record.note == "confirmed" &&
+            record.next == "none" && record.expectedAccount != nil && record.reply?.state == "completed" {
+            VStack(alignment:.leading,spacing:6) {
+                Button {
+                    guard request == nil else { return }
+                    response = nil
+                    let start = identity.generation
+                    request = Task { @MainActor in
+                        defer { if !Task.isCancelled { request = nil } }
+                        let message: String
+                        do {
+                            switch await identity.readRecognitionAccess() {
+                            case .available: break
+                            case .signedOut: throw LiteReceiptCheckFailure.signIn
+                            case .checking, .unavailable: throw LiteReceiptCheckFailure.unavailable
+                            }
+                            guard start == identity.generation, !Task.isCancelled else { return }
+                            try await service.compareStoredReceipt(record)
+                            message = "雲端收據和辨識結果與手機一致。"
+                        } catch LiteReceiptCheckFailure.expired {
+                            message = "雲端結果已過期。手機上的圈選仍保留。"
+                        } catch is LiteRecognitionAccountMismatch {
+                            message = "請用原本的個人服務帳號登入後再核對。"
+                        } catch LiteReceiptCheckFailure.signIn {
+                            message = "請用原本的個人服務帳號登入後再核對。"
+                        } catch LiteReceiptCheckFailure.mismatch {
+                            message = "雲端結果與手機紀錄不一致，已保留手機原紀錄。"
+                        } catch {
+                            message = "暫時無法核對雲端結果，已保留手機原紀錄。"
+                        }
+                        if !Task.isCancelled && start == identity.generation { response = message }
+                    }
+                } label: {
+                    HStack {
+                        if request != nil { ProgressView() }
+                        Text(copy.text(request == nil ? "核對雲端收據（不傳照片）" : "正在核對雲端收據…"))
+                    }
+                }
+                .disabled(request != nil)
+                .accessibilityIdentifier("lite.owner.compareReceipt")
+                if let response {
+                    Text(copy.text(response)).font(.footnote).accessibilityIdentifier("lite.owner.receiptResult")
+                }
+            }
+            .onChange(of: identity.generation) { _, _ in reset() }
+            .onChange(of: record) { _, _ in reset() }
+            .onDisappear { reset() }
+        }
+    }
+    private func reset() {
+        request?.cancel()
+        request = nil
+        response = nil
+    }
+}
+
+
 struct LiteSavedServiceView: View {
     let recordID: String
     @ObservedObject var records: LiteStore
@@ -934,6 +993,11 @@ struct LiteSavedServiceView: View {
                     LiteServiceStatusView(record: result, client: session.service,
                         loadJPEG: { _ in await MainActor.run { jpeg } }, onRecord: { self.result = $0 })
                         .disabled(session.registration != .confirmed)
+                    if LiteNativeBuild.showsOwnerReview, reviewed, !records.needsReload, record != nil,
+                       result.captureID == (try? LiteNativeSession.captureID(recordID: recordID)) {
+                        LiteOwnerReceiptCheck(record: result, service: session.service, identity: session.identity)
+                            .id(result.operation).disabled(busy || session.registration != .confirmed)
+                    }
                     if let answer = result.reply?.result {
                         LiteSavedServicePreview(journal: result, answer: answer, images: records.images,
                                                 name: record?.imageName)
@@ -949,6 +1013,8 @@ struct LiteSavedServiceView: View {
                             do {
                                 result = try await session.performSavedRecordAction(recordID: recordID, displayed: displayed, jpeg: jpeg)
                                 failureMessage = nil
+                            } catch is LiteRecognitionAccountMismatch {
+                                failureMessage = LiteRecognitionAccountMismatch.message
                             } catch { failureMessage = "無法核對這筆服務紀錄。請先重讀本機服務紀錄。" }
                         }
                     }.buttonStyle(.borderedProminent)

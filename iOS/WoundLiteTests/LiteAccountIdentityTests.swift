@@ -381,7 +381,8 @@ private actor IdentityJournal:LiteServiceJournal {
             return view.subviews.lazy.compactMap { findButton(in: $0) }.first
         }
         host.view.layoutIfNeeded()
-        for _ in 0..<100 where findButton(in: host.view) == nil {
+        // The initial deletion-state check temporarily disables the visible button.
+        for _ in 0..<100 where findButton(in: host.view)?.isEnabled != true {
             try await Task.sleep(for: .milliseconds(20))
         }
         let button = try XCTUnwrap(findButton(in: host.view))
@@ -743,11 +744,13 @@ private actor IdentityJournal:LiteServiceJournal {
 
 private actor IdentityWire:LiteAuthenticatedTransport {
     var payload=Data(),status=200,alternate:URL?,sent=[URLRequest]()
+    var mime: String?
+    func setMime(_ value: String?) { mime = value }
     func installation()->String{"synthetic-device"}
     func plan(_ d:Data,code:Int=200,url:URL?=nil){payload=d;status=code;alternate=url}
     func requests()->[URLRequest]{sent}
     func send(_ request:URLRequest,installation:String)async throws->(Data,HTTPURLResponse){
-        sent.append(request);return(payload,HTTPURLResponse(url:alternate ?? request.url!,statusCode:status,httpVersion:nil,headerFields:[:])!)
+        sent.append(request);return(payload,HTTPURLResponse(url:alternate ?? request.url!,statusCode:status,httpVersion:nil,headerFields:mime.map { ["Content-Type":$0] })!)
     }
 }
 @MainActor final class LiteAccountHTTPTests:XCTestCase {
@@ -851,5 +854,31 @@ private actor IdentityWire:LiteAuthenticatedTransport {
         do{_=try await http.confirm(c,credential:credential);XCTFail()}catch{XCTAssertEqual(error as? LiteAccountFailure,.grantRecoveryRequired)}
         await w.plan(body,code:409,url:URL(string:"https://other.invalid"))
         do{_=try await http.confirm(c,credential:credential);XCTFail()}catch{XCTAssertEqual(error as? LiteAccountFailure,.unavailable)}
+    }
+}
+
+extension LiteAccountHTTPTests {
+    func testNewSignInRequiresTheExactRejectedConfirmation() async throws {
+        let wire = IdentityWire(), service = IdentityService(), apple = IdentityProvider()
+        service.requireCode = true
+        let challenge = try await service.challenge(operation: String(repeating:"1", count:32))
+        let credential = try await apple.signIn(challenge)
+        let client = try LiteAccountHTTPService(origin:service.origin, transport:wire)
+        let denied = #"{"error":"lite_sign_in_required","keep_local":true}"#
+        for (body, code, mime, url) in [
+            (denied, 401, "text/plain", nil as URL?),
+            (denied, 503, "application/json", nil),
+            (denied, 401, "application/json", URL(string:"https://other.invalid")),
+            (#"{"error":"lite_sign_in_required","keep_local":false}"#, 401, "application/json", nil),
+            (#"{"error":"lite_sign_in_required","keep_local":1}"#, 401, "application/json", nil),
+            (#"{"error":"lite_sign_in_required","keep_local":true,"keep_local":true}"#, 401, "application/json", nil),
+            (#"{"error":"lite_sign_in_required","keep_local":true,"detail":0}"#, 401, "application/json", nil),
+            (denied+"extra", 401, "application/json", nil)
+        ] {
+            await wire.setMime(mime)
+            await wire.plan(Data(body.utf8),code:code,url:url)
+            do { _ = try await client.confirm(challenge, credential:credential); XCTFail() }
+            catch { XCTAssertEqual(error as? LiteAccountFailure, .unavailable) }
+        }
     }
 }

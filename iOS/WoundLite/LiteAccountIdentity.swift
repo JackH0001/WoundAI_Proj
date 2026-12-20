@@ -1,7 +1,7 @@
 import Foundation
 import AuthenticationServices
 
-enum LiteAccountFailure: Error, Equatable { case invalid, unavailable, cancelled, conflict, grantRecoveryRequired, ownerReviewRequired }
+enum LiteAccountFailure: Error, Equatable { case invalid, unavailable, cancelled, conflict, grantRecoveryRequired, ownerReviewRequired, freshSignInRequired }
 
 /// One admission response can apply before Apple sign-in or to a saved confirmation.
 struct LiteSignInBudgetNotice {
@@ -211,6 +211,9 @@ enum LiteTestAccessDenial: String, Error, Codable, Sendable {
             struct Recovery:Decodable {let error:String,keep_local:Bool,explicit_sign_in_required:Bool,retry_saved_code:Bool}
             if let r=try? JSONDecoder().decode(Recovery.self,from:data),r.error=="lite_apple_grant_recovery_required",
                r.keep_local,r.explicit_sign_in_required,!r.retry_saved_code {throw LiteAccountFailure.grantRecoveryRequired}
+        }
+        if kind == "confirm", LiteServiceBytes.signInRequired(data, response) {
+            throw LiteAccountFailure.freshSignInRequired
         }
         if kind=="renew",response.statusCode==401 {
             struct Expired:Decodable {let error:String,keep_local:Bool}
@@ -633,6 +636,15 @@ struct LiteOwnerReviewReference: Encodable, Equatable {
             guard generation == started, try await !hasDeletionIntent(owner),
                   generation == started else { throw LiteAccountFailure.conflict }
             try await requireFreshSignIn(owner, old, record, denial: denial)
+            return
+        }
+        catch LiteAccountFailure.freshSignInRequired {
+            // The service definitively rejected this confirmation. A retry must
+            // not reuse the same code, including after restarting the App.
+            guard generation == started, try await !hasDeletionIntent(owner),
+                  generation == started else { throw LiteAccountFailure.conflict }
+            try await requireFreshSignIn(owner, old, record)
+            message = "請重新登入。若曾在這部裝置使用個人服務，請選原來的 Apple 帳號。"
             return
         }
         catch LiteAccountFailure.ownerReviewRequired {

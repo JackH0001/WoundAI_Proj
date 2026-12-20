@@ -141,6 +141,32 @@ final class LiteReconsentTests: XCTestCase {
         let absent = await missing.reconsentCompletedWithdrawal(server: server) { sent += 1; return self.receipt($0.request) }
         XCTAssertFalse(absent); XCTAssertEqual(sent, 0)
     }
+    func testSameScreenWithdrawalClearsRejoinMessageBeforeWaitingForReceipt() async throws {
+        _ = try complete()
+        var sent = 0
+        weak var visible: LiteWithdrawalModel?
+        let model = LiteWithdrawalModel(journal: journal, accountPaused: { _ in false },
+            stopUploads: {}, owner: { _ in self.owner },
+            send: { _, _ in XCTFail("Wrong scope"); return .pending },
+            sendScoped: { _, _, epoch in
+                sent += 1
+                let current = try XCTUnwrap(visible)
+                XCTAssertTrue(current.busy)
+                XCTAssertTrue(current.blocksUploads)
+                XCTAssertEqual(epoch, current.record?.researchEpoch)
+                XCTAssertNil(current.message, "Do not show a previous rejoin while withdrawing")
+                return .liveMediaRemoved
+            })
+        visible = model
+        let ok = await model.reconsentCompletedWithdrawal(server: server) { self.receipt($0.request) }
+        XCTAssertTrue(ok)
+        let oldMessage = try XCTUnwrap(model.message)
+        await model.request(server: server)
+        XCTAssertEqual(sent, 1)
+        XCTAssertTrue(model.finished)
+        XCTAssertNotEqual(try XCTUnwrap(model.message), oldMessage)
+        XCTAssertEqual(try journal.load()?.phase, .liveMediaRemoved)
+    }
     func testNewWithdrawalTargetsNewEpochAndKeepsRenewalAudit() async throws {
         _ = try complete()
         let ok = await model().reconsentCompletedWithdrawal(server: server) { self.receipt($0.request) }

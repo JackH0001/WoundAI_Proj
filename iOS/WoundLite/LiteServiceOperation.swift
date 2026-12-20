@@ -24,10 +24,17 @@ struct LiteRecognitionAdmissionWait: Error {
     let seconds: Int
 }
 
+struct LiteRecognitionAccountMismatch: Error {
+    static let message = "請切回原本的個人服務帳號，再繼續這張照片。"
+}
+
 /// Account-aware transports return the subject that authorized this exact response.
 protocol LiteAccountBoundServiceTransport: LiteAuthenticatedTransport {
+    /// Local dispatch restriction only. Remote admission still runs at send time.
+    func localRecognitionAccount(installation: String) async throws -> String
     func verifyRecognitionAccount(_ expected: String, installation: String) async throws
-    func sendRecognition(_ request: URLRequest, installation: String, expectedAccount: String?) async throws
+    func sendRecognition(_ request: URLRequest, installation: String, expectedAccount: String?,
+                         mayBeUnsubmitted: Bool) async throws
         -> (data: Data, http: HTTPURLResponse, accountSHA256: String)
 }
 
@@ -36,13 +43,39 @@ enum LiteServiceBytes {
     static func hex(_ text: String, _ count: Int = 64) -> Bool {
         LiteAttestClient.matches(text, "[0-9a-f]{\(count)}")
     }
-    /// These two service replies each specify a single literal string. Reject duplicate or extra fields.
-    static func isSingleFieldJSON(_ text: String, key: String, value: String) -> Bool {
+    /// Match only known literal fields, in any order. Reject duplicates, coercion and trailing data.
+    private static func exactObject(_ text: String, _ fields: [String:String]) -> Bool {
         let scanner = Scanner(string: text)
         scanner.caseSensitive = true
         scanner.charactersToBeSkipped = CharacterSet(charactersIn: " \t\r\n")
-        let tokens = ["{", "\"\(key)\"", ":", "\"\(value)\"", "}"]
-        return tokens.allSatisfy { scanner.scanString($0) != nil } && scanner.isAtEnd
+        var remaining = fields
+        guard scanner.scanString("{") != nil else { return false }
+        while !remaining.isEmpty {
+            guard let key = remaining.keys.first(where: { scanner.scanString("\"\($0)\"") != nil }),
+                  scanner.scanString(":") != nil, let value = remaining.removeValue(forKey:key),
+                  scanner.scanString(value) != nil, scanner.scanString(remaining.isEmpty ? "}" : ",") != nil
+            else { return false }
+        }
+        return scanner.isAtEnd
+    }
+    static func isSingleFieldJSON(_ text: String, key: String, value: String) -> Bool {
+        exactObject(text, [key:"\"\(value)\""])
+    }
+    static func expiredOperation(_ data: Data, _ response: HTTPURLResponse) -> Bool {
+        guard response.statusCode == 410, response.mimeType == "application/json",
+              data.count <= 512, let text = String(data:data,encoding:.utf8) else { return false }
+        return exactObject(text, ["error":"\"lite_operation_expired\"", "keep_local":"true", "retry_action":"\"none\""])
+    }
+    static func signInRequired(_ data: Data, _ response: HTTPURLResponse) -> Bool {
+        guard response.statusCode == 401, response.mimeType == "application/json",
+              data.count <= 512, let text = String(data:data,encoding:.utf8) else { return false }
+        return exactObject(text, ["error":"\"lite_sign_in_required\"", "keep_local":"true"])
+    }
+    /// Quota refresh and recognition must agree on what proves a missing operation.
+    static func unsubmitted(_ data: Data, _ response: HTTPURLResponse) -> Bool {
+        guard response.statusCode == 404, response.mimeType == "application/json",
+              data.count <= 512, let text = String(data:data,encoding:.utf8) else { return false }
+        return exactObject(text, ["error":"\"lite_operation_unknown\"", "keep_local":"true", "retry_action":"\"prepare\""])
     }
     static func imageSize(_ jpeg: Data) throws -> (Int, Int) {
         guard (1...8*1024*1024).contains(jpeg.count),
@@ -196,7 +229,11 @@ struct LiteServiceRecord: Codable, Equatable, Sendable {
     // Optional detail on the existing "unavailable" state keeps old and new journals readable.
     var lastRequestFailedAppVerification: Bool?
     var accessDenial: LiteTestAccessDenial?
-    var requiresManualStatusCheck: Bool { lastRequestFailedAppVerification == true || accessDenial != nil }
+    var originalAccountUnconfirmed: Bool?
+    var unverifiedStatusReply: Bool?
+    var requiresManualStatusCheck: Bool {
+        lastRequestFailedAppVerification == true || accessDenial != nil || originalAccountUnconfirmed == true || unverifiedStatusReply == true
+    }
     var attemptLimitReached: Bool?
     enum SuccessQuotaState: String, Codable { case pending, used }
     var successQuotaState: SuccessQuotaState?
@@ -211,6 +248,20 @@ struct LiteServiceRecord: Codable, Equatable, Sendable {
     var requestDigest: String?
     /// Learned only from an admitted prepare response. Existing journals decode as nil.
     var accountSHA256: String?
+    /// Local account restriction, saved before prepare can leave the phone.
+    /// It cannot establish ownership or replace a verified prepare receipt.
+    var dispatchAccountSHA256: String?
+    var expectedAccount: String? { accountSHA256 ?? dispatchAccountSHA256 }
+    var needsLegacyAccountCheck: Bool {
+        expectedAccount == nil && (next == "run" || next == "resubmit" || canResubmit)
+    }
+    /// A successor already exists when its authorization arrives, even if
+    /// the prepare reply is lost and it does not have a quota receipt yet.
+    var mayBeUnsubmitted: Bool {
+        operation == captureID && (recoveryHistory ?? []).isEmpty && day == nil
+            && requestDigest == nil && reply == nil && accountSHA256 == nil
+    }
+    var needsStatusCheck: Bool { next == "status" || needsLegacyAccountCheck }
     var reply: LiteServiceReply?
     var recoveryHistory: [LiteServiceRecoveryCheckpoint]? = nil
     var resubmitRequested: Bool? = nil
@@ -225,6 +276,12 @@ struct LiteServiceRecord: Codable, Equatable, Sendable {
               ["local","checking","ready","pending","confirmed","quota","capacity","unavailable","review","expired","rejected","missingImage","recovering","reservationExpired","cancelled","resubmitting","resultTooComplex"].contains(note),
               retryAt.isFinite, retryAt >= 0, day == nil || day! >= 0,
               requestDigest == nil || LiteServiceBytes.hex(requestDigest!) else { throw LiteServiceFailure.invalidState }
+        if let dispatchAccountSHA256 {
+            guard LiteServiceBytes.hex(dispatchAccountSHA256),
+                  accountSHA256 == nil || accountSHA256 == dispatchAccountSHA256 else {
+                throw LiteServiceFailure.invalidState
+            }
+        }
         let history=recoveryHistory ?? []
         if accountSHA256 != nil, reply?.receipt == nil, !history.contains(where: { $0.priorReply?.receipt != nil }) {
             throw LiteServiceFailure.invalidState
@@ -266,6 +323,11 @@ struct LiteServiceRecord: Codable, Equatable, Sendable {
         if accessDenial != nil {
             guard lastRequestFailedAppVerification != true, serviceBudget != true else { throw LiteServiceFailure.invalidState }
         }
+        if originalAccountUnconfirmed == true {
+            guard expectedAccount == nil, requestDigest != nil, accessDenial == nil, lastRequestFailedAppVerification != true else {
+                throw LiteServiceFailure.invalidState
+            }
+        }
         if requiresManualStatusCheck {
             guard note == "unavailable", next == "status", lastRequestWasOffline != true else { throw LiteServiceFailure.invalidState }
         }
@@ -278,6 +340,12 @@ struct LiteServiceRecord: Codable, Equatable, Sendable {
     // A status-only check can stop at any of these steps. Do not imply the
     // client is sending a photo while it is waiting for an explicit tap.
     var continuationPrompt: String? {
+        if originalAccountUnconfirmed == true { return LiteRecognitionAccountMismatch.message }
+        if unverifiedStatusReply == true { return "請點「查詢這次辨識結果」查看進度。查詢不會重送照片。" }
+        if needsLegacyAccountCheck {
+            if canResubmit { return "預留已逾時。請先查詢這次辨識結果，確認後才可重新送出。" }
+            return "請點「查詢這次辨識結果」查看進度。查詢不會重送照片。"
+        }
         switch (note, next) {
         case ("local", "prepare"), ("ready", "prepare"), ("ready", "run"), ("recovering", "prepare"):
             return "原照片已保留。要繼續，請點「送出原照片繼續辨識」。"
@@ -391,7 +459,74 @@ struct LiteSignedServiceTransport: LiteAuthenticatedTransport {
     }
 }
 
+enum LiteReceiptCheckFailure: Error { case expired, signIn, unavailable, mismatch }
+
 actor LiteServiceClient {
+    /// One explicit lookup of an already completed job. Never opens a photo,
+    /// rewrites local evidence, adopts a changed result or dispatches another action.
+    func compareStoredReceipt(_ displayed: LiteServiceRecord) async throws {
+        guard !busy else { throw LiteServiceFailure.busy }
+        busy = true
+        defer { busy = false }
+        try Task.checkCancellation()
+        guard LiteServiceBytes.hex(displayed.captureID, 32) else { throw LiteServiceFailure.invalidState }
+        let (original, record) = try await read(displayed.captureID)
+        guard record == displayed, record.note == "confirmed", record.next == "none",
+              let expected = record.reply, expected.state == "completed", expected.receipt != nil,
+              let account = record.expectedAccount,
+              let signed = transport as? any LiteAccountBoundServiceTransport else {
+            throw LiteServiceFailure.conflict
+        }
+        func unchanged() async throws {
+            guard try await signed.installation() == record.installation,
+                  try await signed.localRecognitionAccount(installation: record.installation) == account else {
+                throw LiteRecognitionAccountMismatch()
+            }
+            guard try await journal.load(record.captureID) == original else { throw LiteServiceFailure.conflict }
+            try Task.checkCancellation()
+        }
+        var request = URLRequest(url: origin.appendingPathComponent("api/v1/lite/service/status"))
+        request.httpMethod = "POST"
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONSerialization.data(withJSONObject:
+            ["anon_id":record.installation, "operation":record.operation], options:.sortedKeys)
+        try await unchanged()
+        let reply = try await signed.sendRecognition(request, installation: record.installation,
+            expectedAccount: account, mayBeUnsubmitted: false)
+        try await unchanged()
+        guard reply.accountSHA256 == account, reply.http.url == request.url else { throw LiteServiceFailure.conflict }
+        if LiteServiceBytes.expiredOperation(reply.data, reply.http) { throw LiteReceiptCheckFailure.expired }
+        if LiteServiceBytes.signInRequired(reply.data, reply.http) { throw LiteReceiptCheckFailure.signIn }
+        guard reply.http.statusCode == 200, reply.data.count <= 32_768, reply.http.mimeType == "application/json",
+              Self.uniqueReceiptFields(reply.data) else { throw LiteReceiptCheckFailure.unavailable }
+        let remote = try JSONDecoder().decode(LiteServiceReply.self, from: reply.data)
+        guard remote.state == "completed" else { throw LiteReceiptCheckFailure.unavailable }
+        guard remote == expected else { throw LiteReceiptCheckFailure.mismatch }
+        try remote.validate(for: record)
+        try Task.checkCancellation()
+    }
+
+    // Foundation can collapse duplicate keys. Compare field counts before and
+    // after parsing so even escaped duplicates cannot pass an exact comparison.
+    private static func uniqueReceiptFields(_ data: Data) -> Bool {
+        guard String(data: data, encoding: .utf8) != nil,
+              let decoded = try? JSONSerialization.jsonObject(with: data) as? [String:Any],
+              let normalized = try? JSONSerialization.data(withJSONObject: decoded) else { return false }
+        func fields(_ bytes: Data) -> Int {
+            var quoted = false, escaped = false, count = 0
+            for b in bytes {
+                if escaped { escaped = false }
+                else if b == 92 && quoted { escaped = true }
+                else if b == 34 { quoted.toggle() }
+                else if b == 58 && !quoted { count += 1 }
+            }
+            return count
+        }
+        return fields(data) == fields(normalized)
+    }
+
+
     let origin: URL
     private let transport: any LiteAuthenticatedTransport
     private let journal: any LiteServiceJournal
@@ -443,6 +578,8 @@ actor LiteServiceClient {
         guard !busy else { throw LiteServiceFailure.busy }; busy=true; defer { busy=false }
         var (previous,r)=try await read(id)
         guard r.canResubmit, try await transport.installation() == r.installation else { throw LiteServiceFailure.invalidState }
+        // A stale resubmit button cannot create intent for an unbound legacy receipt.
+        if r.needsLegacyAccountCheck, transport is any LiteAccountBoundServiceTransport { return r }
         let current = now().timeIntervalSince1970
         if r.retryAt > current {
             if r.retryAt > current + r.maximumRetryDelay {
@@ -451,9 +588,12 @@ actor LiteServiceClient {
             }
             return r
         }
-        if let expected = r.accountSHA256 {
+        if let expected = r.expectedAccount {
             guard let verified = transport as? any LiteAccountBoundServiceTransport else { throw LiteServiceFailure.conflict }
             do {
+                guard try await verified.localRecognitionAccount(installation: r.installation) == expected else {
+                    throw LiteRecognitionAccountMismatch()
+                }
                 try await verified.verifyRecognitionAccount(expected, installation: r.installation)
             } catch let wait as LiteServiceBudgetWait {
                 // Keep the cancelled receipt. A later explicit tap must authorize resubmission.
@@ -498,16 +638,39 @@ actor LiteServiceClient {
         var (previous,r)=try await read(id)
         if let expectedOperation, r.operation != expectedOperation { throw LiteServiceFailure.conflict }
         guard try await transport.installation() == r.installation else { throw LiteAttestFailure.identityMismatch }
-        guard !statusOnly || r.next == "status" else { return r }
+        let checkLegacy = r.needsLegacyAccountCheck && transport is any LiteAccountBoundServiceTransport
+        guard !statusOnly || r.next == "status" || checkLegacy else { return r }
         let latestDeadline = now().timeIntervalSince1970 + r.maximumRetryDelay
         if r.retryAt > latestDeadline {
             r.retryAt = latestDeadline
             try await save(&r, previous: &previous)
         }
-        guard r.next != "none", r.retryAt <= now().timeIntervalSince1970 else { return r }
+        guard r.next != "none" || (statusOnly && checkLegacy), r.retryAt <= now().timeIntervalSince1970 else { return r }
+        // Recheck old ready/expired receipts without creating intent or sending a JPEG.
+        if checkLegacy { r.next = "status" }
         // One explicit resume has a bounded prepare/run or status/prepare/run chain.
-        for _ in 0..<(statusOnly ? 1 : 3) {
+        for _ in 0..<((statusOnly || checkLegacy) ? 1 : 3) {
             let action=r.next
+            var requestAccount = r.expectedAccount
+            if let verified = transport as? any LiteAccountBoundServiceTransport {
+                let local: String
+                do {
+                    local = try await verified.localRecognitionAccount(installation: r.installation)
+                } catch {
+                    // Preserve a pre-login draft's status-only recovery path. Never
+                    // dispatch or read its JPEG without a local session.
+                    guard r.next == "prepare", r.expectedAccount == nil else { throw error }
+                    r.next = "status"; r.note = "unavailable"; r.retryAt = now().timeIntervalSince1970 + 5
+                    try await save(&r, previous: &previous)
+                    return r
+                }
+                guard LiteServiceBytes.hex(local) else { throw LiteServiceFailure.invalidState }
+                if let expected = r.expectedAccount, expected != local { throw LiteRecognitionAccountMismatch() }
+                requestAccount = local
+                if r.expectedAccount == nil && action != "status" { r.dispatchAccountSHA256 = local }
+            } else if r.expectedAccount != nil {
+                return r
+            }
             var request=URLRequest(url:origin.appendingPathComponent("api/v1/lite/service/"+action))
             request.httpMethod="POST"
             if action == "run" {
@@ -533,16 +696,19 @@ actor LiteServiceClient {
             r.lastRequestWasOffline = nil
             r.lastRequestFailedAppVerification = nil
             r.accessDenial = nil
+            r.originalAccountUnconfirmed = nil
+            r.unverifiedStatusReply = nil
             r.next="status";r.note="checking";try await save(&r,previous:&previous)
             let data: Data, http: HTTPURLResponse, account: String?
             do {
                 if let verified = transport as? any LiteAccountBoundServiceTransport {
-                    let reply = try await verified.sendRecognition(request, installation: r.installation, expectedAccount: r.accountSHA256)
+                    let reply = try await verified.sendRecognition(request, installation: r.installation,
+                        expectedAccount: requestAccount, mayBeUnsubmitted: r.mayBeUnsubmitted)
                     guard LiteServiceBytes.hex(reply.accountSHA256),
-                          r.accountSHA256 == nil || r.accountSHA256 == reply.accountSHA256 else { throw LiteServiceFailure.conflict }
+                          requestAccount == reply.accountSHA256 else { throw LiteServiceFailure.conflict }
                     (data, http, account) = (reply.data, reply.http, reply.accountSHA256)
                 } else {
-                    guard r.accountSHA256 == nil else { throw LiteServiceFailure.conflict }
+                    guard r.expectedAccount == nil else { throw LiteServiceFailure.conflict }
                     (data, http) = try await transport.send(request, installation: r.installation)
                     account = nil
                 }
@@ -577,6 +743,9 @@ actor LiteServiceClient {
                     try reply.validate(for:r)
                     guard (http.statusCode == 202) == (reply.state == "pending") else { throw LiteServiceFailure.invalidResponse }
                     if action == "prepare", reply.receipt != nil, r.accountSHA256 == nil { r.accountSHA256 = account }
+                    if action == "status", r.expectedAccount == nil, reply.receipt != nil {
+                        r.dispatchAccountSHA256 = account
+                    }
                     if reply.state == "new_operation_required" {
                         guard let auth=reply.recovery, (r.recoveryHistory?.count ?? 0) < 8 else { throw LiteServiceFailure.invalidResponse }
                         let checkpoint=LiteServiceRecoveryCheckpoint(authorization:auth,priorRevision:r.revision,
@@ -602,8 +771,25 @@ actor LiteServiceClient {
                 if ["prepare","run","recover","resubmit"].contains(r.next) { continue }; return r
             }
             let error=(try? JSONSerialization.jsonObject(with:data)) as? [String:Any]
-            if http.statusCode == 404, error?["error"] as? String == "lite_operation_unknown", r.requestDigest == nil {
-                r.next="prepare";r.note="local";try await save(&r,previous:&previous);continue
+            if http.statusCode == 404, error?["error"] as? String == "lite_operation_unknown" {
+                // An unrelated 404 is never permission to repeat prepare or send a photo.
+                // Even a valid negative status requires another explicit tap.
+                if action != "status" || !LiteServiceBytes.unsubmitted(data, http)
+                    || (r.requestDigest == nil && !r.mayBeUnsubmitted) {
+                    r.unverifiedStatusReply = true
+                    r.note = "unavailable"
+                } else if r.mayBeUnsubmitted {
+                    r.next = "prepare"; r.note = "local"
+                } else if r.expectedAccount == nil, requestAccount != nil {
+                    // The old reservation survives an unconfirmed account.
+                    r.originalAccountUnconfirmed = true
+                    r.note = "unavailable"
+                } else {
+                    r.next = "none"; r.note = "review"
+                }
+                r.retryAt = 0
+                try await save(&r, previous: &previous)
+                return r
             }
             if [401, 403, 429, 503].contains(http.statusCode) || Self.isGatewayFailure(http, body: data) {
                 let current = now()
