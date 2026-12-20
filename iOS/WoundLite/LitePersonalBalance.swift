@@ -375,7 +375,8 @@ struct LitePersonalBalanceView: View {
     @State private var verifiedGeneration: Int?
     @State private var denial: LiteTestAccessDenial?
     @State private var busy = false
-    @State private var message = "登入個人帳號後，可核對今天還能辨識幾次。"
+    @State private var message: String?
+    @State private var signInFeedback: String?
 
     init(session: LiteNativeSession) {
         self.session = session
@@ -385,7 +386,31 @@ struct LitePersonalBalanceView: View {
     var body: some View {
         Form {
             Section(copy.text("今日個人辨識額度")) {
-                if let deadline = session.balanceRetryDeadline {
+                if phase != .active || session.preparingAccount {
+                    ProgressView(copy.text("正在核對…"))
+                } else if session.purchaseObservationAccount == nil {
+                    if session.registration == .confirmed, let signInFeedback, signInFeedback != "已登入個人服務。" {
+                        Text(session.presentationSignInStatus(signInFeedback, locale: locale))
+                            .accessibilityIdentifier("lite.quota.signInStatus")
+                    } else {
+                        Text(copy.text("登入個人帳號後，可核對今天還能辨識幾次。"))
+                    }
+                    if session.registration == .confirmed {
+                        LiteAppleSignInButton(identifier: "lite.quota.signIn") {
+                            Task { signInFeedback = await session.signInFromSettings() }
+                        }.disabled(session.registering || identity.busy)
+                        // An interrupted confirmation may need the original sign-in
+                        // checked. Keep that action available across page re-entry.
+                        if let account = try? session.accountView() {
+                            NavigationLink(LiteServiceCopy.text("服務帳號與刪除", locale: locale)) { account }
+                                .accessibilityIdentifier("lite.quota.account")
+                        }
+                    } else {
+                        NavigationLink(LiteCaptureCopy(locale: locale).text("個人服務登入")) {
+                            LiteNativeSessionView(session: session)
+                        }.accessibilityIdentifier("lite.quota.signIn")
+                    }
+                } else if let deadline = session.balanceRetryDeadline {
                     LiteBalanceRetryNotice(deadline: deadline) { checkButton }
                 } else {
                     balanceDetails
@@ -400,7 +425,7 @@ struct LitePersonalBalanceView: View {
             value = nil
             verifiedGeneration = nil
             denial = nil
-            message = "登入個人帳號後，可核對今天還能辨識幾次。"
+            message = nil
         }
         .onChange(of: phase) { _, state in if state != .active { value = nil; verifiedGeneration = nil } }
     }
@@ -418,8 +443,10 @@ struct LitePersonalBalanceView: View {
                 Text(copy.text("請重新核對目前帳號的今日額度。"))
             } else if let denial {
                 Text(LiteServiceCopy.text(denial.balanceMessage, locale: locale))
-            } else {
+            } else if let message {
                 Text(copy.text(message))
+            } else {
+                Text(LiteServiceCopy.text("已登入個人服務。", locale: locale))
             }
         }
     }
@@ -430,8 +457,9 @@ struct LitePersonalBalanceView: View {
     }
 
     @MainActor private func refresh() async {
-        guard !busy else { return }
+        guard !busy, phase == .active, session.purchaseObservationAccount != nil else { return }
         value = nil
+        message = nil
         denial = nil
         busy = true
         defer { busy = false }

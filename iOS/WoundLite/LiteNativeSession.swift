@@ -549,7 +549,12 @@ struct LiteSandboxSignedTransport: LiteAuthenticatedTransport {
     private var canPrepareAccount: Bool { !preparingAccount && !registering && !identity.busy && !purchases.busy }
 
     func signInFromSettings(resumePending: Bool = false, returnToCapture: (() -> Void)? = nil) async -> String? {
-        guard !LiteNativeBuild.showsOwnerReview || returnToCapture != nil, canPrepareAccount else { return nil }
+        // Owner Settings may use a previously observed enrollment only. Recheck it
+        // on tap below, without creating or resuming any owner registration.
+        guard canPrepareAccount else { return nil }
+        if LiteNativeBuild.showsOwnerReview, returnToCapture == nil {
+            guard registration == .confirmed, !resumePending else { return nil }
+        }
         preparingAccount = true
         defer { preparingAccount = false }
         switch await authenticateForTap(resumePending: resumePending,
@@ -827,16 +832,22 @@ struct LiteNativeSessionView: View {
                 NavigationLink(LiteNativePurchaseView.title(canCapture: canCapture, locale: locale)) { LiteNativePurchaseView(session: session) }
             }
             Section(copy("服務連線")) {
-                if LiteNativeBuild.showsOwnerReview && (returnToCapture == nil || session.registration == .required) {
+                if LiteNativeBuild.showsOwnerReview && session.registration == .required {
                     Text(copy("先核對裝置，再登入同一服務帳號。此入口不會自動開啟研究上傳或清除手機紀錄。"))
                     Text(session.presentationSignInStatus(session.message, locale: locale)).font(.footnote)
                 } else if session.preparingAccount {
                     ProgressView(copy("正在登入個人服務…"))
                 } else if session.purchaseObservationAccount != nil {
                     Text(copy("已登入個人服務。"))
+                    if returnToCapture == nil {
+                        NavigationLink(LiteResearchCopy(locale: locale).text("查看個人帳號今日額度")) {
+                            LitePersonalBalanceView(session: session)
+                        }
+                    }
                 } else if let signInStatus, signInStatus != "已登入個人服務。" {
                     Text(session.presentationSignInStatus(signInStatus, locale: locale)).accessibilityIdentifier("lite.settings.signInStatus")
-                } else if session.registration == .pending || session.registration == .unreadable {
+                } else if session.registration == .pending || session.registration == .unreadable ||
+                            (LiteNativeBuild.showsOwnerReview && session.registration == .confirmed && returnToCapture == nil) {
                     Text(session.presentationSignInStatus(session.message, locale: locale)).font(.footnote)
                 } else if session.registration == .checking {
                     ProgressView()
@@ -853,8 +864,8 @@ struct LiteNativeSessionView: View {
                     }
                     Button(copy("核對裝置登記（不傳照片）")) { Task { await session.registerDevice() } }
                         .disabled(session.registering)
-                } else if !session.preparingAccount, !LiteNativeBuild.showsOwnerReview || returnToCapture != nil,
-                          session.registration == .required || session.registration == .confirmed,
+                } else if !session.preparingAccount,
+                          session.registration == .confirmed || (!LiteNativeBuild.showsOwnerReview && session.registration == .required),
                           session.purchaseObservationAccount == nil {
                     LiteAppleSignInButton(identifier: "lite.settings.signIn") {
                         if returnToCapture != nil { captureSignIn = .signIn }
@@ -874,7 +885,7 @@ struct LiteNativeSessionView: View {
                 }
                 if returnToCapture == nil, session.registration == .confirmed, !session.preparingAccount, let account = try? session.accountView() {
                     NavigationLink(copy("服務帳號與刪除")) { account }
-                } else if returnToCapture == nil, LiteNativeBuild.showsOwnerReview {
+                } else if returnToCapture == nil, LiteNativeBuild.showsOwnerReview, session.registration == .required {
                     Text(copy("可先查看方案。完成裝置登記後，可登入服務帳號使用訂閱或恢復購買。"))
                 }
             }

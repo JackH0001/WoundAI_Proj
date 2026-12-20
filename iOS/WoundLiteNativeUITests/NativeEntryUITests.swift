@@ -795,11 +795,11 @@ final class NativeEntryUITests: XCTestCase {
         for _ in 0..<5 where !link.isHittable { app.swipeUp() }
         XCTAssertTrue(link.isHittable)
         link.tap()
-        let query=app.buttons["personalQuotaCheck"]
-        XCTAssertTrue(query.waitForExistence(timeout:8))
+        let signIn = app.buttons["lite.quota.signIn"]
+        XCTAssertTrue(signIn.waitForExistence(timeout:8))
         XCTAssertTrue(app.staticTexts["登入個人帳號後，可核對今天還能辨識幾次。"].exists)
-        query.tap()
-        XCTAssertTrue(app.staticTexts["今日額度尚未確認。請先核對個人服務登入，或稍後再試。"].waitForExistence(timeout:8))
+        XCTAssertFalse(app.buttons["personalQuotaCheck"].exists)
+        XCTAssertFalse(app.staticTexts["今日額度尚未確認。請先核對個人服務登入，或稍後再試。"].exists)
         XCTAssertFalse(app.staticTexts.matching(NSPredicate(format:"label CONTAINS %@", "研究辨識剩餘")).firstMatch.exists)
         attach(app,"personal-quota-without-service-registration")
         #endif

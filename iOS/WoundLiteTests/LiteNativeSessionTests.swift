@@ -79,6 +79,8 @@ private actor SessionWire: LiteAuthenticatedTransport {
     private var rejectsRecognitionApp = false
     func rejectRecognitionApp() { rejectsRecognitionApp = true }
     var lostPrepare = false, preparedOnStatus = false, renewable = false
+    private var waitingForOwner = false
+    func awaitOwnerReview(_ waiting: Bool) { waitingForOwner = waiting }
     var challengeStatus = 200
     private var budgetPath: String?
     private var budgetReason = "lite_service_budget"
@@ -176,6 +178,10 @@ private actor SessionWire: LiteAuthenticatedTransport {
             result = ["v": 1, "installation": owner, "operation": operation, "nonce": sessionHash,
                 "state": String(repeating: "b", count: 64), "created_at": sessionTime,
                 "expires_at": sessionTime + 300, "audience": "com.woundai.lite", "authorization_code_required": true]
+        case "account/confirm" where waitingForOwner:
+            code = 202
+            result = ["error": "lite_owner_review_pending", "keep_local": true, "operation": operation,
+                      "explicit_sign_in_required": true, "retry_saved_code": false]
         case "account/confirm":
             session = ["v": 1, "state": "signed_in", "installation": owner, "operation": operation,
                 "account_sha256": loginAccount, "app_account_token": sessionToken, "expires_at": sessionTime + 900]
@@ -949,6 +955,71 @@ private actor SessionWire: LiteAuthenticatedTransport {
             }
         }
     }
+
+    func testRegisteredSettingsSignInThenQuotaDoesNotPrepareOrSubmitAPhoto() async throws {
+        let wire = try SessionWire(), apple = SessionApple(), kit = SessionStoreKit()
+        let session = try runtime(wire, SessionJournal(), apple: apple, storeKit: kit)
+        await session.checkExistingRegistration()
+        XCTAssertEqual(session.registration, .confirmed)
+        let message = await session.signInFromSettings()
+        XCTAssertEqual(message, "已登入個人服務。")
+        let signed = await wire.counts()
+        XCTAssertEqual(signed, ["registration": 0, "account/challenge": 1, "account/confirm": 1])
+        let balance = try await session.personalBalance()
+        XCTAssertEqual(balance.remaining, 2)
+        XCTAssertEqual(balance.used + balance.pending, 0)
+        let after = await wire.counts()
+        XCTAssertEqual(after, ["registration": 0, "account/challenge": 1, "account/confirm": 1,
+                               "account/status": 1, "service/balance": 1])
+        XCTAssertEqual(apple.calls, 1)
+        XCTAssertEqual(kit.buys + kit.restores + kit.finishes, 0)
+    }
+
+    func testRegisteredSettingsShowsOwnerWaitAndNeverReplaysApprovalToCheckQuota() async throws {
+        let wire = try SessionWire(), apple = SessionApple(), kit = SessionStoreKit()
+        let session = try runtime(wire, SessionJournal(), apple: apple, storeKit: kit)
+        await session.checkExistingRegistration()
+        await wire.awaitOwnerReview(true)
+        let wait = await session.signInFromSettings()
+        XCTAssertEqual(wait, "本人帳號核對已送出，服務尚未開通。收到核對完成通知後再按登入；原紀錄保留，本次不會購買或使用辨識額度。")
+        do { _ = try await session.personalBalance(); XCTFail("Owner review is pending") } catch {}
+        let pending = await wire.counts()
+        XCTAssertEqual(pending, ["registration": 0, "account/challenge": 1, "account/confirm": 1])
+        XCTAssertEqual(apple.calls, 1)
+        await wire.awaitOwnerReview(false)
+        let retry = await session.signInFromSettings()
+        XCTAssertEqual(retry, "已登入個人服務。")
+        let approved = await wire.counts()
+        XCTAssertEqual(approved, ["registration": 0, "account/challenge": 2, "account/confirm": 2])
+        XCTAssertEqual(apple.calls, 2)
+        XCTAssertEqual(kit.buys + kit.restores, 0)
+    }
+
+    func testSettingsSignInRechecksConfirmedRegistrationAtTapWhenPhoneLocks() async throws {
+        let wire = try SessionWire(), apple = SessionApple(), kit = SessionStoreKit()
+        actor Device {
+            var locked = false
+            func lock() { locked = true }
+            func existing(_ wire: SessionWire) async throws -> String? {
+                guard !locked else { throw LiteAttestFailure.unavailable }
+                return await wire.installation()
+            }
+        }
+        let device = Device()
+        let session = try LiteNativeSession(origin: origin, transport: wire, identityProvider: apple,
+            purchaseProvider: kit, journal: SessionJournal(), register: { await wire.register() },
+            existing: { try await device.existing(wire) })
+        await session.checkExistingRegistration()
+        XCTAssertEqual(session.registration, .confirmed)
+        await device.lock()
+        let locked = await session.signInFromSettings()
+        XCTAssertEqual(locked, "暫時無法讀取原裝置登記。請解鎖後重新核對。")
+        XCTAssertEqual(session.registration, .unreadable)
+        let calls = await wire.counts()
+        XCTAssertEqual(calls, ["registration": 0])
+        XCTAssertEqual(apple.calls + kit.buys + kit.restores, 0)
+    }
+
 
     func testSettingsSignInRegistersOnceAndSharesThePurchasePreparationLock() async throws {
         let wire = try SessionWire(), apple = SessionApple(), kit = SessionStoreKit()
