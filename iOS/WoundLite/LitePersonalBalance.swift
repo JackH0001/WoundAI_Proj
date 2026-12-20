@@ -400,8 +400,8 @@ struct LitePersonalBalanceView: View {
                         Text(copy.text("登入個人帳號後，可核對今天還能辨識幾次。"))
                     }
                     if session.registration == .confirmed {
-                        LiteAppleSignInButton(identifier: "lite.quota.signIn") {
-                            Task { signInFeedback = await session.signInFromSettings() }
+                        LiteAppleSignInButton(identifier: "lite.quota.signIn", identity: identity) { review in
+                            Task { signInFeedback = await session.signInFromSettings(replacing: review) }
                         }.disabled(session.registering || identity.busy)
                         // An interrupted confirmation may need the original sign-in
                         // checked. Keep that action available across page re-entry.

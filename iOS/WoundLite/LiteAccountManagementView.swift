@@ -6,14 +6,48 @@ import AuthenticationServices
 /// The service must obtain its challenge asynchronously before presenting Apple authorization.
 struct LiteAppleSignInButton: View {
     let identifier: String
-    let action: () -> Void
+    let identity: LiteAccountIdentityStore
+    let action: (LiteAccountIdentityStore.PendingReview?) -> Void
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.locale) private var locale
+    @State private var pending: LiteAccountIdentityStore.PendingReview?
+    @State private var lookup: Task<Void, Never>?
+
+    private func copy(_ source: String) -> String { LiteServiceCopy.text(source, locale: locale) }
+
+    private func tapped() {
+        guard LiteNativeBuild.showsOwnerReview else { action(nil); return }
+        guard lookup == nil, pending == nil else { return }
+        let tap = identity.generation
+        lookup = Task { @MainActor in
+            await identity.resolveOwnerSignInTap(at: tap) { request in
+                if let request { pending = request } else { action(nil) }
+            }
+            if !Task.isCancelled { lookup = nil }
+        }
+    }
 
     var body: some View {
-        Control(identifier: identifier, style: colorScheme == .dark ? .white : .black, action: action)
+        Control(identifier: identifier, style: colorScheme == .dark ? .white : .black, action: tapped)
             .id(colorScheme)
             .frame(maxWidth: .infinity)
             .frame(height: 48)
+            .alert(copy("已收到本人核對完成通知嗎？"), isPresented: Binding(
+                get: { pending != nil }, set: { if !$0 { pending = nil } }
+            ), presenting: pending) { request in
+                Button(copy("繼續等待"), role: .cancel) { pending = nil }
+                Button(copy("已收到通知，繼續登入")) {
+                    pending = nil
+                    action(request)
+                }
+            } message: { _ in
+                Text(copy("再次登入會取代原申請。若還在等候，請保留原申請，並在「服務帳號與刪除」匯出核對資料。"))
+            }
+            .onDisappear {
+                lookup?.cancel()
+                lookup = nil
+                pending = nil
+            }
     }
 
     private struct Control: UIViewRepresentable {
@@ -64,8 +98,8 @@ struct LiteAccountManagementView:View {
         Form {
             if !deletion.showsProgressAction {
                 Section(copy("服務帳號")) {
-                    LiteAppleSignInButton(identifier: "lite.account.signIn") {
-                        Task { await identity.signIn() }
+                    LiteAppleSignInButton(identifier: "lite.account.signIn", identity: identity) { pending in
+                        Task { await identity.signIn(replacing: pending) }
                     }
                     Button(copy("核對未完成登入")) {Task{await identity.retry()}}
                     Button(copy("登出服務帳號")) {Task{await identity.signOut()}}

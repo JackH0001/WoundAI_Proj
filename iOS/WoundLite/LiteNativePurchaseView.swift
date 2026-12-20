@@ -249,12 +249,12 @@ struct LiteNativePurchaseView: View {
                     }
                     if session.registration == .pending {
                         Text(copy("續接裝置登記並以 Apple 登入")).font(.subheadline)
-                        LiteAppleSignInButton(identifier: "lite.offer.resumeRegistration") {
-                            Task { await session.prepareForPurchase(.resumeRegistrationAndSignIn) }
+                        LiteAppleSignInButton(identifier: "lite.offer.resumeRegistration", identity: identity) { review in
+                            Task { await session.prepareForPurchase(.resumeRegistrationAndSignIn, replacing: review) }
                         }.disabled(busy)
                     } else {
-                        LiteAppleSignInButton(identifier: "lite.offer.signIn") {
-                            Task { await session.prepareForPurchase() }
+                        LiteAppleSignInButton(identifier: "lite.offer.signIn", identity: identity) { review in
+                            Task { await session.prepareForPurchase(.subscribe, replacing: review) }
                         }.disabled(busy)
                     }
                     if let activity = store.activity, activity == .restoring || activity == .recheckingEntitlements {

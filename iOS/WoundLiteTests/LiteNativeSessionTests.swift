@@ -987,12 +987,40 @@ private actor SessionWire: LiteAuthenticatedTransport {
         XCTAssertEqual(pending, ["registration": 0, "account/challenge": 1, "account/confirm": 1])
         XCTAssertEqual(apple.calls, 1)
         await wire.awaitOwnerReview(false)
-        let retry = await session.signInFromSettings()
+        let request = await session.identity.pendingReviewForSignIn()
+        XCTAssertEqual(request != nil, LiteNativeBuild.showsOwnerReview)
+        let retry = await session.signInFromSettings(replacing: request)
         XCTAssertEqual(retry, "已登入個人服務。")
         let approved = await wire.counts()
         XCTAssertEqual(approved, ["registration": 0, "account/challenge": 2, "account/confirm": 2])
         XCTAssertEqual(apple.calls, 2)
         XCTAssertEqual(kit.buys + kit.restores, 0)
+    }
+
+    func testOwnerPendingReviewCannotBeReplacedByRestorePurchaseOrCapture() async throws {
+        guard LiteNativeBuild.showsOwnerReview else { throw XCTSkip("Owner Sandbox only") }
+        let wire = try SessionWire(), apple = SessionApple(), kit = SessionStoreKit()
+        let session = try runtime(wire, SessionJournal(), apple: apple, storeKit: kit)
+        await session.checkExistingRegistration()
+        await wire.awaitOwnerReview(true)
+        _ = await session.signInFromSettings()
+        let pending = await wire.counts()
+        XCTAssertEqual(pending["account/confirm"], 1)
+        await session.prepareForPurchase(.restore)
+        await session.prepareForPurchase(.subscribe)
+        let message = await session.signInFromSettings(returnToCapture: { XCTFail("unexpected return") })
+        XCTAssertTrue(message?.contains("仍待核對") == true)
+        let after = await wire.counts()
+        XCTAssertEqual(after, pending)
+        XCTAssertEqual(apple.calls, 1)
+        XCTAssertEqual(kit.buys + kit.restores + kit.finishes, 0)
+        await wire.awaitOwnerReview(false)
+        let confirmation = await session.identity.pendingReviewForSignIn()
+        let done = await session.signInFromSettings(replacing: confirmation)
+        XCTAssertEqual(done, "已登入個人服務。")
+        let balance = try await session.personalBalance()
+        XCTAssertEqual(balance.remaining, 2)
+        XCTAssertEqual(balance.used + balance.pending, 0)
     }
 
     func testSettingsSignInRechecksConfirmedRegistrationAtTapWhenPhoneLocks() async throws {

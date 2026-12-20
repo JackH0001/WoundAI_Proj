@@ -672,13 +672,52 @@ struct LiteOwnerReviewReference: Encodable, Equatable {
         guard generation==started else{throw LiteAccountFailure.conflict};blocked=false
         message="服務帳號已確認；原紀錄、研究同意及今日已用次數不變。"
     }
-    func signIn(resumeConfirmationForRestore: Bool = false) async {
-        guard !busy else{return};busy=true;defer{busy=false}
+    // Requesting a challenge supersedes the old application on the server,
+    // even if Apple authentication is subsequently cancelled. Confirm first.
+    struct PendingReview: Equatable {
+        let generation: Int
+        fileprivate let installation: String
+        fileprivate let operation: String
+    }
+
+    // A lookup invalidated by logout must not be interpreted as "no pending request".
+    func resolveOwnerSignInTap(at tap: Int, reply: (PendingReview?) -> Void) async {
+        guard LiteNativeBuild.showsOwnerReview, !busy, generation == tap, !Task.isCancelled else { return }
+        let request = await pendingReviewForSignIn()
+        guard !busy, generation == tap, !Task.isCancelled else { return }
+        reply(request)
+    }
+
+    func pendingReviewForSignIn() async -> PendingReview? {
+        guard LiteNativeBuild.showsOwnerReview, !busy else { return nil }
+        let start = generation
+        guard let owner = try? await service.installation(),
+              let record = try? await read(owner).1, record.phase == "owner_review",
+              (try? await hasDeletionIntent(owner)) == false, start == generation,
+              !busy, !Task.isCancelled else { return nil }
+        return PendingReview(generation: start, installation: owner, operation: record.challenge.operation)
+    }
+
+    func signIn(resumeConfirmationForRestore: Bool = false, replacing pending: PendingReview? = nil) async {
+        guard !busy, !Task.isCancelled else { return }
+        if let pending, pending.generation != generation { return }
+        busy=true;defer{busy=false}
         generation+=1;let started=generation;blocked=true
         do {
             let owner=try await service.installation();let(old,previous)=try await read(owner)
             guard try await !hasDeletionIntent(owner),previous?.phase != "deleting" else{message="刪帳要求處理中；請核對原刪帳進度，不能重新開啟登入。";return}
             guard generation==started else{throw LiteAccountFailure.conflict}
+            if let pending {
+                guard LiteNativeBuild.showsOwnerReview, pending.generation == started - 1,
+                      pending.installation == owner, previous?.phase == "owner_review",
+                      previous?.challenge.operation == pending.operation else {
+                    throw LiteAccountFailure.conflict
+                }
+            } else if LiteNativeBuild.showsOwnerReview && previous?.phase == "owner_review" {
+                budgetNotice = nil
+                message = "本人申請仍待核對。收到通知後，請到「服務帳號與刪除」使用 Apple 登入。"
+                return
+            }
             if let wait = challengeWait, wait.owner == owner, previous?.phase != "confirm", wait.until > Int(now().timeIntervalSince1970) {
                 showBudgetWait(until: wait.until)
                 return

@@ -513,8 +513,10 @@ struct LiteSandboxSignedTransport: LiteAuthenticatedTransport {
     // Both entry points use the same installation and identity checks. A pending
     // registration is resumed only through its dedicated, user-initiated action.
     private func authenticateForTap(resumePending: Bool = false, allowFreshRegistration: Bool = true,
-                                    restoring: Bool = false, willSignIn: () -> Void) async -> SignInPreparation {
+                                    restoring: Bool = false, replacing review: LiteAccountIdentityStore.PendingReview?,
+                                    willSignIn: () -> Void) async -> SignInPreparation {
         let started = identity.generation
+        if let review, review.generation != started { return .changed }
         await checkExistingRegistration()
         guard !Task.isCancelled, started == identity.generation, !identity.busy else { return .changed }
         guard registration != .unreadable else { return .unreadable }
@@ -538,7 +540,7 @@ struct LiteSandboxSignedTransport: LiteAuthenticatedTransport {
             guard !Task.isCancelled, started == identity.generation, !identity.busy else { return .changed }
             willSignIn()
             expectedGeneration = started + 1
-            await identity.signIn(resumeConfirmationForRestore: restoring)
+            await identity.signIn(resumeConfirmationForRestore: restoring, replacing: review)
         }
         let access = await identity.localPurchaseAccess()
         guard identity.generation == expectedGeneration else { return .changed }
@@ -548,7 +550,8 @@ struct LiteSandboxSignedTransport: LiteAuthenticatedTransport {
 
     private var canPrepareAccount: Bool { !preparingAccount && !registering && !identity.busy && !purchases.busy }
 
-    func signInFromSettings(resumePending: Bool = false, returnToCapture: (() -> Void)? = nil) async -> String? {
+    func signInFromSettings(resumePending: Bool = false, replacing review: LiteAccountIdentityStore.PendingReview? = nil,
+                            returnToCapture: (() -> Void)? = nil) async -> String? {
         // Owner Settings may use a previously observed enrollment only. Recheck it
         // on tap below, without creating or resuming any owner registration.
         guard canPrepareAccount else { return nil }
@@ -558,7 +561,7 @@ struct LiteSandboxSignedTransport: LiteAuthenticatedTransport {
         preparingAccount = true
         defer { preparingAccount = false }
         switch await authenticateForTap(resumePending: resumePending,
-                                       allowFreshRegistration: !LiteNativeBuild.showsOwnerReview, willSignIn: {}) {
+                                       allowFreshRegistration: !LiteNativeBuild.showsOwnerReview, replacing: review, willSignIn: {}) {
         case .ready:
             if !Task.isCancelled { returnToCapture?() }
             return "已登入個人服務。"
@@ -596,7 +599,8 @@ struct LiteSandboxSignedTransport: LiteAuthenticatedTransport {
         }
     }
 
-    func prepareForPurchase(_ action: OfferAction = .subscribe) async {
+    func prepareForPurchase(_ action: OfferAction = .subscribe,
+                            replacing review: LiteAccountIdentityStore.PendingReview? = nil) async {
         guard purchases.supportsNewSubscriptions || action == .restore || action == .resumeRegistrationAndRestore else {
             purchasePreparationMessage = LiteNativePurchaseStore.restoreOnlyMessage
             return
@@ -610,7 +614,7 @@ struct LiteSandboxSignedTransport: LiteAuthenticatedTransport {
         let restoring = action == .restore || action == .resumeRegistrationAndRestore
         let resuming = action == .resumeRegistrationAndSignIn || action == .resumeRegistrationAndRestore
         purchasePreparationMessage = "正在確認裝置登記…"
-        let result = await authenticateForTap(resumePending: resuming, restoring: restoring) {
+        let result = await authenticateForTap(resumePending: resuming, restoring: restoring, replacing: review) {
             purchasePreparationMessage = "請完成 Apple 登入，以確認服務帳號。"
         }
         switch result {
@@ -818,7 +822,9 @@ struct LiteSandboxSignedTransport: LiteAuthenticatedTransport {
 struct LiteNativeSessionView: View {
     @ObservedObject var session: LiteNativeSession
     var returnToCapture: (() -> Void)? = nil
-    private enum CaptureSignIn { case signIn, resumeRegistration }
+    private enum CaptureSignIn: Equatable {
+        case signIn(LiteAccountIdentityStore.PendingReview?), resumeRegistration
+    }
     @State private var captureSignIn: CaptureSignIn?
     @State private var signInStatus: String?
     @Environment(\.liteRearLiDARAvailable) private var canCapture
@@ -867,9 +873,9 @@ struct LiteNativeSessionView: View {
                 } else if !session.preparingAccount,
                           session.registration == .confirmed || (!LiteNativeBuild.showsOwnerReview && session.registration == .required),
                           session.purchaseObservationAccount == nil {
-                    LiteAppleSignInButton(identifier: "lite.settings.signIn") {
-                        if returnToCapture != nil { captureSignIn = .signIn }
-                        else { Task { signInStatus = await session.signInFromSettings() } }
+                    LiteAppleSignInButton(identifier: "lite.settings.signIn", identity: session.identity) { review in
+                        if returnToCapture != nil { captureSignIn = .signIn(review) }
+                        else { Task { signInStatus = await session.signInFromSettings(replacing: review) } }
                     }.disabled(session.registering)
                 } else if session.registration == .pending, returnToCapture != nil {
                     Button(copy("續接裝置登記並以 Apple 登入")) { captureSignIn = .resumeRegistration }
@@ -897,7 +903,12 @@ struct LiteNativeSessionView: View {
         }.navigationTitle(copy("個人服務"))
         .task(id: captureSignIn) {
             guard let action = captureSignIn, let returnToCapture else { return }
-            signInStatus = await session.signInFromSettings(resumePending: action == .resumeRegistration, returnToCapture: returnToCapture)
+            switch action {
+            case .signIn(let review):
+                signInStatus = await session.signInFromSettings(replacing: review, returnToCapture: returnToCapture)
+            case .resumeRegistration:
+                signInStatus = await session.signInFromSettings(resumePending: true, returnToCapture: returnToCapture)
+            }
             captureSignIn = nil
         }
         .task {
