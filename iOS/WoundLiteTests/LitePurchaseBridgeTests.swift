@@ -1759,6 +1759,43 @@ private actor DeviceVerificationPurchaseWire: LiteAuthenticatedTransport {
         XCTAssertEqual(provider.finishes, 1)
     }
 
+    func testRestoreOnlyDeviceCanFinishOriginalTransactionAfterBudgetWait() async throws {
+        let service = PurchaseService(), wire = DeviceVerificationPurchaseWire(service)
+        let http = try LitePurchaseHTTPService(origin: service.origin, environment: "Sandbox", transport: wire)
+        let provider = PurchaseProvider(), journal = PurchaseJournal()
+        provider.supportsNewSubscriptions = false
+        provider.pending = [event()]
+        provider.restored = provider.pending
+        var clock = Date(timeIntervalSince1970: Double(purchaseNow))
+        let account = LiteNativeSession.PurchaseAccount(generation: 7, token: purchaseToken)
+        let store = LiteNativePurchaseStore(service: http, provider: provider, journal: journal, accountGeneration: { 7 }, now: { clock })
+        await wire.limit("confirm")
+        await store.restore(for: account)
+        for language in ["zh-Hant", "en"] {
+            let locale = Locale(identifier: language)
+            let title = LiteServiceCopy.text("核對未完成購買", locale: locale)
+            XCTAssertTrue(store.presentedMessage(for: account, at: clock, locale: locale)?.contains(title) == true)
+        }
+        await wire.limit(nil)
+        clock.addTimeInterval(18)
+        await store.reconcile(for: account)
+        XCTAssertEqual(provider.unfinishedReads, 0)
+        XCTAssertEqual(provider.finishes, 0)
+        clock.addTimeInterval(1)
+        await store.reconcile(for: .init(generation: 7, token: "other"))
+        XCTAssertEqual(provider.finishes, 0)
+        XCTAssertEqual(provider.pending.count, 1)
+        await store.reconcile(for: account)
+        XCTAssertEqual(provider.finishes, 1)
+        XCTAssertTrue(provider.pending.isEmpty)
+        XCTAssertEqual(provider.restoreCalls, 1)
+        XCTAssertEqual(provider.lookups + provider.purchases, 0)
+        let confirmations = await wire.confirmedOperations
+        XCTAssertEqual(confirmations.count, 2)
+        XCTAssertEqual(Set(confirmations).count, 1)
+    }
+
+
     func testBudgetAfterApplePaymentKeepsOriginalPurchaseAcrossRestart() async throws {
         let service = PurchaseService(), wire = DeviceVerificationPurchaseWire(service)
         let http = try LitePurchaseHTTPService(origin: service.origin, environment: "Sandbox", transport: wire)

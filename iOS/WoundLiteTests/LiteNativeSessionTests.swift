@@ -245,10 +245,12 @@ private actor SessionWire: LiteAuthenticatedTransport {
                 await callback()
             }
         case "purchase/context":
+            // A new context issued after renewal must not predate the renewed session.
+            let issued = session?["renewed_at"] as? Int ?? sessionTime
             result = ["v": 1, "operation": operation, "installation": owner, "account_sha256": sessionHash,
                 "app_account_token": sessionToken, "registration_sha256": sessionHash, "scope_sha256": sessionHash,
                 "product_id": "com.woundai.lite.plus.monthly", "environment": production ? "Production" : "Sandbox",
-                "created_at": sessionTime, "expires_at": sessionTime + 900]
+                "created_at": issued, "expires_at": issued + 900]
             let callback = afterContext; afterContext = nil; await callback?()
         case "purchase/confirm":
             if lostConfirmation { lostConfirmation = false; throw LitePurchaseFailure.unavailable }
@@ -4345,6 +4347,82 @@ extension LiteNativeSessionTests {
         XCTAssertEqual(counts["service/run"], 1)
         XCTAssertEqual(counts["service/status"], 1)
     }
+
+    func testPurchaseAndRestoreRespectAccountAdmissionWaitAcrossRelaunch() async throws {
+        for path in ["account/status", "account/renew"] {
+            for restoring in [false, true] {
+                let api = try SessionWire(), journal = SessionJournal(), kit = SessionStoreKit()
+                await api.useRenewableSession()
+                let original = try runtime(api, journal, storeKit: kit)
+                await original.identity.signIn()
+                let start = sessionTime + (path == "account/renew" ? 850 : 0)
+                await api.budget(path, seconds: 57)
+                for offset in [0, 56, 57] {
+                    let session = try runtime(api, journal, storeKit: kit, time: start + offset)
+                    let account = LiteNativeSession.PurchaseAccount(generation: session.identity.generation, token: sessionToken)
+                    let store = session.purchases
+                    if offset == 57 { await api.budget(nil) }
+                    if restoring {
+                        await session.restorePurchases(for: account)
+                    } else {
+                        await store.loadOffer()
+                        try await store.purchase(accepting: XCTUnwrap(store.offer), for: account)
+                    }
+                    let counts = await api.counts()
+                    if offset < 57 {
+                        XCTAssertEqual(store.budgetDeadline(for: account), Date(timeIntervalSince1970: Double(start + 57)), path)
+                        XCTAssertTrue(store.message(for: account)?.contains(restoring ? "恢復購買" : "訂閱") == true, path)
+                        XCTAssertEqual(counts[path], 1, path)
+                        XCTAssertNil(counts["purchase/context"])
+                        XCTAssertEqual(kit.buys + kit.restores + kit.finishes, 0)
+                    } else {
+                        XCTAssertNil(store.budgetDeadline(for: account))
+                        XCTAssertEqual(counts["purchase/context"], 1)
+                        XCTAssertEqual(counts["purchase/confirm"], 1)
+                        XCTAssertEqual(kit.buys, restoring ? 0 : 1)
+                        XCTAssertEqual(kit.restores, restoring ? 1 : 0)
+                        XCTAssertEqual(kit.finishes, 1)
+                    }
+                }
+            }
+        }
+    }
+
+    func testPostPaymentAccountWaitResumesOnlyTheOriginalTransaction() async throws {
+        let api = try SessionWire(), journal = SessionJournal(), kit = SessionStoreKit()
+        let first = try runtime(api, journal, storeKit: kit)
+        await first.identity.signIn()
+        let account = LiteNativeSession.PurchaseAccount(generation: first.identity.generation, token: sessionToken)
+        kit.beforePayment = { await api.budget("account/status", seconds: 57) }
+        await first.purchases.loadOffer()
+        try await first.purchases.purchase(accepting: XCTUnwrap(first.purchases.offer), for: account)
+        XCTAssertTrue(kit.pending)
+        XCTAssertEqual(kit.buys, 1)
+        XCTAssertEqual(kit.finishes, 0)
+        let started = await api.counts()
+        XCTAssertEqual(started["purchase/context"], 1)
+        XCTAssertNil(started["purchase/confirm"])
+        XCTAssertEqual(first.purchases.budgetDeadline(for: account), Date(timeIntervalSince1970: Double(sessionTime + 57)))
+        let early = try runtime(api, journal, storeKit: kit, time: sessionTime + 56)
+        let retry = LiteNativeSession.PurchaseAccount(generation: early.identity.generation, token: sessionToken)
+        await early.purchases.reconcile(for: retry)
+        let held = await api.counts()
+        XCTAssertEqual(started, held)
+        XCTAssertTrue(early.purchases.message(for: retry)?.contains("核對未完成購買") == true)
+        XCTAssertEqual(kit.unfinishedReads, 0)
+        await api.budget(nil)
+        let recovered = try runtime(api, journal, storeKit: kit, time: sessionTime + 57)
+        let current = LiteNativeSession.PurchaseAccount(generation: recovered.identity.generation, token: sessionToken)
+        await recovered.purchases.reconcile(for: current)
+        await recovered.purchases.reconcile(for: current)
+        let done = await api.counts()
+        XCTAssertEqual(done["purchase/confirm"], 1)
+        XCTAssertEqual(kit.buys, 1)
+        XCTAssertEqual(kit.finishes, 1)
+        XCTAssertFalse(kit.pending)
+        XCTAssertEqual(kit.restores, 0)
+    }
+
 
     func testBalanceBudgetAtAdmissionOrBalanceStopsRepeatRequests() async throws {
         for path in ["account/status", "account/renew", "service/balance"] {

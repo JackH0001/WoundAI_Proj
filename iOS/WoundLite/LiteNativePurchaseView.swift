@@ -128,6 +128,13 @@ struct LiteNativePurchaseView: View {
     @State private var restoreFailureGeneration: Int?
     @State private var checked: PlanQuery?
     @State private var retry = 0
+    @State private var elapsedWait: Date?
+    private var purchaseWait: Date? {
+        guard let account = session.purchaseObservationAccount,
+              let end = store.budgetDeadline(for: account), end != elapsedWait else { return nil }
+        return end
+    }
+    private var transactionDisabled: Bool { busy || purchaseWait != nil }
     private var query: PlanQuery {
         PlanQuery(account: phase == .active && !session.preparingAccount ? session.purchaseObservationAccount : nil,
                   confirmedUpdates: store.confirmedUpdates, retry: retry)
@@ -141,6 +148,7 @@ struct LiteNativePurchaseView: View {
     private var canSubscribe: Bool { canCapture && store.supportsNewSubscriptions }
 
     var body: some View {
+        let end = purchaseWait
         Group {
             if canSubscribe {
                 subscriptionForm
@@ -170,6 +178,18 @@ struct LiteNativePurchaseView: View {
             }
         }
         .navigationTitle(Self.title(canCapture: canSubscribe, locale: locale))
+        .task(id: end) {
+            // A one-shot TimelineView can miss the deadline inside Form. Wake the
+            // entire page together and leave the retry to the account holder.
+            guard let end else { return }
+            do {
+                while !Task.isCancelled {
+                    let remaining = end.timeIntervalSinceNow
+                    if remaining <= 0 { elapsedWait = end; return }
+                    try await Task.sleep(for: .seconds(remaining))
+                }
+            } catch { return }
+        }
     }
 
     private var subscriptionForm: some View {
@@ -297,9 +317,11 @@ struct LiteNativePurchaseView: View {
                         }
                     }
                 }
-            }.disabled(busy).accessibilityIdentifier("lite.offer.restore")
-            if canSubscribe, let account {
-                Button(copy("核對未完成購買")) { Task { await store.reconcile(for: account) } }.disabled(busy)
+            }.disabled(transactionDisabled).accessibilityIdentifier("lite.offer.restore")
+            // Checking a pending transaction never starts a new purchase or requires LiDAR.
+            if let account {
+                Button(copy("核對未完成購買")) { Task { await store.reconcile(for: account) } }
+                    .disabled(transactionDisabled).accessibilityIdentifier("lite.offer.reconcile")
             }
             LiteAppleSubscriptionLink()
         }
@@ -308,12 +330,6 @@ struct LiteNativePurchaseView: View {
     @ViewBuilder private func transactionStatus(for account: LiteNativeSession.PurchaseAccount) -> some View {
         if let progress = store.activity?.progress {
             ProgressView(copy(progress)).accessibilityIdentifier("lite.offer.transactionProgress")
-        } else if !session.preparingAccount, let end = store.budgetDeadline(for: account) {
-            TimelineView(.explicit([Date(), end])) { clock in
-                if let message = store.presentedMessage(for: account, at: clock.date, locale: locale) {
-                    Text(message).font(.footnote).accessibilityIdentifier("nativePurchaseStatus")
-                }
-            }
         } else if !session.preparingAccount, let message = store.presentedMessage(for: account, at: Date(), locale: locale) {
             Text(message).font(.footnote).accessibilityIdentifier("nativePurchaseStatus")
         }
@@ -343,7 +359,7 @@ struct LiteNativePurchaseView: View {
                         })
                     }
                 }
-                .buttonStyle(.borderedProminent).disabled(busy || store.loadingOffer)
+                .buttonStyle(.borderedProminent).disabled(transactionDisabled || store.loadingOffer)
                 .accessibilityIdentifier("lite.offer.buy")
             }
         case .appleStatusUnknown(let balance) where balance.isFresh(at: date):

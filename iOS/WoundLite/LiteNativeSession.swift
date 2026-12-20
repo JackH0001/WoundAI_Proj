@@ -117,10 +117,13 @@ private struct LiteSandboxScopeTransport: LiteAccountBoundServiceTransport {
                 access.changingBalance -= 1
             }
         }
+        // A wait during account status/renewal occurs before the purchase request.
+        // Preserve it so the purchase store can defer the original account's action.
+        let purchase = url.path == "/api/v1/lite/purchase/context" || url.path == "/api/v1/lite/purchase/confirm"
         let permit: LiteSandboxPermit?
         do {
             permit = try await access.authorize(owner: owner, ordinary: ordinary,
-                                                reportBudget: recognition || balanceBinding != nil)
+                                                reportBudget: recognition || balanceBinding != nil || purchase)
         } catch let wait as LiteServiceBudgetWait where recognition {
             // Only admission is known to precede dispatch. Never infer this from a lost response.
             throw LiteRecognitionAdmissionWait(seconds: wait.seconds)
