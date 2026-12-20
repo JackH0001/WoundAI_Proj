@@ -323,11 +323,15 @@ struct LiteMeasureAllowanceView: View {
                     Button(title) { open(item, scope: scope) }
                         .accessibilityIdentifier("lite.measure.resumePendingCapture")
                 } else if matches.count > 1 {
-                    Menu(title) {
-                        ForEach(matches) { item in
-                            Button(item.draft.createdAt.formatted(date: .numeric, time: .standard)) { open(item, scope: scope) }
-                        }
-                    }.accessibilityIdentifier("lite.measure.resumePendingCapture")
+                    LiteDraftPicker(
+                        title: title, identifier: "lite.measure.resumePendingCapture",
+                        choices: LiteDraftChoice.list(measure.pendingCaptures, matching: matches.map(\.draft)),
+                        captures: session.captures
+                    ) { draft in
+                        guard matchedQuery == request, scope.isCurrent(in: session),
+                              let item = matches.first(where: { $0.draft == draft }) else { return }
+                        open(item, scope: scope)
+                    }
                 }
             }
         }

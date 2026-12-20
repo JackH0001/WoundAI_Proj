@@ -5483,6 +5483,47 @@ extension LiteNativeSessionTests {
         XCTAssertEqual(counts, ["registration": 0])
     }
 
+    func testFilteredDraftsKeepTheFullListNumbersAndRejectStaleRows() {
+        let instant = Date(timeIntervalSince1970: 1_790_000_000)
+        let drafts = ["a","b","c"].map { LiteCaptureDraftSummary(id: $0, createdAt: instant) }
+        let stale = LiteCaptureDraftSummary(id: drafts[0].id, createdAt: instant.addingTimeInterval(-1))
+        let all = LiteDraftChoice.list(drafts)
+        XCTAssertEqual(all.map(\.number), [1, 2, 3])
+        let pending = LiteDraftChoice.list(drafts, matching: [drafts[2], stale, drafts[1]])
+        XCTAssertEqual(pending, Array(all.dropFirst()))
+        XCTAssertEqual(pending.map(\.id), ["b", "c"])
+        XCTAssertTrue(LiteDraftChoice.list(drafts, matching: []).isEmpty)
+    }
+
+    func testDiscardAfterSwitchCannotRetireAnotherDraftWithTheSameTimestamp() async throws {
+        let root = captureFiles()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let files = LiteCaptureDraftStore(directory: root.appendingPathComponent("drafts"))
+        let wire = try SessionWire(), session = try runtime(wire, SessionJournal(), captures: files)
+        let vm = LiteMeasureVM(native: session, captureParticipation: { nil })
+        let store = LiteStore(fileURL: root.appendingPathComponent("index.json"))
+        let a = try await captureFixture(wire, in: files)
+        let b = try await files.create(jpeg: a.jpeg, depth: captureDepth(), now: a.createdAt)
+        await vm.reloadDrafts(in: store)
+        XCTAssertEqual(vm.pendingCaptures.map(\.id), [a.id, b.id].sorted())
+        await vm.restoreDraft(a.id, in: store)
+        XCTAssertEqual(vm.draft?.id, a.id)
+        await vm.restoreDraft(b.id, in: store)
+        await vm.discardDisplayedDraft(a.id, in: store)
+        XCTAssertEqual(vm.draft, b)
+        let first = try await files.load(a.id)
+        XCTAssertEqual(first, a)
+        XCTAssertTrue(store.retiredCaptureIDs.isEmpty)
+        await vm.discardDisplayedDraft(b.id, in: store)
+        XCTAssertNil(vm.draft)
+        XCTAssertEqual(store.retiredCaptureIDs, [b.id])
+        XCTAssertEqual(vm.pendingCaptures.map(\.id), [a.id])
+        let preserved = try await files.load(a.id)
+        XCTAssertEqual(preserved, a)
+        let calls = await wire.counts()
+        XCTAssertEqual(calls, ["registration": 0])
+    }
+
     func testRestoreInvalidatesWoundSelectionOnlyWhenChangingDraft() async throws {
         let root = captureFiles()
         defer { try? FileManager.default.removeItem(at: root) }

@@ -41,7 +41,11 @@ import SwiftUI
         XCTAssertEqual(a[LiteRecognitionAccountMismatch.message],
                        "Switch back to the original Personal Service account to continue with this photo.")
         XCTAssertEqual(a["核對雲端收據（不傳照片）"], "Check cloud receipt without sending the photo")
-        XCTAssertEqual(a.count, 198); XCTAssertEqual(Set(a.keys), Set(b.keys))
+        XCTAssertEqual(a["選擇要繼續的拍攝"], "Choose a capture")
+        XCTAssertEqual(a["關閉清單"], "Close list")
+        XCTAssertEqual(en.format("照片 %@", "2"), "Photo 2")
+        XCTAssertEqual(zh.format("照片 %@", "2"), "照片 2")
+        XCTAssertEqual(a.count, 201); XCTAssertEqual(Set(a.keys), Set(b.keys))
         for (key, value) in a {
             XCTAssertEqual(b[key],key); XCTAssertFalse(value.isEmpty)
             XCTAssertEqual(key.components(separatedBy: "%@").count,value.components(separatedBy: "%@").count)

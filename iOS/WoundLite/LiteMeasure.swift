@@ -846,6 +846,11 @@ final class LiteMeasureVM: ObservableObject {
         }
     }
 
+    func discardDisplayedDraft(_ id: String, in store: LiteStore) async {
+        guard id == (draft?.id ?? unsavedPairID) else { return }
+        await discardDraft(id, in: store)
+    }
+
     func beginManualEditing(insteadOf offered: LiteContourTargets? = nil) {
         guard manualEditor == nil, canEditOutline, let image else { return }
         if let offered, availableTargets != offered { return }
@@ -1088,6 +1093,113 @@ func liteVerdict(_ e: DepthAreaResult) -> LiteVerdict {
 
 // MARK: - 量測頁
 
+/// Assign the visible number before filtering. Opening a photo always uses its ID.
+struct LiteDraftChoice: Identifiable, Equatable {
+    let draft: LiteCaptureDraftSummary
+    let number: Int
+    var id: String { draft.id }
+
+    static func list(_ all: [LiteCaptureDraftSummary], matching subset: [LiteCaptureDraftSummary]? = nil) -> [Self] {
+        all.enumerated().compactMap { index, item in
+            guard subset?.contains(item) != false else { return nil }
+            return Self(draft: item, number: index + 1)
+        }
+    }
+}
+
+/// Keep the choice local. The only action here is to open a specific draft;
+/// discard remains on the full photo, with its own confirmation.
+struct LiteDraftPicker: View {
+    let title: String
+    let identifier: String
+    let choices: [LiteDraftChoice]
+    let captures: LiteCaptureDraftStore
+    let choose: (LiteCaptureDraftSummary) -> Void
+    @State private var showing = false
+    @Environment(\.locale) private var locale
+    @Environment(\.scenePhase) private var phase
+
+    var body: some View {
+        Button(title) { showing = true }
+            .accessibilityIdentifier(identifier)
+            .sheet(isPresented: $showing) {
+                let copy = LiteCaptureCopy(locale: locale)
+                NavigationStack {
+                    List {
+                        Section {
+                            if phase == .active {
+                                ForEach(choices) { choice in
+                                    Button {
+                                        guard showing, phase == .active, choices.contains(choice) else { return }
+                                        showing = false
+                                        choose(choice.draft)
+                                    } label: {
+                                        LiteDraftRow(item: choice.draft, number: choice.number, captures: captures)
+                                    }
+                                    .accessibilityIdentifier("lite.capture.draft.\(choice.number)")
+                                }
+                            }
+                        } footer: {
+                            Text(copy.text("先在手機開啟，不會送出照片。"))
+                        }
+                    }
+                    .navigationTitle(copy.text("選擇要繼續的拍攝"))
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) {
+                            Button { showing = false } label: { Label(copy.text("關閉清單"), systemImage: "xmark").labelStyle(.iconOnly) }
+                                .accessibilityIdentifier("lite.capture.closeDrafts")
+                        }
+                    }
+                }
+            }
+            .onChange(of: phase) { _, next in
+                if next != .active { showing = false }
+            }
+    }
+}
+
+private struct LiteDraftRow: View {
+    let item: LiteCaptureDraftSummary
+    let number: Int
+    let captures: LiteCaptureDraftStore
+    @Environment(\.locale) private var locale
+    @State private var thumbnail: CGImage?
+
+    var body: some View {
+        let copy = LiteCaptureCopy(locale: locale)
+        HStack(spacing: 14) {
+            Group {
+                if let thumbnail {
+                    Image(decorative: thumbnail, scale: 1).resizable().scaledToFit()
+                } else {
+                    Image(systemName: "photo").foregroundStyle(.secondary)
+                }
+            }
+            .frame(width: 76, height: 76)
+            .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
+            .clipShape(RoundedRectangle(cornerRadius: 10))
+            .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(copy.format("照片 %@", String(number))).font(.headline).foregroundStyle(Color(uiColor: .label))
+                Text(item.createdAt, format: .dateTime.year().month().day().hour().minute().second())
+                    .font(.subheadline).foregroundStyle(Color(uiColor: .label).opacity(0.75))
+            }
+            .multilineTextAlignment(.leading)
+            Spacer(minLength: 0)
+            Image(systemName: "chevron.right").font(.footnote).accessibilityHidden(true)
+        }
+        .padding(.vertical, 4)
+        .contentShape(Rectangle())
+        .task(id: item) {
+            thumbnail = nil
+            guard let value = try? await captures.preview(item), !Task.isCancelled else { return }
+            thumbnail = value.image
+        }
+        .onDisappear { thumbnail = nil }
+    }
+}
+
 struct LiteMeasureView: View {
     @Environment(\.locale) private var locale
     private var copy: LiteCaptureCopy { LiteCaptureCopy(locale: locale) }
@@ -1206,18 +1318,17 @@ struct LiteMeasureView: View {
 
                     if let nativeSession {
                         LiteMeasureAllowanceView(session: nativeSession, measure: vm, store: store)
-                        // A single preview already opens the draft and its discard action.
-                        // Keep the full menu when no preview can be read or another draft exists.
+                        // The latest card already opens a single unfinished capture.
                         if !vm.pendingCaptures.isEmpty &&
                             (vm.pendingCaptures.count > 1 || recent == nil || preview?.id != recent?.id) {
-                            Menu(copy.format("繼續尚未存入的拍攝（%@）", String(vm.pendingCaptures.count))) {
-                                ForEach(vm.pendingCaptures) { item in
-                                    Menu(item.createdAt.formatted(date: .numeric, time: .shortened)) {
-                                        Button(copy.text("繼續圈選或辨識")) { Task { await vm.restoreDraft(item.id, in: store) } }
-                                        Button(copy.text("捨棄這次拍攝"), role: .destructive) { discardCaptureID = item.id }
-                                    }
-                                }
-                            }.disabled(vm.busy || store.needsReload || vm.unsavedPairID != nil)
+                            LiteDraftPicker(
+                                title: copy.format("繼續尚未存入的拍攝（%@）", String(vm.pendingCaptures.count)),
+                                identifier: "lite.capture.chooseDraft",
+                                choices: LiteDraftChoice.list(vm.pendingCaptures), captures: nativeSession.captures
+                            ) { item in
+                                Task { await vm.restoreDraft(item.id, in: store) }
+                            }
+                            .disabled(vm.busy || store.needsReload || vm.unsavedPairID != nil)
                         }
                         if let notice = vm.draftNotice {
                             Text(copy.message(notice)).font(.footnote).foregroundStyle(.orange)
@@ -1336,14 +1447,17 @@ struct LiteMeasureView: View {
                     }
                 }
             }
-            .confirmationDialog(copy.text("捨棄尚未存入的拍攝？"), isPresented: Binding(
-                get: { discardCaptureID != nil }, set: { if !$0 { discardCaptureID = nil } }), titleVisibility: .visible) {
-                Button(copy.text("捨棄草稿照片與深度"), role: .destructive) {
-                    if let id = discardCaptureID { Task { await vm.discardDraft(id, in: store) } }
-                    discardCaptureID = nil
-                }
+            // A popover can hide the cancel action. Keep an explicit way to
+            // retain the visible photo, even when the system dismisses the alert.
+            .alert(copy.text("捨棄尚未存入的拍攝？"), isPresented: Binding(
+                get: { discardCaptureID != nil }, set: { if !$0 { discardCaptureID = nil } }),
+                presenting: discardCaptureID) { id in
                 Button(copy.text("保留"), role: .cancel) { discardCaptureID = nil }
-            } message: {
+                Button(copy.text("捨棄草稿照片與深度"), role: .destructive) {
+                    discardCaptureID = nil
+                    Task { await vm.discardDisplayedDraft(id, in: store) }
+                }
+            } message: { _ in
                 Text(copy.text("此操作無法復原，不退還已使用的辨識額度，也不會撤回已傳送的研究資料。服務回執仍保留供核對。"))
             }
             .task(id: nativeSession != nil && scenePhase == .active) {

@@ -199,3 +199,6 @@
 "請用原本的個人服務帳號登入後再核對。" = "Sign in to the original Personal Service account to check this receipt.";
 "雲端結果與手機紀錄不一致，已保留手機原紀錄。" = "The cloud result differs from the record on this phone. Your local record is unchanged.";
 "暫時無法核對雲端結果，已保留手機原紀錄。" = "Couldn’t check the cloud result. Your local record is unchanged.";
+"選擇要繼續的拍攝" = "Choose a capture";
+"照片 %@" = "Photo %@";
+"關閉清單" = "Close list";
