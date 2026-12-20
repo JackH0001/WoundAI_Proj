@@ -2646,7 +2646,9 @@ extension LiteNativeSessionTests {
         let afterSignIn = await wire.counts()
         await vm.recognitionAccountDismissed()
         await vm.resumePendingRecognition()
-        XCTAssertEqual(vm.note, "可用這張照片繼續雲端辨識，也可以直接在手機圈選。")
+        XCTAssertEqual(vm.note, "已登入，照片尚未送出。您可以送出辨識，也可以在手機圈選。")
+        XCTAssertEqual(vm.recognitionButtonTitle, "送出原照片繼續辨識")
+        XCTAssertEqual(LiteCaptureCopy(locale: Locale(identifier:"en")).message(try XCTUnwrap(vm.note)), "Signed in. Your photo hasn’t been sent. Send it for analysis or outline it on your phone.")
         XCTAssertEqual(vm.draft, draft)
         let afterReturn = await wire.counts()
         XCTAssertEqual(afterReturn, afterSignIn)
@@ -2840,6 +2842,38 @@ extension LiteNativeSessionTests {
         XCTAssertEqual(counts["service/prepare"], 1)
         XCTAssertNil(counts["service/run"])
         XCTAssertNil(counts["service/status"])
+    }
+
+    func testRecognitionReturnActionIsBoundToPhotoAndSignedInAccount() async throws {
+        let path = captureFiles(); defer { try? FileManager.default.removeItem(at: path) }
+        let wire = try SessionWire(), files = LiteCaptureDraftStore(directory: path)
+        let draft = try await captureFixture(wire, in: files)
+        let session = try runtime(wire, SessionJournal(), captures: files)
+        let store = LiteStore(fileURL: path.appendingPathComponent("index.json"))
+        let vm = LiteMeasureVM(native: session)
+        await vm.restoreDraft(draft.id, in: store)
+        XCTAssertEqual(vm.recognitionButtonTitle, "使用個人雲端辨識")
+        await vm.recognizeNative(fromButton: true)
+        vm.showRecognitionAccount = false
+        await vm.recognitionAccountDismissed()
+        XCTAssertEqual(vm.recognitionButtonTitle, "使用個人雲端辨識")
+        await vm.recognizeNative(fromButton: true)
+        let message = await session.signInFromSettings(returnToCapture: { vm.showRecognitionAccount = false })
+        XCTAssertEqual(message, "已登入個人服務。")
+        await vm.recognitionAccountDismissed()
+        XCTAssertEqual(vm.recognitionButtonTitle, "送出原照片繼續辨識")
+        await session.identity.signOut()
+        XCTAssertEqual(vm.recognitionButtonTitle, "使用個人雲端辨識")
+        await vm.recognizeNative(fromButton: true)
+        _ = await session.signInFromSettings(returnToCapture: { vm.showRecognitionAccount = false })
+        await vm.recognitionAccountDismissed()
+        XCTAssertEqual(vm.recognitionButtonTitle, "送出原照片繼續辨識")
+        let other = try await files.create(jpeg: draft.jpeg, depth: captureDepth(), id: UUID(), now: Date())
+        await vm.restoreDraft(other.id, in: store)
+        XCTAssertEqual(vm.draft, other)
+        XCTAssertEqual(vm.recognitionButtonTitle, "使用個人雲端辨識")
+        let requests = await wire.counts()
+        XCTAssertFalse(requests.keys.contains { $0.hasPrefix("service/") })
     }
 
     func testDismissWithoutSigningInThenOutlineTheSameDraftOffline() async throws {

@@ -46,6 +46,8 @@ final class LiteMeasureVM: ObservableObject {
     @Published var manualEditor: ManualEditor?
     @Published private(set) var manualSaveProblem: String?
     private var recognitionAwaitingTap: Int?
+    // Presentation only. Returning from sign-in never grants permission to send a photo.
+    private var recognitionReturnAccountGeneration: Int?
     private static let recognitionSignInPrompt = "請先開啟個人服務完成登入。回到量測後，可用同一張照片繼續辨識。"
     private static let pendingRegistrationPrompt = "請續接裝置登記並登入，完成後會回到這張照片。"
     private static let unreadableRegistrationPrompt = "暫時無法讀取這部裝置的登記。請解鎖後再點辨識，或先在手機圈選。"
@@ -454,7 +456,10 @@ final class LiteMeasureVM: ObservableObject {
         if serviceResult?.needsStatusCheck == true { return "查詢這次辨識結果" }
         switch serviceResult?.next {
         case "run", "prepare", "recover", "resubmit": return "送出原照片繼續辨識"
-        case nil: return "使用個人雲端辨識"
+        case nil:
+            if recognitionAwaitingTap == gen, let account = recognitionReturnAccountGeneration,
+               native?.identity.generation == account { return "送出原照片繼續辨識" }
+            return "使用個人雲端辨識"
         default: return "繼續辨識這張照片"
         }
     }
@@ -501,6 +506,7 @@ final class LiteMeasureVM: ObservableObject {
             guard sameCapture(), accountGeneration == native.identity.generation else { return }
             switch access {
             case .account(.signedOut), .pendingRegistration:
+                recognitionReturnAccountGeneration = nil
                 recognitionAwaitingTap = generation
                 if case .pendingRegistration = access { note = Self.pendingRegistrationPrompt }
                 else { note = Self.recognitionSignInPrompt }
@@ -592,7 +598,12 @@ final class LiteMeasureVM: ObservableObject {
                 note = result.requiresManualStatusCheck || result.retryAt > native.identity.now().timeIntervalSince1970
                     ? result.message : "請點「查詢這次辨識結果」查看進度。查詢不會重送照片。"
             } else {
-                note = serviceResult?.continuationPrompt ?? "可用這張照片繼續雲端辨識，也可以直接在手機圈選。"
+                if let serviceResult {
+                    note = serviceResult.continuationPrompt
+                } else {
+                    recognitionReturnAccountGeneration = accountGeneration
+                    note = "已登入，照片尚未送出。您可以送出辨識，也可以在手機圈選。"
+                }
             }
         case .account(.signedOut): note = "照片已保存在手機。可自行圈選，或登入後使用雲端辨識。"
         case .pendingRegistration: note = "裝置登記仍待續接。照片已存在手機，可先圈選，或點辨識返回個人服務。"
