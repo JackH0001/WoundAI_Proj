@@ -127,7 +127,12 @@ def check_owner(plan_raw, expected_sha256, revision, settings_raw, service, *, c
              "outside approved owner-review window")
         internal["LITE_INTERNAL_REVIEW_UNTIL"] = str(until)
     else:
-        need(mode == "owner-only" and set(owner) == {"mode", "installation_sha256", "account_sha256"},
+        fields = {"mode", "installation_sha256", "account_sha256"}
+        if "observe_inference" in owner:
+            need(owner["observe_inference"] is True, "owner counter requires explicit opt-in")
+            fields.add("observe_inference")
+            internal["LITE_INTERNAL_OBSERVE_INFERENCE"] = "1"
+        need(mode == "owner-only" and set(owner) == fields,
              "expected owner-only installation and account")
         account = owner["account_sha256"]
         need(isinstance(account, str) and re.fullmatch(r"[0-9a-f]{64}", account), "invalid account pin")
@@ -139,6 +144,8 @@ def check_owner(plan_raw, expected_sha256, revision, settings_raw, service, *, c
         finished_at = clock()
         need(observed_at <= finished_at < until, "owner-review window changed during check")
         result["seconds_remaining"] = until - int(finished_at)
+    if "observe_inference" in owner:
+        result["observe_inference"] = True
     result["owner_mode"] = mode
     return result
 

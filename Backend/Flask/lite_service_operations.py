@@ -213,6 +213,8 @@ class ServiceOperations:
         # The native worker has two HTTP threads. Leave one available for status
         # and account requests while the other decodes an image or runs the model.
         self._model_slot = threading.Lock()
+        # Bound only by the internal owner Sandbox startup, never an HTTP flag.
+        self.observe_inference = None
         self.recovery=None
         if recovery_store is not None:
             from lite_service_recovery import ServiceRecovery
@@ -425,12 +427,15 @@ class ServiceOperations:
             except ImageRejected:
                 self.ledger.cancel_unstarted(ticket,digest(['preflight_rejected',v['image_sha256']]))
                 raise
+            inference, save = self.inference, self.store.compare_exchange
+            if self.observe_inference is not None:
+                inference, save = self.observe_inference(self, installation, subject)
             if not self.ledger.claim(ticket,v['worker']):return self.status(installation,operation)
             # Unknown execution after a claim stays pending. A validated
             # result over the wire limit follows the same durable write-before-
             # settlement path as a mask, without retaining any partial outline.
             self.accounts.require_active(account)
-            try:result=self.inference.infer(rgb)
+            try:result=inference.infer(rgb)
             except RasterResultTooComplex:result=complexity_marker(v)
         finally:
             self._model_slot.release()
@@ -442,6 +447,6 @@ class ServiceOperations:
                 if current['result_sha256']!=result_hash:raise StateUnavailable('result conflict')
                 break
             current['result']=result;current['result_sha256']=result_hash
-            if self.store.compare_exchange(self.key(subject,operation),revision,current):break
+            if save(self.key(subject,operation),revision,current):break
         else:raise StateUnavailable('result commit contention')
         return self.status(installation,operation)

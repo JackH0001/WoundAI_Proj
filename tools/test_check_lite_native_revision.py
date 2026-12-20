@@ -463,6 +463,29 @@ class OwnerServingTests(ServingFixture, unittest.TestCase):
         self.env[-3]["value"] = "owner-only"
         self.env[-1] = {"name": "LITE_INTERNAL_ACCOUNT_SHA256", "value": "d" * 64}
 
+    def test_observation_requires_the_exact_pinned_owner_plan_and_setting(self):
+        self.owner["observe_inference"] = True
+        with self.assertRaises(Mismatch):
+            self.verify()
+        self.activate()
+        self.assertNotIn("observe_inference", self.verify())
+        self.owner["observe_inference"] = True
+        with self.assertRaises(Mismatch):
+            self.verify()
+        self.env.append({"name": "LITE_INTERNAL_OBSERVE_INFERENCE", "value": "1"})
+        self.assertIs(self.verify()["observe_inference"], True)
+        self.env[-1]["value"] = "0"
+        with self.assertRaises(Mismatch):
+            self.verify()
+        self.env[-1]["value"] = "1"
+        for invalid in (1, "1", False, None):
+            self.owner["observe_inference"] = invalid
+            with self.assertRaises(Mismatch):
+                self.verify()
+        self.owner.pop("observe_inference")
+        with self.assertRaises(Mismatch):
+            self.verify()
+
     def test_two_stages_report_observed_route_without_participant_pins(self):
         result = self.verify()
         self.assertEqual((result["owner_mode"], result["seconds_remaining"]), ("owner-review", 3599))

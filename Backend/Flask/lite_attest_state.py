@@ -146,17 +146,19 @@ class GCSStateStore:
             # A 404 after metadata is a lost generation, never a missing key.
             raise StateUnavailable('security state read failed') from exc
 
-    def compare_exchange(self, key_id, expected_revision, state):
-        return self._compare_exchange(key_id, expected_revision, state, attempts=4)
+    def compare_exchange(self, key_id, expected_revision, state, *, metadata=None):
+        return self._compare_exchange(key_id, expected_revision, state, attempts=4, metadata=metadata)
 
     def compare_exchange_once(self, key_id, expected_revision, state):
         """Send one conditional upload, including when GCS responds with 429."""
         return self._compare_exchange(key_id, expected_revision, state, attempts=1)
 
-    def _compare_exchange(self, key_id, expected_revision, state, *, attempts):
+    def _compare_exchange(self, key_id, expected_revision, state, *, attempts, metadata=None):
         name = self._name(key_id); _revision(expected_revision, creating=True); data = _encode(state)
         try:
             blob = self.bucket.blob(name)
+            if metadata is not None:
+                blob.metadata = metadata
             # GCS can throttle repeated mutations of the same journal object.
             # Retry only an explicit 429, with bounded backoff and the ORIGINAL
             # generation/data. Never rebase here or retry an unknown outcome.
