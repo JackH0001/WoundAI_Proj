@@ -998,7 +998,6 @@ private actor SessionWire: LiteAuthenticatedTransport {
     }
 
     func testOwnerPendingReviewCannotBeReplacedByRestorePurchaseOrCapture() async throws {
-        guard LiteNativeBuild.showsOwnerReview else { throw XCTSkip("Owner Sandbox only") }
         let wire = try SessionWire(), apple = SessionApple(), kit = SessionStoreKit()
         let session = try runtime(wire, SessionJournal(), apple: apple, storeKit: kit)
         await session.checkExistingRegistration()
@@ -1006,16 +1005,25 @@ private actor SessionWire: LiteAuthenticatedTransport {
         _ = await session.signInFromSettings()
         let pending = await wire.counts()
         XCTAssertEqual(pending["account/confirm"], 1)
-        await session.prepareForPurchase(.restore)
-        await session.prepareForPurchase(.subscribe)
-        let message = await session.signInFromSettings(returnToCapture: { XCTFail("unexpected return") })
-        XCTAssertTrue(message?.contains("仍待核對") == true)
-        let after = await wire.counts()
-        XCTAssertEqual(after, pending)
-        XCTAssertEqual(apple.calls, 1)
+        if LiteNativeBuild.showsOwnerReview {
+            await session.prepareForPurchase(.restore)
+            await session.prepareForPurchase(.subscribe)
+            let message = await session.signInFromSettings(returnToCapture: { XCTFail("unexpected return") })
+            XCTAssertTrue(message?.contains("仍待核對") == true)
+            let after = await wire.counts()
+            XCTAssertEqual(after, pending)
+            XCTAssertEqual(apple.calls, 1)
+        } else {
+            // General builds may explicitly sign in again. Pending approval never authorizes StoreKit.
+            await session.prepareForPurchase(.restore)
+            let after = await wire.counts()
+            XCTAssertEqual(after, ["registration": 0, "account/challenge": 2, "account/confirm": 2])
+            XCTAssertEqual(apple.calls, 2)
+        }
         XCTAssertEqual(kit.buys + kit.restores + kit.finishes, 0)
         await wire.awaitOwnerReview(false)
         let confirmation = await session.identity.pendingReviewForSignIn()
+        XCTAssertEqual(confirmation != nil, LiteNativeBuild.showsOwnerReview)
         let done = await session.signInFromSettings(replacing: confirmation)
         XCTAssertEqual(done, "已登入個人服務。")
         let balance = try await session.personalBalance()
@@ -1214,7 +1222,6 @@ private actor SessionWire: LiteAuthenticatedTransport {
     }
 
     func testFirstEnrollmentBudgetShowsWaitInSettingsAndOfferBeforeApple() async throws {
-        guard !LiteNativeBuild.showsOwnerReview else { throw XCTSkip("Fresh enrollment is restricted in the owner build") }
         for path in ["/attest/challenge","/attest/register"] {
             let http=AttestHTTPDouble()
             let attest=try LiteAttestClient(origin: origin,audience:"lite-test",device:AttestDeviceDouble(),persistence:AttestMemory(),transport:http,
@@ -1226,6 +1233,20 @@ private actor SessionWire: LiteAuthenticatedTransport {
                 now:{Date(timeIntervalSince1970:Double(sessionTime))})
             await http.limitNextRequest(to:path,header:20,body:20)
             let feedback = await session.signInFromSettings(returnToCapture:{XCTFail("No session yet")})
+            if LiteNativeBuild.showsOwnerReview {
+                XCTAssertEqual(feedback, "目前無法連上個人服務。請稍後再試。")
+                XCTAssertEqual(session.registration, .required)
+                let fromSettings = await session.signInFromSettings()
+                XCTAssertNil(fromSettings)
+                let requests = await http.challenges
+                let submitted = await http.registrations
+                let counts = await wire.counts()
+                XCTAssertEqual(requests, 0)
+                XCTAssertTrue(submitted.isEmpty)
+                XCTAssertEqual(counts, ["registration": 0])
+                XCTAssertEqual(kit.restores + kit.buys + apple.calls, 0)
+                continue
+            }
             let localized = session.presentationSignInStatus(try XCTUnwrap(feedback),locale:Locale(identifier:"en"))
             XCTAssertTrue(localized.contains("20 seconds"),localized)
             let pending = path == "/attest/register"

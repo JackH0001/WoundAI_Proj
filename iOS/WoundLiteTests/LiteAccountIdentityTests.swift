@@ -242,7 +242,6 @@ private actor IdentityJournal:LiteServiceJournal {
     }
 
     func testOwnerSignInTapCannotResumeAcrossLocalSignOut() async throws {
-        guard LiteNativeBuild.showsOwnerReview else { throw XCTSkip("Owner Sandbox only") }
         let (s, p, j, m) = setup()
         s.owner = String(repeating: "a", count: 32)
         s.ownerReview = true
@@ -251,7 +250,7 @@ private actor IdentityJournal:LiteServiceJournal {
             XCTAssertNil(request)
             fresh += 1
         }
-        XCTAssertEqual(fresh, 1)
+        XCTAssertEqual(fresh, LiteNativeBuild.showsOwnerReview ? 1 : 0)
         await m.signIn()
         let tap = m.generation
         var confirmations = 0
@@ -259,9 +258,14 @@ private actor IdentityJournal:LiteServiceJournal {
             XCTAssertNotNil(request)
             confirmations += 1
         }
-        XCTAssertEqual(confirmations, 1)
-        s.onInstallation = {
-            s.onInstallation = nil
+        XCTAssertEqual(confirmations, LiteNativeBuild.showsOwnerReview ? 1 : 0)
+        if LiteNativeBuild.showsOwnerReview {
+            s.onInstallation = {
+                s.onInstallation = nil
+                await m.signOut()
+            }
+        } else {
+            // General builds must not even start an owner lookup. End the session explicitly.
             await m.signOut()
         }
         await m.resolveOwnerSignInTap(at: tap) { _ in XCTFail("continued across logout") }
@@ -274,7 +278,6 @@ private actor IdentityJournal:LiteServiceJournal {
     }
 
     func testOwnerReviewRepeatedTapKeepsTheCurrentExportAfterRelaunch() async throws {
-        guard LiteNativeBuild.showsOwnerReview else { throw XCTSkip("Owner Sandbox only") }
         let (s, p, j, m) = setup()
         s.owner = String(repeating: "a", count: 32)
         s.ownerReview = true
@@ -285,7 +288,12 @@ private actor IdentityJournal:LiteServiceJournal {
         let restarted = LiteAccountIdentityStore(service: s, provider: p, journal: j,
             now: { Date(timeIntervalSince1970: Double(identityNow)) })
         p.cancel = true
-        await restarted.signIn()
+        if LiteNativeBuild.showsOwnerReview {
+            await restarted.signIn()
+        } else {
+            await restarted.resolveOwnerSignInTap(at: restarted.generation) { _ in XCTFail("private prompt exposed") }
+            await restarted.retry()
+        }
         XCTAssertEqual(s.challenges, 1)
         XCTAssertEqual(p.calls, 1)
         XCTAssertEqual(s.confirms, 1)
@@ -298,22 +306,32 @@ private actor IdentityJournal:LiteServiceJournal {
     }
 
     func testOwnerReviewOldConfirmationCannotReplaceAnotherRequestOrSignInAfterLogout() async throws {
-        guard LiteNativeBuild.showsOwnerReview else { throw XCTSkip("Owner Sandbox only") }
         let (s, p, j, m) = setup()
         s.owner = String(repeating: "b", count: 32)
         s.ownerReview = true
         await m.signIn()
         let first = await m.pendingReviewForSignIn()
-        XCTAssertNotNil(first)
+        XCTAssertEqual(first != nil, LiteNativeBuild.showsOwnerReview)
+        let firstTap = m.generation
         await m.signIn(replacing: first)
         let second = try await m.ownerReviewReference()
         XCTAssertEqual(s.challenges, 2)
-        await m.signIn(replacing: first)
+        if let first {
+            await m.signIn(replacing: first)
+        } else {
+            await m.resolveOwnerSignInTap(at: firstTap) { _ in XCTFail("old tap issued a request") }
+        }
         let after = try await m.ownerReviewReference()
         XCTAssertEqual(second, after)
         let pending = await m.pendingReviewForSignIn()
+        XCTAssertEqual(pending != nil, LiteNativeBuild.showsOwnerReview)
+        let secondTap = m.generation
         await m.signOut()
-        await m.signIn(replacing: pending)
+        if let pending {
+            await m.signIn(replacing: pending)
+        } else {
+            await m.resolveOwnerSignInTap(at: secondTap) { _ in XCTFail("tap survived logout") }
+        }
         XCTAssertEqual(p.calls, 2)
         XCTAssertEqual(s.challenges, 2)
         let row = try await accountRow(s, j)
@@ -321,14 +339,19 @@ private actor IdentityJournal:LiteServiceJournal {
     }
 
     func testOwnerReviewConfirmationCannotCrossInstallation() async throws {
-        guard LiteNativeBuild.showsOwnerReview else { throw XCTSkip("Owner Sandbox only") }
         let (s, p, _, m) = setup()
         s.ownerReview = true
         await m.signIn()
         let request = await m.pendingReviewForSignIn()
-        XCTAssertNotNil(request)
+        XCTAssertEqual(request != nil, LiteNativeBuild.showsOwnerReview)
         s.owner = "other-installation"
-        await m.signIn(replacing: request)
+        if let request {
+            await m.signIn(replacing: request)
+        } else {
+            let other = await m.pendingReviewForSignIn()
+            XCTAssertNil(other)
+            await m.resolveOwnerSignInTap(at: m.generation) { _ in XCTFail("private prompt on another installation") }
+        }
         XCTAssertEqual(p.calls, 1)
         XCTAssertEqual(s.challenges, 1)
     }
