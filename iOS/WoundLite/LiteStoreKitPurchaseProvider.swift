@@ -14,7 +14,14 @@ enum LiteNativePurchaseEnvironment: String {
 /// Native purchase adapter for the candidate service and the local StoreKit lab.
 @MainActor final class LiteStoreKitPurchaseProvider: LitePurchaseProvider {
     private var transactions:[String:Transaction]=[:]
-    private var finishedEntitlements: [String: Date] = [:]
+    // StoreKit can redeliver an active transaction as unfinished after sync.
+    // Keep that distinction for display only. Neither snapshot grants service access.
+    private struct Entitlement {
+        let event: LitePurchaseEvent
+        let deadline: Date
+        let unfinished: Bool
+    }
+    private var entitlements: [String: Entitlement] = [:]
     private var quotedProduct: (offer: LiteMonthlyOffer, item: Product)?
     private let environment: AppStore.Environment
     let supportsNewSubscriptions: Bool
@@ -97,12 +104,17 @@ enum LiteNativePurchaseEnvironment: String {
         return try existingEvent(verifiedEnvironment: signedEnvironment) { try event(result) }
     }
 
-    func unfinished() async throws -> [LitePurchaseEvent] {
-        var out:[LitePurchaseEvent]=[]
+    private func unfinishedSnapshot() async throws -> [(event: LitePurchaseEvent, expires: Date?)] {
+        var out: [(LitePurchaseEvent, Date?)] = []
         for await result in Transaction.unfinished {
-            if let parsed = try existingEvent(result) { out.append(parsed) }
+            if let parsed = try existingEvent(result), case .verified(let item) = result {
+                out.append((parsed, item.revocationDate == nil ? item.expirationDate : nil))
+            }
         }
         return out
+    }
+    func unfinished() async throws -> [LitePurchaseEvent] {
+        try await unfinishedSnapshot().map { $0.event }
     }
     func restore() async throws -> [LitePurchaseEvent] {
         try await AppStore.sync() // Only invoked by explicit restore button.
@@ -110,24 +122,37 @@ enum LiteNativePurchaseEnvironment: String {
     }
     func knownPurchases() async throws -> [LitePurchaseEvent] {
         var out:[String:LitePurchaseEvent]=[:]
-        var deadlines: [String: Date] = [:]
+        var snapshot: [String: Entitlement] = [:]
         for await result in Transaction.currentEntitlements {
             if let parsed = try existingEvent(result) {
                 out[parsed.transaction] = parsed
-                if case .verified(let transaction) = result, transaction.revocationDate == nil {
-                    deadlines[parsed.transaction] = transaction.expirationDate
+                if case .verified(let transaction) = result, transaction.revocationDate == nil,
+                   let expiration = transaction.expirationDate {
+                    snapshot[parsed.transaction] = Entitlement(event: parsed, deadline: expiration, unfinished: false)
                 }
             }
         }
-        for e in try await unfinished() {
-            out[e.transaction]=e
-            deadlines.removeValue(forKey: e.transaction)
+        for (e, expires) in try await unfinishedSnapshot() {
+            out[e.transaction] = e
+            guard let active = snapshot.removeValue(forKey: e.transaction),
+                  active.event.sameTransaction(as: e), let expiration = expires else { continue }
+            snapshot[e.transaction] = Entitlement(event: e, deadline: min(active.deadline, expiration), unfinished: true)
         }
-        finishedEntitlements = deadlines
+        entitlements = snapshot
         return out.values.sorted{$0.transaction<$1.transaction}
     }
     func finishedEntitlementDeadline(for event: LitePurchaseEvent) -> Date? {
-        finishedEntitlements[event.transaction]
+        guard let value = entitlements[event.transaction], !value.unfinished,
+              value.event.sameTransaction(as: event) else { return nil }
+        return value.deadline
+    }
+    func unfinishedEntitlementDeadline(for event: LitePurchaseEvent) -> Date? {
+        guard let value = entitlements[event.transaction], value.unfinished,
+              value.event.sameTransaction(as: event), let cached = transactions[event.transaction],
+              cached.revocationDate == nil, let expiration = cached.expirationDate,
+              cached.appAccountToken?.uuidString.lowercased() == event.token,
+              String(cached.originalID) == event.original else { return nil }
+        return min(value.deadline, expiration)
     }
     func updates() -> AsyncStream<LitePurchaseUpdate> {
         AsyncStream { continuation in
@@ -137,7 +162,7 @@ enum LiteNativePurchaseEnvironment: String {
                     do {
                         if let parsed = try self.existingEvent(r) {
                             if case .verified(let transaction) = r, transaction.revocationDate != nil {
-                                self.finishedEntitlements.removeValue(forKey: parsed.transaction)
+                                self.entitlements.removeValue(forKey: parsed.transaction)
                                 continuation.yield(.revoked(parsed))
                             } else {
                                 continuation.yield(.event(parsed))

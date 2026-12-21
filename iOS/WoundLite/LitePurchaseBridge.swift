@@ -180,12 +180,14 @@ enum LitePurchaseUpdate: Sendable { case event(LitePurchaseEvent), revoked(LiteP
     func updates() -> AsyncStream<LitePurchaseUpdate>
     func finish(_ event: LitePurchaseEvent) async throws
     func finishedEntitlementDeadline(for event: LitePurchaseEvent) -> Date?
+    func unfinishedEntitlementDeadline(for event: LitePurchaseEvent) -> Date?
 }
 
 extension LitePurchaseProvider {
     // Purely synthetic providers have no camera. StoreKit checks the device itself.
     var supportsNewSubscriptions: Bool { true }
     func finishedEntitlementDeadline(for event: LitePurchaseEvent) -> Date? { nil }
+    func unfinishedEntitlementDeadline(for event: LitePurchaseEvent) -> Date? { nil }
 }
 
 /// Server acknowledgment is persisted before StoreKit finish. No local paid flag.
@@ -281,7 +283,17 @@ extension LitePurchaseProvider {
     @Published private(set) var offer: LiteMonthlyOffer?
     @Published private(set) var loadingOffer = false
     @Published private(set) var confirmedUpdates = 0
+    enum PurchaseReview: Equatable {
+        case activeSubscription, unfinishedTransaction
+        var title: String {
+            switch self {
+            case .activeSubscription: return "Apple 訂閱有效，待服務確認"
+            case .unfinishedTransaction: return "交易待核對"
+            }
+        }
+    }
     private struct PendingAssociation {
+        let review: PurchaseReview
         let account: LiteNativeSession.PurchaseAccount
         let transaction: String
         let original: String
@@ -291,9 +303,27 @@ extension LitePurchaseProvider {
     private var associationRevision = 0
     // Reject an older entitlement lookup after a verified revocation arrives.
     private var revocationRevision = 0
+    func purchaseReview(for account: LiteNativeSession.PurchaseAccount, at date: Date) -> PurchaseReview? {
+        guard let pendingAssociation, pendingAssociation.account == account,
+              accountGeneration() == account.generation, date < pendingAssociation.deadline else { return nil }
+        return pendingAssociation.review
+    }
     func awaitsAssociation(for account: LiteNativeSession.PurchaseAccount, at date: Date) -> Bool {
-        guard let pendingAssociation else { return false }
-        return pendingAssociation.account == account && accountGeneration() == account.generation && date < pendingAssociation.deadline
+        purchaseReview(for: account, at: date) == .activeSubscription
+    }
+    private func review(_ event: LitePurchaseEvent, for account: LiteNativeSession.PurchaseAccount) -> PendingAssociation? {
+        guard event.token == account.token else { return nil }
+        let kind: PurchaseReview, deadline: Date
+        if let active = provider.finishedEntitlementDeadline(for: event) {
+            kind = .activeSubscription
+            deadline = active
+        } else if let pending = provider.unfinishedEntitlementDeadline(for: event) {
+            kind = .unfinishedTransaction
+            deadline = pending
+        } else { return nil }
+        guard now() < deadline else { return nil }
+        return PendingAssociation(review: kind, account: account, transaction: event.transaction,
+                                  original: event.original, deadline: deadline)
     }
     let service: any LitePurchaseService, provider: any LitePurchaseProvider, journal: any LiteServiceJournal
     private let now: () -> Date
@@ -387,18 +417,20 @@ extension LitePurchaseProvider {
         try checkAccount(generation)
         return c
     }
-    private func process(_ event:LitePurchaseEvent,using supplied:LitePurchaseContext?=nil, generation: Int) async throws {
+    private func process(_ event: LitePurchaseEvent, using supplied: LitePurchaseContext? = nil,
+                         generation: Int, restoreRevision: Int? = nil) async throws {
         let account = LiteNativeSession.PurchaseAccount(generation: generation, token: event.token)
         if await waiting(for: account) { return }
         do {
-            try await processTransaction(event, using: supplied, generation: generation)
+            try await processTransaction(event, using: supplied, generation: generation, restoreRevision: restoreRevision)
         } catch let wait as LiteServiceBudgetWait {
             let finished = provider.finishedEntitlementDeadline(for: event).map { now() < $0 } == true
             await remember(wait, for: account, action: finished ? .restore : .unfinished)
             throw wait
         }
     }
-    private func processTransaction(_ event:LitePurchaseEvent,using supplied:LitePurchaseContext?, generation: Int) async throws {
+    private func processTransaction(_ event: LitePurchaseEvent, using supplied: LitePurchaseContext?,
+                                    generation: Int, restoreRevision: Int?) async throws {
         try checkAccount(generation)
         let owner=try await service.installation()
         // A saved acknowledgment is scoped to the original service account.
@@ -408,11 +440,31 @@ extension LitePurchaseProvider {
             try event.validate(supplied)
         }
         let key=transactionKey(event.transaction, environment: event.environment, installation: owner)
-        guard processing.insert(key).inserted else { return }
+        // A listener can be rechecking this very same receipt while the
+        // user syncs. Only an explicit restore may follow it, and it must
+        // read the completed journal entry rather than retry confirmation.
+        let followingListener = processing.contains(key)
+        if followingListener {
+            guard let revision = restoreRevision, let supplied else { return }
+            let deadline = ContinuousClock.now + .seconds(2)
+            while processing.contains(key) {
+                guard ContinuousClock.now < deadline else { throw LitePurchaseFailure.unavailable }
+                try await Task.sleep(for: .milliseconds(25))
+            }
+            try Task.checkCancellation()
+            try checkAccount(generation)
+            guard revision == revocationRevision, supplied.isCurrent(at: now()) else {
+                throw LitePurchaseFailure.unavailable
+            }
+        }
+        processing.insert(key)
         defer { processing.remove(key) }
         var old: Data?, record: LitePurchaseCheckpoint
         if let saved = try await savedEvent(event.transaction, environment: event.environment, installation: owner) {
             (old, record) = saved
+            if followingListener && (!record.finished || record.acknowledgment == nil) {
+                throw LitePurchaseFailure.unavailable
+            }
             guard record.event?.sameTransaction(as: event) == true else { throw LitePurchaseFailure.accountMismatch }
             if let supplied, record.context.account_sha256 != supplied.account_sha256 {
                 throw LitePurchaseFailure.accountMismatch
@@ -424,6 +476,7 @@ extension LitePurchaseProvider {
                 guard current == record.context else { throw LitePurchaseFailure.accountMismatch }
             }
         } else {
+            guard !followingListener else { throw LitePurchaseFailure.unavailable }
             let c:LitePurchaseContext
             if let supplied { c=supplied } else { c=try await context(generation: generation) }
             try event.validate(c)
@@ -443,6 +496,26 @@ extension LitePurchaseProvider {
             try Task.checkCancellation()
             try await provider.finish(event)
             record.finished=true;_=try await save(key,old,record)
+        } else if let revision = restoreRevision, let supplied, record.acknowledgment != nil,
+                  provider.unfinishedEntitlementDeadline(for: event).map({ now() < $0 }) == true {
+            // An explicit Apple sync can put an acknowledged purchase back in
+            // the queue. Finish only that redelivery, never purchase or confirm again.
+            let pending = try await provider.unfinished()
+            let matchingID = pending.filter { $0.transaction == event.transaction }
+            guard matchingID.allSatisfy({ $0.sameTransaction(as: event) }) else {
+                throw LitePurchaseFailure.accountMismatch
+            }
+            if let redelivery = matchingID.first {
+                try redelivery.validate(supplied)
+                guard try await service.installation() == owner else { throw LitePurchaseFailure.accountMismatch }
+                try checkAccount(generation)
+                try Task.checkCancellation()
+                guard revision == revocationRevision, supplied.isCurrent(at: now()),
+                      provider.unfinishedEntitlementDeadline(for: redelivery).map({ now() < $0 }) == true else {
+                    throw LitePurchaseFailure.unavailable
+                }
+                try await provider.finish(redelivery)
+            }
         }
         try checkAccount(generation)
         confirmedUpdates += 1
@@ -483,29 +556,31 @@ extension LitePurchaseProvider {
         show(text, for: account)
     }
     private func reconcileKnown(_ events: [LitePurchaseEvent], using context: LitePurchaseContext, generation: Int,
-                                snapshotRevision: Int) async {
+                                snapshotRevision: Int, explicitRestore: Bool = false) async {
         let account = LiteNativeSession.PurchaseAccount(generation: generation, token: context.app_account_token)
         do {
             // A complete, verified StoreKit snapshot can invalidate an old local hint
             // even when its only transaction belongs to a different service account.
-            if let pendingAssociation, pendingAssociation.account == account,
-               !events.contains(where: { $0.token == account.token && $0.original == pendingAssociation.original &&
-                   provider.finishedEntitlementDeadline(for: $0).map { now() < $0 } == true }) {
-                self.pendingAssociation = nil
-                await persistRetry(nil, original: pendingAssociation.original, context: context)
+            if let previous = pendingAssociation, previous.account == account, revocationRevision == snapshotRevision {
+                let match = events.first { $0.token == account.token && $0.original == previous.original &&
+                    $0.transaction == previous.transaction }
+                pendingAssociation = match.flatMap { review($0, for: account) }
+                if pendingAssociation == nil {
+                    await persistRetry(nil, original: previous.original, context: context)
+                }
             }
             // Validate the whole batch before confirming or finishing any transaction.
             for event in events { try event.validate(context) }
             for event in events {
                 do {
-                    try await process(event, using: context, generation: generation)
+                    try await process(event, using: context, generation: generation,
+                                      restoreRevision: explicitRestore ? snapshotRevision : nil)
                 } catch let error where (error as? LitePurchaseFailure) == .associationServiceUnavailable ||
                         error is LiteAppVerificationFailure || error is LiteServiceBudgetWait || error is LiteTestAccessDenial {
                     if !Task.isCancelled, accountGeneration() == generation, revocationRevision == snapshotRevision,
                        context.isCurrent(at: now()),
-                       let deadline = provider.finishedEntitlementDeadline(for: event), now() < deadline {
-                        pendingAssociation = PendingAssociation(account: account, transaction: event.transaction,
-                                                                original: event.original, deadline: deadline)
+                       let current = review(event, for: account) {
+                        pendingAssociation = current
                         await persistRetry(event.transaction, original: event.original, context: context)
                     }
                     throw error
@@ -551,8 +626,8 @@ extension LitePurchaseProvider {
         }
     }
 
-    /// A free service balance may arrive after relaunch while a finished Apple
-    /// transaction still needs an explicit restore. This only reads local evidence.
+    /// Rebuild only a display hint after relaunch and only from a fresh
+    /// StoreKit snapshot. A saved pointer alone never establishes entitlement.
     func checkSavedAssociation(for account: LiteNativeSession.PurchaseAccount) async throws {
         let revision = associationRevision, revocations = revocationRevision
         try checkAccount(account.generation)
@@ -577,9 +652,8 @@ extension LitePurchaseProvider {
         var candidate: PendingAssociation?
         for event in events where event.token == account.token && event.original == original.original {
             try event.validate(pointer.context)
-            guard let deadline = provider.finishedEntitlementDeadline(for: event), deadline > now() else { continue }
-            candidate = PendingAssociation(account: account, transaction: event.transaction,
-                                           original: event.original, deadline: deadline)
+            guard let current = review(event, for: account) else { continue }
+            candidate = current
             break
         }
         guard try await service.installation() == owner else { throw LitePurchaseFailure.accountMismatch }
@@ -648,7 +722,7 @@ extension LitePurchaseProvider {
             // StoreKit may already have a transaction before this attempt to buy.
             // Never present another service account's transaction as the caller's.
             let existing = known.contains { account == nil || $0.token == account?.token }
-                || account.map { awaitsAssociation(for: $0, at: now()) } == true
+                || account.map { purchaseReview(for: $0, at: now()) != nil } == true
             show(existing ? denial.transactionMessage : denial.beforePaymentMessage, for: account)
             return
         }
@@ -790,7 +864,7 @@ extension LitePurchaseProvider {
             message = "目前沒有找到可恢復的訂閱。若已訂閱，請在「管理 Apple 訂閱」確認購買帳號後再試。"
             return
         }
-        await reconcileKnown(events, using: c, generation: generation, snapshotRevision: snapshotRevision)
+        await reconcileKnown(events, using: c, generation: generation, snapshotRevision: snapshotRevision, explicitRestore: true)
     }
     func reconcile(reportEmpty: Bool = true, accountToken: String? = nil,
                    for account: LiteNativeSession.PurchaseAccount? = nil) async {

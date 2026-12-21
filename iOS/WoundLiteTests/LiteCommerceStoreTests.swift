@@ -44,6 +44,27 @@ private func requireLocalDistribution(_ environment: AppStore.Environment, bundl
 }
 
 final class LiteCommerceStoreTests: XCTestCase {
+    // A simulated purchase may return before the entitlement sequence has
+    // published that purchase. Do not expire or restore a stale snapshot.
+    @MainActor private func verifiedPurchase(_ session: SKTestSession) async throws -> Transaction {
+        let history = session.allTransactions()
+        XCTAssertEqual(history.count, 1)
+        let id = try XCTUnwrap(history.first?.identifier)
+        let deadline = ContinuousClock.now + .seconds(4)
+        repeat {
+            for await result in Transaction.currentEntitlements {
+                guard case .verified(let transaction) = result, transaction.environment == .xcode,
+                      String(transaction.id) == String(id), transaction.revocationDate == nil,
+                      transaction.productID == LiteCommerceStore.productID,
+                      let end = transaction.expirationDate, end > Date() else { continue }
+                return transaction
+            }
+            try await Task.sleep(for: .milliseconds(50))
+        } while ContinuousClock.now < deadline
+        throw LocalPurchaseFailure.noMatchingEntitlement
+    }
+    private enum LocalPurchaseFailure: Error { case noMatchingEntitlement }
+
     func testLocalSessionRequiresXcodeAndTheSameNonemptyBundleID() throws {
         let bundle = "example.local.test"
         try requireLocalDistribution(.xcode, bundleID: bundle, expectedBundleID: bundle)
@@ -86,8 +107,9 @@ final class LiteCommerceStoreTests: XCTestCase {
         try await waitFor(.free, store: store)
         await store.purchase()
         XCTAssertEqual(store.plan, .plus, store.message)
+        _ = try await verifiedPurchase(session)
         let restored = LiteCommerceStore()
-        await restored.refresh()
+        try await waitFor(.plus, store: restored)
         XCTAssertEqual(restored.plan, .plus)
         await restored.restore()
         XCTAssertEqual(restored.plan, .plus)
@@ -140,13 +162,17 @@ final class LiteCommerceStoreTests: XCTestCase {
         defer { session.clearTransactions() }
         _ = try await session.buyProduct(identifier: LiteCommerceStore.productID)
         print("STOREKIT test purchase completed")
+        let original = try await verifiedPurchase(session)
         let store = LiteCommerceStore()
-        await store.refresh()
+        try await waitFor(.plus, store: store)
         XCTAssertEqual(store.plan, .plus)
+        await original.finish()
         let transaction = try XCTUnwrap(session.allTransactions().first)
         try session.disableAutoRenewForTransaction(identifier: transaction.identifier)
         try session.expireSubscription(productIdentifier: LiteCommerceStore.productID)
         try await waitFor(.free, store: store)
+        XCTAssertEqual(session.allTransactions().map(\.identifier), [transaction.identifier])
+        XCTAssertEqual(store.plan, .free)
     }
 
     @MainActor func testPendingPurchaseDoesNotGrantUntilApproved() async throws {

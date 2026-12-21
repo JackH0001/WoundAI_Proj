@@ -45,9 +45,10 @@ private actor PurchaseJournal:LiteServiceJournal {
     var issuedAt = purchaseNow
     var account = String(repeating:"a",count:64)
     func installation() async throws ->String{owner}
+    var beforeExistingLookup: (() async -> Void)?
     var lookups = [String]()
     func context(operation:String, existingOnly: Bool = false) async throws ->LitePurchaseContext {
-        if existingOnly { lookups.append(operation) }
+        if existingOnly { lookups.append(operation); await beforeExistingLookup?() }
         contexts+=1
         return LitePurchaseContext(v:1,operation:operation,installation:owner,account_sha256:account,
             app_account_token:token,registration_sha256:String(repeating:"b",count:64),scope_sha256:String(repeating:"c",count:64),
@@ -80,6 +81,11 @@ private actor PurchaseJournal:LiteServiceJournal {
     var afterPayment: (() -> Void)?
     var duringRestore: (() -> Void)?
     var duringUnfinished: (() async -> Void)?
+    var overlapExpiry: Date?
+    func unfinishedEntitlementDeadline(for event: LitePurchaseEvent) -> Date? {
+        guard restored.contains(event), pending.contains(event) else { return nil }
+        return overlapExpiry
+    }
     var finishedExpiry: Date?
     func finishedEntitlementDeadline(for e: LitePurchaseEvent) -> Date? {
         guard restored.contains(e), !pending.contains(e) else { return nil }
@@ -995,6 +1001,152 @@ private actor PurchaseJournal:LiteServiceJournal {
         XCTAssertEqual(provider.purchases, 0)
     }
 
+    func testExplicitSyncCanFinishOnlyTheVerifiedRedeliveryUsingItsOriginalReceipt() async throws {
+        let (service, provider, journal, store) = setup()
+        await store.purchaseDisplayedTestOffer()
+        let delivered = event(signed: "renewed-signature-same-transaction")
+        provider.pending = [delivered]
+        provider.restored = [delivered]
+        provider.overlapExpiry = Date(timeIntervalSince1970: Double(purchaseNow + 60))
+        await store.reconcile()
+        XCTAssertEqual(provider.finishes, 1, "Background replay must not finish a second time")
+        await store.restore()
+        XCTAssertTrue(provider.pending.isEmpty)
+        XCTAssertEqual(provider.finishes, 2, "One initial finish and one explicit redelivery")
+        await store.restore()
+        XCTAssertEqual(provider.finishes, 2)
+        XCTAssertEqual(service.calls, 1)
+        XCTAssertEqual(provider.purchases, 1)
+        let records = try await journal.values().map { try JSONDecoder().decode(LitePurchaseCheckpoint.self, from: $0) }
+        XCTAssertEqual(records.filter { $0.finished && $0.acknowledgment != nil }.count, 1)
+    }
+
+    func testExplicitRestoreFollowsAnInFlightListenerWithoutAnotherChargeOrConfirmation() async throws {
+        let (service, provider, _, store) = setup()
+        await store.purchaseDisplayedTestOffer()
+        provider.pending = [event()]
+        provider.restored = provider.pending
+        provider.overlapExpiry = Date(timeIntervalSince1970: Double(purchaseNow + 60))
+        store.startObserving(accountToken: purchaseToken)
+        defer { store.stopObserving(); service.beforeExistingLookup = nil }
+        service.beforeExistingLookup = {
+            for _ in 0..<100 where provider.restoreCalls == 0 {
+                try? await Task.sleep(for: .milliseconds(10))
+            }
+            try? await Task.sleep(for: .milliseconds(60))
+        }
+        provider.continuation?.yield(.event(event()))
+        for _ in 0..<100 where service.lookups.isEmpty { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(service.lookups.count, 1)
+        await store.restore()
+        XCTAssertEqual(provider.restoreCalls, 1)
+        XCTAssertTrue(provider.pending.isEmpty)
+        XCTAssertEqual(provider.finishes, 2)
+        XCTAssertEqual(provider.purchases, 1)
+        XCTAssertEqual(service.calls, 1)
+    }
+
+    func testNoRedeliveryFinishAfterAccountInstallationOrDeadlineChanges() async {
+        for failure in ["account", "installation", "deadline", "otherToken", "cancelledDelivery"] {
+            let (service, provider, _, store) = setup()
+            await store.purchaseDisplayedTestOffer()
+            provider.pending = [event()]
+            provider.restored = provider.pending
+            provider.overlapExpiry = Date(timeIntervalSince1970: Double(purchaseNow + 60))
+            provider.duringUnfinished = {
+                switch failure {
+                case "account": service.generation += 1
+                case "installation": service.owner = "different-device"
+                case "deadline": provider.overlapExpiry = Date(timeIntervalSince1970: Double(purchaseNow))
+                case "otherToken": provider.pending = [event("20000000-0000-4000-8000-000000000001")]
+                default: provider.pending = []
+                }
+            }
+            await store.restore()
+            provider.duringUnfinished = nil
+            if failure == "otherToken" {
+                XCTAssertEqual(store.confirmedUpdates, 1)
+                XCTAssertTrue(store.message.contains("不符"), store.message)
+            }
+            XCTAssertEqual(provider.unfinishedReads, 1)
+            XCTAssertEqual(provider.finishes, 1)
+            XCTAssertEqual(service.calls, 1)
+            XCTAssertEqual(provider.purchases, 1)
+        }
+    }
+
+    func testVerifiedOverlapHidesNewPurchaseWithoutClaimingPlusAndRechecksOnRelaunch() async throws {
+        let (service, provider, journal, store) = setup()
+        let account = LiteNativeSession.PurchaseAccount(generation: service.generation, token: service.token)
+        let now = Date(timeIntervalSince1970: Double(purchaseNow))
+        provider.pending = [event()]
+        provider.restored = provider.pending
+        provider.overlapExpiry = now.addingTimeInterval(30)
+        service.confirmationError = .associationServiceUnavailable
+        await store.restore(for: account)
+        let hint = try XCTUnwrap(store.purchaseReview(for: account, at: now))
+        XCTAssertEqual(hint, .unfinishedTransaction)
+        XCTAssertEqual(hint.title, "交易待核對")
+        XCTAssertEqual(LiteServiceCopy.text(hint.title, locale: Locale(identifier: "en_US")),
+                       "Transaction pending verification")
+        XCTAssertFalse(store.awaitsAssociation(for: account, at: now))
+        XCTAssertNil(store.purchaseReview(for: account, at: now.addingTimeInterval(30)))
+        XCTAssertNil(store.purchaseReview(for: .init(generation: account.generation + 1, token: account.token), at: now))
+        XCTAssertNil(store.purchaseReview(for: .init(generation: account.generation, token: "other"), at: now))
+        let next = LiteNativePurchaseStore(service: service, provider: provider, journal: journal,
+            accountGeneration: { service.generation }, now: { now })
+        try await next.checkSavedAssociation(for: account)
+        XCTAssertEqual(next.purchaseReview(for: account, at: now), .unfinishedTransaction)
+        XCTAssertEqual(service.calls, 1)
+        XCTAssertEqual(provider.restoreCalls, 1)
+        XCTAssertEqual(provider.purchases + provider.finishes + store.confirmedUpdates, 0)
+        provider.pending = []
+        provider.finishedExpiry = now.addingTimeInterval(60)
+        try await next.checkSavedAssociation(for: account)
+        XCTAssertEqual(next.purchaseReview(for: account, at: now), .activeSubscription)
+        provider.restored = []
+        try await next.checkSavedAssociation(for: account)
+        XCTAssertNil(next.purchaseReview(for: account, at: now))
+        XCTAssertEqual(provider.purchases + provider.finishes + next.confirmedUpdates, 0)
+    }
+
+    func testOverlappingTransactionNeedsFreshEvidenceAndNeverCrossesAccounts() async {
+        let now = Date(timeIntervalSince1970: Double(purchaseNow))
+        for (token, deadline, error) in [(purchaseToken, now, LitePurchaseFailure.associationServiceUnavailable),
+                                        (purchaseToken, now.addingTimeInterval(60), .accountMismatch),
+                                        ("20000000-0000-4000-8000-000000000001", now.addingTimeInterval(60), .associationServiceUnavailable)] {
+            let (service, provider, _, store) = setup()
+            let account = LiteNativeSession.PurchaseAccount(generation: service.generation, token: service.token)
+            provider.pending = [event(token)]
+            provider.restored = provider.pending
+            provider.overlapExpiry = deadline
+            service.confirmationError = error
+            await store.restore(for: account)
+            XCTAssertNil(store.purchaseReview(for: account, at: now))
+            XCTAssertEqual(provider.purchases + provider.finishes + store.confirmedUpdates, 0)
+        }
+    }
+
+    func testOverlappingTransactionRecoversOnceWithoutCallingPurchase() async throws {
+        let (service, provider, _, store) = setup()
+        let account = LiteNativeSession.PurchaseAccount(generation: service.generation, token: service.token)
+        let now = Date(timeIntervalSince1970: Double(purchaseNow))
+        provider.pending = [event()]
+        provider.restored = provider.pending
+        provider.overlapExpiry = now.addingTimeInterval(120)
+        service.confirmationError = .associationServiceUnavailable
+        await store.restore(for: account)
+        XCTAssertEqual(store.purchaseReview(for: account, at: now), .unfinishedTransaction)
+        service.confirmationError = nil
+        await store.reconcile(for: account)
+        XCTAssertNil(store.purchaseReview(for: account, at: now))
+        XCTAssertEqual(service.calls, 2)
+        XCTAssertEqual(provider.finishes, 1)
+        XCTAssertEqual(provider.purchases, 0)
+        XCTAssertEqual(store.confirmedUpdates, 1)
+        XCTAssertTrue(provider.pending.isEmpty)
+    }
+
     func testAssociationHintExcludesUnfinishedExpiredRejectedOrUnconfirmedEvidence() async {
         let now=Date(timeIntervalSince1970:Double(purchaseNow))
         let active=now.addingTimeInterval(45)
@@ -1450,12 +1602,19 @@ import StoreKitTest
         let offer = try XCTUnwrap(original.offer)
         await original.purchase(accepting: offer, for: account)
         original.stopObserving()
-        let before = try await original.provider.unfinished()
+        var before = try await original.provider.unfinished()
+        // Retry only the local snapshot, never the payment or service call.
+        let deadline = ContinuousClock.now + .seconds(4)
+        while before.isEmpty && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(50))
+            before = try await original.provider.unfinished()
+        }
         let transaction = try XCTUnwrap(before.first)
         XCTAssertEqual(before.count, 1)
         XCTAssertTrue(original.message.contains("訂閱關聯仍待確認"), original.message)
         let appleIDs = session.allTransactions().map(\.identifier)
         XCTAssertEqual(appleIDs.count, 1)
+        XCTAssertEqual(appleIDs.map { String($0) }, [transaction.transaction])
         let waiting = try await journal.values().map { try JSONDecoder().decode(LitePurchaseCheckpoint.self, from: $0) }
         let saved = try XCTUnwrap(waiting.first { $0.event?.sameTransaction(as: transaction) == true })
         XCTAssertNil(saved.acknowledgment)
@@ -1474,16 +1633,66 @@ import StoreKitTest
         XCTAssertEqual(receipt.acknowledgment?.account_sha256, service.account)
     }
 
+    func testExplicitRestoreDoesNotLeaveAnAcknowledgedPurchaseInTheLocalQueue() async throws {
+        let config = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "WoundLiteCommerce", withExtension: "storekit"))
+        let session = try await freshCommerceTestSession(url: config)
+        defer { session.clearTransactions() }
+        let service = PurchaseService(), journal = PurchaseJournal()
+        let store = purchaseStore(service, journal: journal)
+        await store.observePurchases(accountToken: service.token)
+        defer { store.stopObserving() }
+        await store.purchaseDisplayedTestOffer()
+        let first = session.allTransactions().map(\.identifier)
+        XCTAssertEqual(first.count, 1)
+        XCTAssertEqual(store.confirmedUpdates, 1)
+        await store.restore()
+        XCTAssertEqual(service.calls, 1, store.message)
+        let remaining = try await store.provider.unfinished()
+        XCTAssertTrue(remaining.isEmpty, store.message)
+        XCTAssertEqual(session.allTransactions().map(\.identifier), first)
+        let records = try await journal.values().map { try JSONDecoder().decode(LitePurchaseCheckpoint.self, from: $0) }
+        XCTAssertEqual(records.filter { $0.finished && $0.acknowledgment != nil }.count, 1)
+    }
+
+    // The local store can redeliver the already acknowledged purchase after sync.
+    // Require the exact original transaction and a fresh, signed active entitlement.
+    private func verifyRedelivery(_ events: [LitePurchaseEvent], of purchase: LitePurchaseEvent) async throws {
+        if events.isEmpty { return }
+        XCTAssertEqual(events.count, 1)
+        XCTAssertTrue(try XCTUnwrap(events.first).sameTransaction(as: purchase))
+        var matched = 0
+        for await result in Transaction.currentEntitlements {
+            let active = try result.payloadValue
+            XCTAssertEqual(active.environment, .xcode)
+            XCTAssertEqual(String(active.id), purchase.transaction)
+            XCTAssertEqual(String(active.originalID), purchase.original)
+            XCTAssertEqual(active.productID, purchase.product)
+            XCTAssertEqual(active.appAccountToken?.uuidString.lowercased(), purchase.token)
+            XCTAssertNil(active.revocationDate)
+            XCTAssertGreaterThan(try XCTUnwrap(active.expirationDate), Date())
+            matched += 1
+        }
+        XCTAssertEqual(matched, 1)
+    }
+
     func testFinishedPurchaseRestoresToSameAccountWithFreshProviderAndEmptyJournal() async throws {
         let config = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "WoundLiteCommerce", withExtension: "storekit"))
         let session = try await freshCommerceTestSession(url: config)
         defer { session.clearTransactions() }
 
         let service = PurchaseService()
-        let original = purchaseStore(service, journal: PurchaseJournal())
+        let initialJournal = PurchaseJournal()
+        let original = purchaseStore(service, journal: initialJournal)
         await original.observePurchases(accountToken: service.token)
         await original.purchaseDisplayedTestOffer()
         original.stopObserving()
+        let completed = try await initialJournal.values().map {
+            try JSONDecoder().decode(LitePurchaseCheckpoint.self, from: $0)
+        }.filter { $0.finished && $0.acknowledgment != nil }
+        XCTAssertEqual(completed.count, 1)
+        let purchased = try XCTUnwrap(completed.first?.event)
+        XCTAssertEqual(purchased.token, service.token)
+        XCTAssertEqual(original.confirmedUpdates, 1)
         XCTAssertEqual(service.calls, 1, original.message)
         let purchaseIDs = session.allTransactions().map(\.identifier)
         XCTAssertEqual(purchaseIDs.count, 1)
@@ -1491,7 +1700,7 @@ import StoreKitTest
         let freshJournal = PurchaseJournal()
         let reopened = purchaseStore(service, journal: freshJournal)
         let unfinishedBefore = try await reopened.provider.unfinished()
-        XCTAssertTrue(unfinishedBefore.isEmpty)
+        try await verifyRedelivery(unfinishedBefore, of: purchased)
         let before = try await reopened.provider.knownPurchases()
         XCTAssertEqual(before.count, 1)
         let transaction = try XCTUnwrap(before.first)
@@ -1501,7 +1710,14 @@ import StoreKitTest
         await reopened.restore()
         XCTAssertTrue(reopened.message.contains("再按「恢復購買」"), reopened.message)
         let unfinishedDuringOutage = try await reopened.provider.unfinished()
-        XCTAssertTrue(unfinishedDuringOutage.isEmpty)
+        try await verifyRedelivery(unfinishedDuringOutage, of: purchased)
+        XCTAssertTrue(transaction.sameTransaction(as: purchased))
+        let waiting = try await freshJournal.values().map {
+            try JSONDecoder().decode(LitePurchaseCheckpoint.self, from: $0)
+        }.filter { $0.event != nil }
+        XCTAssertEqual(waiting.count, 1)
+        XCTAssertNil(waiting.first?.acknowledgment)
+        XCTAssertFalse(try XCTUnwrap(waiting.first).finished)
         XCTAssertEqual(reopened.confirmedUpdates, 0)
         XCTAssertEqual(session.allTransactions().map(\.identifier), purchaseIDs)
         service.fail = false
@@ -1530,10 +1746,18 @@ import StoreKitTest
         let session = try await freshCommerceTestSession(url: config)
         defer { session.clearTransactions() }
         let service = PurchaseService()
-        let original = purchaseStore(service, journal: PurchaseJournal())
+        let initialJournal = PurchaseJournal()
+        let original = purchaseStore(service, journal: initialJournal)
         await original.observePurchases(accountToken: service.token)
         await original.purchaseDisplayedTestOffer()
         original.stopObserving()
+        let completed = try await initialJournal.values().map {
+            try JSONDecoder().decode(LitePurchaseCheckpoint.self, from: $0)
+        }.filter { $0.finished && $0.acknowledgment != nil }
+        XCTAssertEqual(completed.count, 1)
+        let purchased = try XCTUnwrap(completed.first?.event)
+        XCTAssertEqual(purchased.token, service.token)
+        XCTAssertEqual(original.confirmedUpdates, 1)
         let transaction = try XCTUnwrap(session.allTransactions().first)
         XCTAssertEqual(service.calls, 1)
         let freshProvider = LiteStoreKitPurchaseProvider(xcodeTest: true)
@@ -1546,23 +1770,28 @@ import StoreKitTest
         defer { store.stopObserving() }
         service.confirmationError = .associationServiceUnavailable
         await store.restore(for: account)
-        XCTAssertTrue(store.awaitsAssociation(for: account, at: Date()), store.message)
+        XCTAssertNotNil(store.purchaseReview(for: account, at: Date()), store.message)
+        XCTAssertEqual(store.purchaseReview(for: account, at: Date()),
+                       freshProvider.unfinishedEntitlementDeadline(for: purchased) == nil ? .activeSubscription : .unfinishedTransaction)
         let restarted = LiteNativePurchaseStore(service: service, provider: LiteStoreKitPurchaseProvider(xcodeTest: true),
             journal: journal, accountGeneration: { service.generation })
         try await restarted.checkSavedAssociation(for: account)
-        XCTAssertTrue(restarted.awaitsAssociation(for: account, at: Date()))
+        XCTAssertNotNil(restarted.purchaseReview(for: account, at: Date()))
         try session.refundTransaction(identifier: transaction.identifier)
         let timeout = ContinuousClock.now + .seconds(7)
-        while store.awaitsAssociation(for: account, at: Date()), ContinuousClock.now < timeout {
+        var revoked = false
+        repeat {
+            if case .verified(let item)? = await Transaction.latest(for: LiteMonthlyOffer.productID),
+               String(item.id) == purchased.transaction, item.revocationDate != nil {
+                revoked = true
+            }
+            if revoked && store.purchaseReview(for: account, at: Date()) == nil { break }
             try await Task.sleep(for: .milliseconds(50))
-        }
-        XCTAssertFalse(store.awaitsAssociation(for: account, at: Date()), "The signed refund must clear the earlier active hint")
-        guard case .verified(let refunded)? = await Transaction.latest(for: LiteMonthlyOffer.productID) else {
-            return XCTFail("Expected the verified StoreKit refund")
-        }
-        XCTAssertNotNil(refunded.revocationDate)
+        } while ContinuousClock.now < timeout
+        XCTAssertTrue(revoked, "Expected the signed refund for the original transaction")
+        XCTAssertNil(store.purchaseReview(for: account, at: Date()))
         try await restarted.checkSavedAssociation(for: account)
-        XCTAssertFalse(restarted.awaitsAssociation(for: account, at: Date()))
+        XCTAssertNil(restarted.purchaseReview(for: account, at: Date()))
         XCTAssertEqual(store.confirmedUpdates, 0)
         XCTAssertEqual(session.allTransactions().map(\.identifier), [transaction.identifier])
     }
