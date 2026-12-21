@@ -1627,3 +1627,32 @@ extension LiteServiceOperationTests {
         XCTAssertFalse(rejection.requiresManualStatusCheck)
     }
 }
+
+extension LiteServiceOperationTests {
+    func testUnavailableStatusPreservesServerDeadlineAndNeverContinuesIntoImageUpload() async throws {
+        let (fixture, wire, journal, service) = try await setup()
+        let id = fixture.capture_id
+        let unavailable = Data(#"{"error":"lite_operation_unconfirmed","retry_action":"status","keep_local":true}"#.utf8)
+        await wire.plan([
+            ServiceStep(action: "prepare", data: unavailable, code: 503, wait: "7"),
+            ServiceStep(action: "status", data: unavailable, code: 503, wait: "23"),
+            ServiceStep(action: "status", data: try fixture.bytes(fixture.prepare))
+        ])
+        let pending = try await service.resume(id) { _ in XCTFail(); return nil }
+        XCTAssertFalse(pending.requiresManualStatusCheck)
+        XCTAssertEqual(pending.next, "status")
+        XCTAssertEqual(pending.retryAt, 1007)
+        let hold = try await client(wire, journal, 1007).resume(id, statusOnly: true) { _ in XCTFail(); return nil }
+        XCTAssertTrue(hold.requiresManualStatusCheck)
+        XCTAssertEqual(hold.retryAt, 1030)
+        let early = try await client(wire, journal, 1029).resume(id, statusOnly: true) { _ in XCTFail(); return nil }
+        XCTAssertEqual(early, hold)
+        let checked = try await client(wire, journal, 1030).resume(id, statusOnly: true) { _ in XCTFail(); return nil }
+        XCTAssertFalse(checked.requiresManualStatusCheck)
+        XCTAssertEqual(checked.operation, id)
+        XCTAssertEqual(checked.note, "ready")
+        XCTAssertEqual(checked.next, "run")
+        let requests = await wire.requests()
+        XCTAssertEqual(requests.compactMap { $0.url?.lastPathComponent }, ["prepare", "status", "status"])
+    }
+}

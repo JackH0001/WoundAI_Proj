@@ -821,6 +821,12 @@ actor LiteServiceClient {
                 r.note=http.statusCode == 429 ? (error?["error"] as? String == "lite_usage_limit" ? "quota":"capacity") : "unavailable"
                 r.retryAt = current.timeIntervalSince1970 + min(r.maximumRetryDelay, max(1, wait.isFinite ? wait : 5))
                 r.accessDenial = LiteTestAccessDenial.match(http, body: data)
+                // A status check can fail repeatedly while the account remains available.
+                // Keep the original operation and Retry-After, but wait for a tap before
+                // checking it again. A lost prepare/run response can still auto-recover.
+                if action == "status", http.statusCode == 503 {
+                    r.unverifiedStatusReply = true
+                }
                 if LiteAppVerificationFailure.matches(http, body: data) { r.lastRequestFailedAppVerification = true }
                 r.attemptLimitReached = r.note == "quota" && error?["reason"] as? String == "attempt_quota" ? true : nil
                 if r.note == "quota", error?["reason"] as? String == "success_quota",

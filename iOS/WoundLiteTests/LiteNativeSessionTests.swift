@@ -5848,3 +5848,52 @@ extension LiteNativeSessionTests {
         XCTAssertEqual(calls["service/prepare"],1)
     }
 }
+
+extension LiteNativeSessionTests {
+    func testUnavailablePhotoStatusWaitsForTapAcrossReopenAndOnlyReadsOriginal() async throws {
+        let path = captureFiles(); defer { try? FileManager.default.removeItem(at: path) }
+        let wire = try SessionWire(), journal = SessionJournal(), files = LiteCaptureDraftStore(directory: path)
+        let draft = try await captureFixture(wire, in: files)
+        let store = LiteStore(fileURL: path.appendingPathComponent("index.json"))
+        let first = try runtime(wire, journal, captures: files)
+        await first.identity.signIn()
+        await wire.loseRun()
+        let started = try await first.recognizeSaved(recordID: draft.id, jpeg: draft.jpeg)
+        XCTAssertEqual(started.next, "status")
+        await wire.replyToPhotoStatus(#"{"error":"lite_operation_unconfirmed","retry_action":"status","keep_local":true}"#, code: 503)
+        let resumed = try runtime(wire, journal, time: sessionTime + 6, captures: files)
+        let vm = LiteMeasureVM(native: resumed)
+        await vm.restoreDraft(draft.id, in: store)
+        await vm.resumePendingRecognition()
+        let held = try XCTUnwrap(vm.serviceResult)
+        XCTAssertEqual(held.next, "status")
+        XCTAssertEqual(held.operation, started.operation)
+        XCTAssertEqual(held.retryAt, Double(sessionTime + 11))
+        XCTAssertTrue(held.requiresManualStatusCheck)
+        XCTAssertEqual(vm.recognitionButtonTitle, "查詢這次辨識結果")
+        let before = await wire.counts()
+        XCTAssertEqual(before["service/status"], 1)
+        for seconds in [11, 16, 21, 26, 31] {
+            let session = try runtime(wire, journal, time: sessionTime + seconds, captures: files)
+            let reopened = LiteMeasureVM(native: session)
+            await reopened.restoreDraft(draft.id, in: store)
+            await reopened.resumePendingRecognition()
+        }
+        let paused = await wire.counts()
+        XCTAssertEqual(before, paused, "No background status or account traffic when the service cannot confirm this job")
+        await wire.useSavedStatusAgain()
+        let recovered = try runtime(wire, journal, time: sessionTime + 36, captures: files)
+        let next = LiteMeasureVM(native: recovered)
+        await next.restoreDraft(draft.id, in: store)
+        await next.recognizeNative(fromButton: true, queryOperation: started.operation)
+        XCTAssertEqual(next.serviceResult?.note, "confirmed")
+        XCTAssertEqual(next.serviceResult?.operation, started.operation)
+        XCTAssertEqual(next.serviceResult?.requestDigest, started.requestDigest)
+        XCTAssertEqual(next.draft?.jpeg, draft.jpeg)
+        XCTAssertEqual(next.draft?.encodedDepth, draft.encodedDepth)
+        let after = await wire.counts()
+        XCTAssertEqual(after["service/prepare"], 1)
+        XCTAssertEqual(after["service/run"], 1)
+        XCTAssertEqual(after["service/status"], 2)
+    }
+}
