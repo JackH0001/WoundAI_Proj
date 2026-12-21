@@ -244,6 +244,11 @@ struct LiteServiceRecord: Codable, Equatable, Sendable {
     var requiresManualStatusCheck: Bool {
         lastRequestFailedAppVerification == true || accessDenial != nil || originalAccountUnconfirmed == true || unverifiedStatusReply == true
     }
+    /// Leave the last offline message intact. Neither path needs an automatic
+    /// status check or a fresh balance request when the screen reappears.
+    var pausesAutomaticReads: Bool {
+        requiresManualStatusCheck || lastRequestWasOffline == true
+    }
     var attemptLimitReached: Bool?
     enum SuccessQuotaState: String, Codable { case pending, used }
     var successQuotaState: SuccessQuotaState?
@@ -618,6 +623,12 @@ actor LiteServiceClient {
         try await save(&r,previous:&previous);return r
     }
 
+    private static func isHTMLPage(_ data: Data) -> Bool {
+        guard let text = String(data: data, encoding: .utf8) else { return false }
+        let page = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return page.hasPrefix("<!doctype html") || page.hasPrefix("<html>") || page.hasPrefix("<html ")
+    }
+
     /// Only an intermediary's response is ambiguous. An application error or malformed
     /// receipt stays on the existing review path, even if its HTTP status is the same.
     private static func isGatewayFailure(_ response: HTTPURLResponse, body: Data) -> Bool {
@@ -734,8 +745,14 @@ actor LiteServiceClient {
                 try await save(&r, previous: &previous)
                 return r
             } catch {
-                if error is LiteAppVerificationFailure { r.lastRequestFailedAppVerification = true }
-                if (error as? URLError)?.code == .notConnectedToInternet { r.lastRequestWasOffline = true }
+                if error is LiteAppVerificationFailure {
+                    r.lastRequestFailedAppVerification = true
+                } else if (error as? URLError)?.code == .notConnectedToInternet {
+                    r.lastRequestWasOffline = true
+                } else if action == "status" {
+                    // The account check can fail before the status request reaches the service.
+                    r.unverifiedStatusReply = true
+                }
                 r.note="unavailable";r.retryAt=now().timeIntervalSince1970+5
                 try await save(&r,previous:&previous); return r
             }
@@ -759,8 +776,15 @@ actor LiteServiceClient {
             guard http.url == request.url, data.count <= 32_768 else {
                 r.note="review";r.next="none";try await save(&r,previous:&previous);return r
             }
-            if http.statusCode == 200 || http.statusCode == 202 {
+            // Intermediaries sometimes serve an HTML page with a success code.
+            // Keep only an existing account-bound reservation eligible for another read.
+            let success = http.statusCode == 200 || http.statusCode == 202
+            let statusPage = success && action == "status" && http.mimeType == "text/html"
+                && r.accountSHA256 != nil && r.reply?.receipt != nil && r.requestDigest != nil
+                && Self.isHTMLPage(data)
+            if success && !statusPage {
                 do {
+                    guard Self.uniqueReceiptFields(data) else { throw LiteServiceFailure.invalidResponse }
                     let reply=try JSONDecoder().decode(LiteServiceReply.self,from:data)
                     try reply.validate(for:r)
                     guard (http.statusCode == 202) == (reply.state == "pending") else { throw LiteServiceFailure.invalidResponse }
@@ -813,7 +837,7 @@ actor LiteServiceClient {
                 try await save(&r, previous: &previous)
                 return r
             }
-            if [401, 403, 429, 503].contains(http.statusCode) || Self.isGatewayFailure(http, body: data) {
+            if statusPage || [401, 403, 429, 503].contains(http.statusCode) || Self.isGatewayFailure(http, body: data) {
                 let current = now()
                 let budget = LiteServiceBudgetWait(response: http, data: data, now: current)
                 let wait = budget.map { Double($0.seconds) } ?? Double(http.value(forHTTPHeaderField: "Retry-After") ?? "") ?? 5
@@ -821,13 +845,12 @@ actor LiteServiceClient {
                 r.note=http.statusCode == 429 ? (error?["error"] as? String == "lite_usage_limit" ? "quota":"capacity") : "unavailable"
                 r.retryAt = current.timeIntervalSince1970 + min(r.maximumRetryDelay, max(1, wait.isFinite ? wait : 5))
                 r.accessDenial = LiteTestAccessDenial.match(http, body: data)
-                // A status check can fail repeatedly while the account remains available.
-                // Keep the original operation and Retry-After, but wait for a tap before
-                // checking it again. A lost prepare/run response can still auto-recover.
-                if action == "status", http.statusCode == 503 {
+                if LiteAppVerificationFailure.matches(http, body: data) { r.lastRequestFailedAppVerification = true }
+                // Keep specific access errors and capacity deadlines. A lost prepare/run
+                // response can still recover via the first status check.
+                if action == "status", r.note == "unavailable", !r.requiresManualStatusCheck {
                     r.unverifiedStatusReply = true
                 }
-                if LiteAppVerificationFailure.matches(http, body: data) { r.lastRequestFailedAppVerification = true }
                 r.attemptLimitReached = r.note == "quota" && error?["reason"] as? String == "attempt_quota" ? true : nil
                 if r.note == "quota", error?["reason"] as? String == "success_quota",
                    let state = error?["success_quota_state"] as? String {

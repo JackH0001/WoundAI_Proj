@@ -1656,3 +1656,49 @@ extension LiteServiceOperationTests {
         XCTAssertEqual(requests.compactMap { $0.url?.lastPathComponent }, ["prepare", "status", "status"])
     }
 }
+
+extension LiteServiceOperationTests {
+    func testStatusTransportLossWhileRecheckingMustWaitForTap() async throws {
+        for failure in [URLError.Code.networkConnectionLost, .timedOut, .notConnectedToInternet] {
+            let (fixture, wire, journal, service) = try await setup()
+            await wire.plan([ServiceStep(action: "prepare", data: Data(), networkError: .timedOut),
+                             ServiceStep(action: "status", data: Data(), networkError: failure)])
+            let id = fixture.capture_id
+            let initial = try await service.resume(id) { _ in XCTFail(); return nil }
+            XCTAssertFalse(initial.requiresManualStatusCheck)
+            let loss = try await client(wire, journal, 1005).resume(id, statusOnly: true) { _ in XCTFail(); return nil }
+            XCTAssertEqual(loss.next, "status")
+            XCTAssertEqual(loss.retryAt, 1010)
+            if failure == .notConnectedToInternet {
+                XCTAssertTrue(loss.lastRequestWasOffline == true)
+                XCTAssertTrue(loss.message.contains("離線"))
+            } else {
+                XCTAssertTrue(loss.requiresManualStatusCheck)
+            }
+            let saved = try await client(wire, journal, 1011).stored(id)
+            XCTAssertEqual(saved, loss)
+            await wire.plan([ServiceStep(action: "status", data: try fixture.bytes(fixture.prepare))])
+            let ready = try await client(wire, journal, 1011).resume(id, statusOnly: true) { _ in XCTFail(); return nil }
+            XCTAssertEqual(ready.next, "run")
+            XCTAssertFalse(ready.requiresManualStatusCheck)
+            XCTAssertNil(ready.lastRequestWasOffline)
+            let sent = await wire.requests()
+            XCTAssertEqual(sent.compactMap { $0.url?.lastPathComponent }, ["prepare", "status", "status"])
+        }
+    }
+
+    func testConflictingReceiptFieldsRemainStoppedAtReview() async throws {
+        let (fixture, wire, journal, service) = try await setup()
+        let bytes = try fixture.bytes(fixture.completed)
+        let duplicate = Data(#"{"state":"completed","#.utf8) + bytes.dropFirst()
+        await wire.plan([ServiceStep(action: "prepare", data: try fixture.bytes(fixture.prepare)),
+                         ServiceStep(action: "run", data: Data(), networkError: .timedOut),
+                         ServiceStep(action: "status", data: duplicate, contentType: "application/json")])
+        let image = fixture.image
+        let original = try await service.resume(fixture.capture_id) { _ in image }
+        let result = try await client(wire, journal, 1005).resume(fixture.capture_id, statusOnly: true) { _ in XCTFail(); return nil }
+        XCTAssertEqual(result.note, "review")
+        XCTAssertEqual(result.next, "none")
+        XCTAssertEqual(result.reply, original.reply)
+    }
+}

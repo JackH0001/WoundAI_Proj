@@ -274,11 +274,18 @@ struct LiteMeasureAllowanceView: View {
                 return
             }
             let record = measure.serviceResult
-            let automatic = request.refresh == requestedRefresh && !captureChanged
+            let explicitRefresh = request.refresh != requestedRefresh
+            requestedRefresh = request.refresh
+            // A foreground change is not consent to retry an unavailable query.
+            // Leave the balance unknown until the user refreshes it or the job settles.
+            if !explicitRefresh && record?.pausesAutomaticReads == true {
+                checked = request
+                return
+            }
+            let automatic = !explicitRefresh && !captureChanged
                 && !measure.serviceUnreadable && !measure.draftNeedsReload
                 && record?.operation == request.operation && record?.revision == request.revision
                 && (record?.permitsRecentAllowance(at: identity.now()) ?? true)
-            requestedRefresh = request.refresh
             let reply: (value: LitePersonalBalance, reused: Bool)
             do { reply = try await session.measurementBalance(automatic: automatic) }
             catch {

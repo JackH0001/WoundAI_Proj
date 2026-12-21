@@ -5897,3 +5897,119 @@ extension LiteNativeSessionTests {
         XCTAssertEqual(after["service/status"], 2)
     }
 }
+
+extension LiteNativeSessionTests {
+    private func interruptedPhoto() async throws -> (SessionWire, SessionJournal, LiteCaptureDraftStore, LiteCaptureDraft, LiteStore) {
+        let path = captureFiles()
+        let wire = try SessionWire(), journal = SessionJournal(), files = LiteCaptureDraftStore(directory: path)
+        let draft = try await captureFixture(wire, in: files)
+        let store = LiteStore(fileURL: path.appendingPathComponent("index.json"))
+        let first = try runtime(wire, journal, captures: files)
+        await first.identity.signIn()
+        await wire.loseRun()
+        let started = try await first.recognizeSaved(recordID: draft.id, jpeg: draft.jpeg)
+        XCTAssertEqual(started.next, "status")
+        XCTAssertNotNil(started.requestDigest)
+        addTeardownBlock { try? FileManager.default.removeItem(at: path) }
+        return (wire, journal, files, draft, store)
+    }
+
+    func testAccountOutageDuringManualRecheckDoesNotResumeAutomaticRequests() async throws {
+        let (wire, journal, files, draft, store) = try await interruptedPhoto()
+        await wire.replyToPhotoStatus(#"{"error":"lite_operation_unconfirmed"}"#, code: 503)
+        func reopen(_ offset: Int) async throws -> LiteMeasureVM {
+            let session = try runtime(wire, journal, time: sessionTime + offset, captures: files)
+            let vm = LiteMeasureVM(native: session)
+            await vm.restoreDraft(draft.id, in: store)
+            return vm
+        }
+        let initial = try await reopen(6)
+        await initial.resumePendingRecognition()
+        let held = try XCTUnwrap(initial.serviceResult)
+        XCTAssertTrue(held.requiresManualStatusCheck)
+        await wire.failStatus()
+        let checking = try await reopen(12)
+        await checking.recognizeNative(fromButton: true, queryOperation: held.operation)
+        let prior = await wire.counts()
+        XCTAssertEqual(prior["service/status"], 1)
+        for t in [18, 24, 30] {
+            let vm = try await reopen(t)
+            await vm.resumePendingRecognition()
+            XCTAssertEqual(vm.recognitionButtonTitle, "查詢這次辨識結果")
+            XCTAssertEqual(vm.serviceResult?.requestDigest, held.requestDigest)
+            XCTAssertEqual(vm.draft, draft)
+        }
+        let after = await wire.counts()
+        XCTAssertEqual(after, prior)
+    }
+
+    func testStatusHTMLAfterLostRunOnlyOffersOriginalStatusAgain() async throws {
+        for code in [200, 202, 404, 502, 504] {
+            let (wire, journal, files, draft, store) = try await interruptedPhoto()
+            await wire.replyToPhotoStatus("<html>Unavailable</html>", type: "text/html", code: code)
+            let r = try runtime(wire, journal, time: sessionTime + 6, captures: files)
+            let vm = LiteMeasureVM(native: r)
+            await vm.restoreDraft(draft.id, in: store)
+            let before = try XCTUnwrap(vm.serviceResult)
+            await vm.resumePendingRecognition()
+            let held = try XCTUnwrap(vm.serviceResult)
+            XCTAssertTrue(held.requiresManualStatusCheck, "HTTP \(code)")
+            XCTAssertEqual(held.next, "status", "HTTP \(code)")
+            XCTAssertEqual(held.requestDigest, before.requestDigest)
+            XCTAssertEqual(held.expectedAccount, before.expectedAccount)
+            XCTAssertEqual(held.reply, before.reply)
+            guard held.requiresManualStatusCheck else { continue }
+            await wire.useSavedStatusAgain()
+            let next = try runtime(wire, journal, time: sessionTime + 12, captures: files)
+            let resumed = LiteMeasureVM(native: next)
+            await resumed.restoreDraft(draft.id, in: store)
+            await resumed.resumePendingRecognition()
+            let quiet = await wire.counts()
+            XCTAssertEqual(quiet["service/status"], 1)
+            await resumed.recognizeNative(fromButton: true, queryOperation: before.operation)
+            XCTAssertEqual(resumed.serviceResult?.note, "confirmed")
+            XCTAssertEqual(resumed.serviceResult?.operation, before.operation)
+            let counts = await wire.counts()
+            XCTAssertEqual(counts["service/prepare"], 1)
+            XCTAssertEqual(counts["service/run"], 1)
+            XCTAssertEqual(counts["service/status"], 2)
+        }
+    }
+
+    func testMeasurementAllowanceDoesNotAutomaticallyReadDuringManualStatusHold() async throws {
+        let (wire, journal, files, draft, store) = try await interruptedPhoto()
+        let r = try runtime(wire, journal, time: sessionTime + 6, captures: files)
+        await r.checkExistingRegistration()
+        try await observeCurrentSlotAccount(r)
+        XCTAssertNotNil(r.purchaseObservationAccount)
+        let vm = LiteMeasureVM(native: r)
+        await vm.restoreDraft(draft.id, in: store)
+        await wire.replyToPhotoStatus(#"{"error":"lite_operation_unconfirmed"}"#, code: 503)
+        await vm.resumePendingRecognition()
+        XCTAssertTrue(vm.serviceResult?.requiresManualStatusCheck == true)
+        let before = await wire.counts()
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 430, height: 932))
+        defer { window.isHidden = true; window.rootViewController = nil }
+        func mount(_ model: LiteMeasureVM) {
+            let view = LiteMeasureAllowanceView(session: r, measure: model, store: store)
+                .environment(\.scenePhase, .active)
+            window.rootViewController = UIHostingController(rootView: view)
+            window.makeKeyAndVisible()
+            window.layoutIfNeeded()
+        }
+        mount(vm)
+        try await Task.sleep(for: .milliseconds(200))
+        let quiet = await wire.counts()
+        XCTAssertEqual(quiet, before)
+        // Positive control. The same active screen without a held operation loads the balance.
+        mount(LiteMeasureVM(native: r))
+        for _ in 0..<100 {
+            if (await wire.counts())["service/balance"] != before["service/balance"] { break }
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        let live = await wire.counts()
+        XCTAssertEqual(live["service/balance", default: 0], before["service/balance", default: 0] + 1)
+        XCTAssertEqual(live["service/status"], 1)
+        XCTAssertEqual(live["service/run"], 1)
+    }
+}

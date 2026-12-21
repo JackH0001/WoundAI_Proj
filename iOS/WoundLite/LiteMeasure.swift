@@ -617,7 +617,7 @@ final class LiteMeasureVM: ObservableObject {
     /// creates a first job or a successor, and honors the durable retry deadline.
     func resumePendingRecognition() async {
         guard let native, !busy, manualEditor == nil, recognitionAwaitingTap != gen, let result = serviceResult, !serviceUnreadable,
-              result.next == "status", !result.requiresManualStatusCheck,
+              result.next == "status", !result.pausesAutomaticReads,
               result.retryAt <= native.identity.now().timeIntervalSince1970 else { return }
         // An unauthenticated poll would fail locally and keep postponing the user's first query.
         // Do not touch the receipt or disable the button while reading the local account.
