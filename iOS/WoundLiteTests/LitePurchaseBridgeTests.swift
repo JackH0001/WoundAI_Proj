@@ -1269,7 +1269,7 @@ import StoreKitTest
 
     func testNewSandboxPurchaseRefusesXcodeDistributionBeforeAppleTakesPayment() async throws {
         let config = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "WoundLiteCommerce", withExtension: "storekit"))
-        let session = try freshCommerceTestSession(url: config)
+        let session = try await freshCommerceTestSession(url: config)
         defer { session.clearTransactions() }
         let distribution = try await AppTransaction.shared.payloadValue
         XCTAssertEqual(distribution.environment, .xcode)
@@ -1292,7 +1292,7 @@ import StoreKitTest
     #if WOUND_LITE_STORE_DISTRIBUTION
     func testStoreEntryRejectsRealXcodeDistributionBeforeCreatingSessionOrPayment() async throws {
         let config = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "WoundLiteCommerce", withExtension: "storekit"))
-        let store = try freshCommerceTestSession(url: config)
+        let store = try await freshCommerceTestSession(url: config)
         defer { store.clearTransactions() }
         let distribution = try await AppTransaction.shared.payloadValue
         XCTAssertEqual(distribution.environment, .xcode)
@@ -1309,7 +1309,7 @@ import StoreKitTest
 
     func testStoreKitCreatesNoTransactionWhenAccountCheckRejectsPayment() async throws {
         let config = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "WoundLiteCommerce", withExtension: "storekit"))
-        let localStore = try freshCommerceTestSession(url: config)
+        let localStore = try await freshCommerceTestSession(url: config)
         defer { localStore.clearTransactions() }
         let provider = LiteStoreKitPurchaseProvider(xcodeTest: true)
         let offer = try await provider.monthlyOffer()
@@ -1327,7 +1327,7 @@ import StoreKitTest
     }
     func testLocalStoreKitDoesNotStartPaymentIfSavedContextHasExpired() async throws {
         let config = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "WoundLiteCommerce", withExtension: "storekit"))
-        let session = try freshCommerceTestSession(url: config)
+        let session = try await freshCommerceTestSession(url: config)
         defer { session.clearTransactions() }
         let service = PurchaseService(), journal = PurchaseJournal()
         service.environment = "Xcode"
@@ -1345,7 +1345,7 @@ import StoreKitTest
 
     func testOfferPreviewDisplaysTheStoreKitPriceWithoutATransaction() async throws {
         let config = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "WoundLiteCommerce", withExtension: "storekit"))
-        let session = try freshCommerceTestSession(url: config)
+        let session = try await freshCommerceTestSession(url: config)
         defer { session.clearTransactions() }
         let products = try await Product.products(for: [purchaseProduct])
         let product = try XCTUnwrap(products.first)
@@ -1373,7 +1373,7 @@ import StoreKitTest
         defer { try? FileManager.default.removeItem(at: directory) }
         let file = directory.appendingPathComponent("Annual.storekit")
         try annual.write(to: file, atomically: true, encoding: .utf8)
-        let session = try freshCommerceTestSession(url: file)
+        let session = try await freshCommerceTestSession(url: file)
         defer { session.resetToDefaultState() }
         let products = try await Product.products(for: [purchaseProduct])
         let product = try XCTUnwrap(products.first)
@@ -1390,7 +1390,7 @@ import StoreKitTest
     }
     func testLocalStoreKitPropagatesServerTokenAndDefersFinishUntilAcknowledged()async throws {
         let url=try XCTUnwrap(Bundle(for:Self.self).url(forResource:"WoundLiteCommerce",withExtension:"storekit"))
-        let session=try freshCommerceTestSession(url:url)
+        let session=try await freshCommerceTestSession(url:url)
         defer{session.clearTransactions()}
         let s=PurchaseService();s.environment="Xcode";s.fail=true
         let p=LiteStoreKitPurchaseProvider(xcodeTest:true),j=PurchaseJournal()
@@ -1439,7 +1439,7 @@ import StoreKitTest
 
     func testStoreKitRestoreFinishesSameTransactionAfterAppVerificationRecovers() async throws {
         let config = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "WoundLiteCommerce", withExtension: "storekit"))
-        let session = try freshCommerceTestSession(url: config)
+        let session = try await freshCommerceTestSession(url: config)
         defer { session.clearTransactions() }
         let service = PurchaseService(), journal = PurchaseJournal()
         let account = LiteNativeSession.PurchaseAccount(generation: service.generation, token: service.token)
@@ -1476,7 +1476,7 @@ import StoreKitTest
 
     func testFinishedPurchaseRestoresToSameAccountWithFreshProviderAndEmptyJournal() async throws {
         let config = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "WoundLiteCommerce", withExtension: "storekit"))
-        let session = try freshCommerceTestSession(url: config)
+        let session = try await freshCommerceTestSession(url: config)
         defer { session.clearTransactions() }
 
         let service = PurchaseService()
@@ -1527,7 +1527,7 @@ import StoreKitTest
 
     func testSignedStoreKitRefundRemovesActiveAssociationHintDuringServiceOutage() async throws {
         let config = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "WoundLiteCommerce", withExtension: "storekit"))
-        let session = try freshCommerceTestSession(url: config)
+        let session = try await freshCommerceTestSession(url: config)
         defer { session.clearTransactions() }
         let service = PurchaseService()
         let original = purchaseStore(service, journal: PurchaseJournal())
@@ -1569,7 +1569,7 @@ import StoreKitTest
 
     func testRenewalAfterAccountSwitchRestoresOnlyToOriginalAccountOnSecondInstallation() async throws {
         let config = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "WoundLiteCommerce", withExtension: "storekit"))
-        let session = try freshCommerceTestSession(url: config)
+        let session = try await freshCommerceTestSession(url: config)
         defer { session.clearTransactions() }
         let originalService = PurchaseService()
         let originalStore = purchaseStore(originalService, journal: PurchaseJournal())
@@ -1635,7 +1635,7 @@ import StoreKitTest
 
     func testStoreKitApprovalWhileClosedReopensWithOneAcknowledgment() async throws {
         let url = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "WoundLiteCommerce", withExtension: "storekit"))
-        let sandbox = try freshCommerceTestSession(url: url)
+        let sandbox = try await freshCommerceTestSession(url: url)
         sandbox.askToBuyEnabled = true
         defer { sandbox.askToBuyEnabled = false; sandbox.clearTransactions() }
         let service = PurchaseService(), journal = PurchaseJournal()

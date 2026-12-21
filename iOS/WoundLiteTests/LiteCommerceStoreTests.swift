@@ -4,17 +4,59 @@ import StoreKit
 import StoreKitTest
 @testable import WoundLite
 
-/// A previous simulated purchase may have left Ask to Buy or another override
-/// active if its test process timed out before cleanup.
-@MainActor func freshCommerceTestSession(url: URL) throws -> SKTestSession {
+private enum LocalStoreKitFailure: Error, CustomStringConvertible {
+    case unverifiedApp, unexpectedEnvironment, wrongBundle, sessionUnavailable
+
+    var description: String {
+        switch self {
+        case .unverifiedApp: return "Local StoreKit unavailable. No verified AppTransaction."
+        case .unexpectedEnvironment: return "Local StoreKit required. Expected the Xcode environment."
+        case .wrongBundle: return "Local StoreKit required. AppTransaction belongs to another app."
+        case .sessionUnavailable: return "Local StoreKit unavailable. Cannot confirm test session settings."
+        }
+    }
+}
+
+private func requireLocalDistribution(_ environment: AppStore.Environment, bundleID: String,
+                                      expectedBundleID: String?) throws {
+    guard environment == .xcode else { throw LocalStoreKitFailure.unexpectedEnvironment }
+    guard !bundleID.isEmpty, bundleID == expectedBundleID else { throw LocalStoreKitFailure.wrongBundle }
+}
+
+/// Creating a session can succeed even if the simulator failed to save the
+/// configuration. Never treat a catalog response or an empty history as proof.
+@MainActor func freshCommerceTestSession(url: URL) async throws -> SKTestSession {
     let session = try SKTestSession(contentsOf: url)
+    let app: AppTransaction
+    do {
+        app = try await AppTransaction.shared.payloadValue
+    } catch {
+        throw LocalStoreKitFailure.unverifiedApp
+    }
+    try requireLocalDistribution(app.environment, bundleID: app.bundleID,
+                                 expectedBundleID: Bundle.main.bundleIdentifier)
+    // A timed-out test may have left Ask to Buy or another override active.
     session.resetToDefaultState()
     session.disableDialogs = true
+    guard session.disableDialogs else { throw LocalStoreKitFailure.sessionUnavailable }
     session.clearTransactions()
     return session
 }
 
 final class LiteCommerceStoreTests: XCTestCase {
+    func testLocalSessionRequiresXcodeAndTheSameNonemptyBundleID() throws {
+        let bundle = "example.local.test"
+        try requireLocalDistribution(.xcode, bundleID: bundle, expectedBundleID: bundle)
+        for environment: AppStore.Environment in [.production, .sandbox, .init(rawValue: "Unknown")] {
+            XCTAssertThrowsError(try requireLocalDistribution(environment, bundleID: bundle,
+                                                              expectedBundleID: bundle))
+        }
+        for other: String? in [nil, "", bundle + ".other"] {
+            XCTAssertThrowsError(try requireLocalDistribution(.xcode, bundleID: bundle, expectedBundleID: other))
+        }
+        XCTAssertThrowsError(try requireLocalDistribution(.xcode, bundleID: "", expectedBundleID: ""))
+    }
+
     @MainActor private func waitFor(_ plan: LiteLabPlan, store: LiteCommerceStore) async throws {
         for _ in 0..<40 {
             await store.refresh()
@@ -26,7 +68,7 @@ final class LiteCommerceStoreTests: XCTestCase {
     @MainActor func testRealStoreKitPurchaseRestoreAndRefund() async throws {
         executionTimeAllowance = 60
         let url = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "WoundLiteCommerce", withExtension: "storekit"))
-        let session = try freshCommerceTestSession(url: url)
+        let session = try await freshCommerceTestSession(url: url)
         print("STOREKIT session initialized: purchase")
         defer { session.clearTransactions() }
         let store = LiteCommerceStore()
@@ -56,7 +98,7 @@ final class LiteCommerceStoreTests: XCTestCase {
 
     @MainActor func testEmptyEntitlementSnapshotAfterSyncChecksStoreKitStatusAndRefund() async throws {
         let url = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "WoundLiteCommerce", withExtension: "storekit"))
-        let session = try freshCommerceTestSession(url: url)
+        let session = try await freshCommerceTestSession(url: url)
         defer { session.clearTransactions() }
         _ = try await session.buyProduct(identifier: LiteCommerceStore.productID)
         let transaction = try XCTUnwrap(session.allTransactions().first)
@@ -93,7 +135,7 @@ final class LiteCommerceStoreTests: XCTestCase {
     @MainActor func testExpiredSubscriptionDoesNotKeepPaidQuota() async throws {
         executionTimeAllowance = 60
         let url = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "WoundLiteCommerce", withExtension: "storekit"))
-        let session = try freshCommerceTestSession(url: url)
+        let session = try await freshCommerceTestSession(url: url)
         print("STOREKIT session initialized: expiration")
         defer { session.clearTransactions() }
         _ = try await session.buyProduct(identifier: LiteCommerceStore.productID)
@@ -110,7 +152,7 @@ final class LiteCommerceStoreTests: XCTestCase {
     @MainActor func testPendingPurchaseDoesNotGrantUntilApproved() async throws {
         executionTimeAllowance = 60
         let url = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "WoundLiteCommerce", withExtension: "storekit"))
-        let session = try freshCommerceTestSession(url: url)
+        let session = try await freshCommerceTestSession(url: url)
         session.askToBuyEnabled = true
         defer { session.askToBuyEnabled = false; session.clearTransactions() }
         let store = LiteCommerceStore()
