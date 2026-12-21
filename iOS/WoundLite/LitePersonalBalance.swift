@@ -378,7 +378,7 @@ struct LitePersonalBalanceView: View {
     @State private var value: LitePersonalBalance?
     @State private var verifiedGeneration: Int?
     @State private var denial: LiteTestAccessDenial?
-    @State private var busy = false
+    @State private var currentRead: UUID?
     @State private var message: String?
     @State private var signInFeedback: String?
 
@@ -425,13 +425,34 @@ struct LitePersonalBalanceView: View {
             }
         }
         .navigationTitle(copy.text("個人辨識額度"))
+        .task {
+            // TabView retains this page while the user is working on a photo. Never
+            // restore the old number or start a network request just for switching tabs.
+            guard phase == .active, let previous = verifiedGeneration,
+                  previous == identity.generation, currentRead == nil, value == nil else { return }
+            let id = UUID()
+            currentRead = id
+            let recent = try? await session.recentBalanceForDisplay()
+            guard currentRead == id else { return }
+            currentRead = nil
+            guard !Task.isCancelled, phase == .active, previous == identity.generation else { return }
+            value = recent
+        }
+        .onDisappear { invalidateRead() }
         .onChange(of: identity.generation) { _, _ in
-            value = nil
+            invalidateRead()
             verifiedGeneration = nil
             denial = nil
             message = nil
         }
-        .onChange(of: phase) { _, state in if state != .active { value = nil; verifiedGeneration = nil } }
+        .onChange(of: phase) { _, state in
+            if state != .active { invalidateRead(); verifiedGeneration = nil }
+        }
+    }
+
+    private func invalidateRead() {
+        currentRead = nil
+        value = nil
     }
 
     private var balanceDetails: some View {
@@ -443,7 +464,9 @@ struct LitePersonalBalanceView: View {
                 if value.pending > 0 { LabeledContent(copy.text("處理中或已預留"), value: copy.format("%@ 次", String(value.pending))) }
                 Text(copy.format("核對於 %@；%@ 重置。", copy.date(Date(timeIntervalSince1970: Double(value.as_of)), includesDate: false), copy.date(Date(timeIntervalSince1970: Double(value.resets_at)))))
                     .font(.footnote).foregroundStyle(.secondary)
-            } else if value != nil {
+            } else if currentRead != nil {
+                ProgressView(copy.text("正在核對…"))
+            } else if value != nil || verifiedGeneration != nil {
                 Text(copy.text("請重新核對目前帳號的今日額度。"))
             } else if let denial {
                 Text(LiteServiceCopy.text(denial.balanceMessage, locale: locale))
@@ -456,31 +479,37 @@ struct LitePersonalBalanceView: View {
     }
 
     private var checkButton: some View {
-        Button(copy.text(busy ? "正在核對…" : "核對今日額度")) { Task { await refresh() } }
-            .disabled(busy || phase != .active).accessibilityIdentifier("personalQuotaCheck")
+        Button(copy.text(currentRead == nil ? "核對今日額度" : "正在核對…")) {
+            guard currentRead == nil, phase == .active, session.purchaseObservationAccount != nil else { return }
+            let id = UUID()
+            currentRead = id
+            value = nil
+            verifiedGeneration = nil
+            message = nil
+            denial = nil
+            let generation = identity.generation
+            Task { await refresh(id, generation: generation) }
+        }
+        .disabled(currentRead != nil || phase != .active).accessibilityIdentifier("personalQuotaCheck")
     }
 
-    @MainActor private func refresh() async {
-        guard !busy, phase == .active, session.purchaseObservationAccount != nil else { return }
-        value = nil
-        message = nil
-        denial = nil
-        busy = true
-        defer { busy = false }
-        let start = identity.generation
+    @MainActor private func refresh(_ id: UUID, generation start: Int) async {
+        defer { if currentRead == id { currentRead = nil } }
+        func active() -> Bool { currentRead == id && phase == .active && identity.generation == start }
+        guard active() else { return }
         do {
-            let balance = try await session.personalBalance(forDisplayWhile: { phase == .active })
-            guard phase == .active, identity.generation == start else { throw LiteAccountFailure.conflict }
+            let balance = try await session.personalBalance(forDisplayWhile: active)
+            guard active() else { return }
             value = balance
             verifiedGeneration = start
         } catch let denial as LiteTestAccessDenial {
-            guard phase == .active, identity.generation == start else { return }
+            guard active() else { return }
             self.denial = denial
         } catch is LiteServiceBudgetWait {
-            guard identity.generation == start else { return }
+            guard active() else { return }
             message = "今日額度尚未確認。"
         } catch {
-            guard identity.generation == start else { return }
+            guard active() else { return }
             message = "今日額度尚未確認。請先核對個人服務登入，或稍後再試。"
         }
     }

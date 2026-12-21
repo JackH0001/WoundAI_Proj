@@ -674,11 +674,10 @@ struct LiteSandboxSignedTransport: LiteAuthenticatedTransport {
         return context
     }
 
-    /// Only an idle measurement or stable photo may reuse a positive display. Purchases,
-    /// sponsor eligibility, manual checks and recognition always use live admission.
-    func measurementBalance(automatic: Bool) async throws -> (value: LitePersonalBalance, reused: Bool) {
-        let generation = identity.generation
-        if automatic, access.changingBalance == 0, let read = access.lastBalance, let value = read.value,
+    /// Display only. Returning to Settings can check the same short-lived snapshot as
+    /// Measure without fetching a balance or refreshing the lifetime of the snapshot.
+    func recentBalanceForDisplay() async throws -> LitePersonalBalance? {
+        if access.changingBalance == 0, let read = access.lastBalance, let value = read.value,
            let permit = read.permit, let account = purchaseObservationAccount,
            account.generation == read.generation, account.token == permit.session.app_account_token,
            balanceRetryDeadline == nil, !purchases.busy, !identity.busy,
@@ -690,6 +689,14 @@ struct LiteSandboxSignedTransport: LiteAuthenticatedTransport {
            read.started.duration(to: .now) < .seconds(30),
            value.canReuseForDisplay(at: identity.now(), session: permit.session) {
             try Task.checkCancellation()
+            return value
+        }
+        return nil
+    }
+
+    func measurementBalance(automatic: Bool) async throws -> (value: LitePersonalBalance, reused: Bool) {
+        let generation = identity.generation
+        if automatic, let value = try await recentBalanceForDisplay() {
             return (value, true)
         }
         try Task.checkCancellation()

@@ -5174,6 +5174,38 @@ extension LiteNativeSessionTests {
         }
     }
 
+    func testReturningToSettingsChecksOnlyTheLatestDisplayWithoutNetwork() async throws {
+        let wire = try SessionWire(), session = try await balanceSession(wire)
+        let empty = try await session.recentBalanceForDisplay()
+        XCTAssertNil(empty)
+        let first = try await session.personalBalance(forDisplayWhile: { true })
+        let current = try await session.recentBalanceForDisplay()
+        XCTAssertEqual(current, first)
+        let calls = await wire.counts()
+        XCTAssertEqual(calls["account/status"], 1)
+        XCTAssertEqual(calls["service/balance"], 1)
+        _ = try await session.personalBalance(forDisplayWhile: { false })
+        let noLongerVisible = try await session.recentBalanceForDisplay()
+        XCTAssertNil(noLongerVisible)
+        let after = await wire.counts()
+        XCTAssertEqual(after["service/balance"], 2)
+    }
+
+    func testReturningToSettingsNeverRestoresBalanceAfterLogoutDuringRead() async throws {
+        let wire = try SessionWire(), apple = SessionApple()
+        let session = try await balanceSession(wire, apple: apple)
+        _ = try await session.personalBalance(forDisplayWhile: { true })
+        apple.onAuthorized = {
+            apple.onAuthorized = nil
+            await session.identity.signOut()
+        }
+        let current = try? await session.recentBalanceForDisplay()
+        XCTAssertNil(current)
+        XCTAssertNil(session.purchaseObservationAccount)
+        let calls = await wire.counts()
+        XCTAssertEqual(calls["service/balance"], 1)
+    }
+
     func testAllowanceDisplayAfterRecognitionOrLostReplyChecksServer() async throws {
         for lost in [false, true] {
             let wire = try SessionWire(), session = try await balanceSession(wire)
@@ -5182,6 +5214,10 @@ extension LiteNativeSessionTests {
             let id = await wire.capture(), image = await wire.image()
             _ = try await session.service.enqueue(captureID: id, jpeg: image)
             _ = try await session.service.resume(id) { _ in image }
+            let stale = try await session.recentBalanceForDisplay()
+            XCTAssertNil(stale)
+            let before = await wire.counts()
+            XCTAssertEqual(before["service/balance"], 1)
             let row = try await session.measurementBalance(automatic: true)
             XCTAssertFalse(row.reused)
             let calls = await wire.counts()
