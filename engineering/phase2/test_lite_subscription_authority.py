@@ -89,7 +89,7 @@ class AuthorityTests(unittest.TestCase):
     def grant(self):return self.a.grant(BINDING)
 
     def test_verified_chain_current_active_returns_ten_and_durable_proof(self):
-        g=self.grant();self.assertEqual(g.limit,10);g.validate(BINDING.subject,NOW)
+        g=self.grant();self.assertEqual((g.plan,g.limit),("plus",10));g.validate(BINDING.subject,NOW)
         self.assertEqual(g.valid_until,NOW+30)
         key=hashlib.sha256(('woundlite/subscription-proof/1\0'+g.proof).encode()).digest()
         _,proof=self.store.load(key)
@@ -132,13 +132,13 @@ class AuthorityTests(unittest.TestCase):
     def test_later_refund_status_overrides_old_unexpired_signed_purchase(self):
         self.assertEqual(self.grant().limit,10)
         # API status is current; replaying the old valid JWS alone cannot restore Plus.
-        self.status=5;self.assertEqual(self.grant().limit,2)
+        self.status=5;self.assertEqual(self.grant().plan,"free")
         self.assertEqual(self.grant().limit,2)
 
     def test_expired_and_billing_retry_without_grace_are_free(self):
         self.payload['expiresDate']=(NOW-1)*1000
         for status in (2,3):
-            self.status=status;self.assertEqual(self.grant().limit,2)
+            self.status=status;g=self.grant();self.assertEqual((g.plan,g.limit),("free",2))
 
     def test_grace_unknown_or_inconsistent_status_never_invents_entitlement(self):
         for status,error in [(4,StateUnavailable),(99,SubscriptionRejected),(2,StateUnavailable),(3,StateUnavailable)]:

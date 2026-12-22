@@ -233,7 +233,7 @@ class ServiceHTTPTests(SignedServiceClient, unittest.TestCase):
         self.assertEqual(blocked.json['retry_after'], 30)
         self.assertEqual(self.quota()['attempts'], 2)
         self.e.now += 30
-        plus = DailyGrant(self.subject, 10, digest('synthetic-plus'), self.e.now, self.e.now + 30)
+        plus = DailyGrant(self.subject, 10, digest('synthetic-plus'), self.e.now, self.e.now + 30, plan='plus')
         with patch.object(self.accounts, 'grant', return_value=plus):
             receipt = self.complete(3)
             self.assertEqual(self.run_request(3).json, receipt.json)

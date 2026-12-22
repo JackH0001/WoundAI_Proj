@@ -30,6 +30,70 @@ private actor BalanceTransport: LiteAuthenticatedTransport {
                                     "used":1,"pending":1,"limit":2,"remaining":0,"attempt_limit_reached":false]
         return try JSONSerialization.data(withJSONObject: values.merging(overrides){_,n in n})
     }
+    private func checked(_ fields: [String: Any]) throws -> LitePersonalBalance {
+        let value = try JSONDecoder().decode(LitePersonalBalance.self, from: data(fields))
+        try value.validate(account: account, at: date)
+        return value
+    }
+
+    func testExplicitPlanDrivesTheOfferEvenWhenTheLimitChanges() async throws {
+        let paid = try checked(["plan": "plus", "plus_limit": 2])
+        var checkedApple = false, refreshed = false
+        await LiteOfferPlanStatus.observe(fetch: { paid }, checkSavedPurchase: { checkedApple = true },
+                                           waitUntil: { _ in }, publish: { _ in })
+        XCTAssertFalse(checkedApple)
+        XCTAssertEqual(paid.plan, .plus)
+        await LiteOfferPlanStatus.available(paid).handlePurchaseTap(displayed: paid, at: date,
+            refresh: { refreshed = true }, purchase: { XCTFail("Already on Plus") })
+        XCTAssertTrue(refreshed)
+
+        let free = try checked(["plan": "free", "limit": 3, "plus_limit": 12, "used": 10, "pending": 0])
+        XCTAssertEqual(free.plan, .free)
+        XCTAssertTrue(free.canGainUsesWithPlus)
+        await LiteOfferPlanStatus.observe(fetch: { free }, checkSavedPurchase: { checkedApple = true },
+                                           waitUntil: { _ in }, publish: { _ in })
+        XCTAssertTrue(checkedApple)
+        var purchased = false
+        await LiteOfferPlanStatus.available(free).handlePurchaseTap(displayed: free, at: date,
+            refresh: { XCTFail("Fresh free account") }, purchase: { purchased = true })
+        XCTAssertTrue(purchased)
+    }
+
+    func testNoUpgradePromiseWithoutVerifiedPlusCapacity() throws {
+        let exhausted: [String: Any] = ["plan": "free", "limit": 3, "used": 3, "pending": 0]
+        for fields: [String: Any] in [
+            [:], ["plus_limit": 12, "used": 12], ["plus_limit": 12, "pending": 1],
+            ["plus_limit": 12, "attempt_limit_reached": true], ["plan": "plus", "plus_limit": 3]
+        ] {
+            let balance = try checked(exhausted.merging(fields) { _, new in new })
+            XCTAssertFalse(balance.canGainUsesWithPlus)
+        }
+    }
+
+    func testLegacyPlansAndMalformedPlanResponses() throws {
+        XCTAssertEqual(try checked([:]).plan, .free)
+        XCTAssertEqual(try checked(["limit": 10, "remaining": 8]).plan, .plus)
+        XCTAssertEqual(try checked(["plan": "plus", "limit": 5, "remaining": 3]).plan, .plus)
+        for fields: [String: Any] in [
+            ["limit": 5, "remaining": 3], ["plus_limit": 10], ["plan": NSNull()], ["plan": 1],
+            ["plan": "unknown"], ["plan": "plus", "plus_limit": 10], ["plan": "free", "plus_limit": NSNull()],
+            ["plan": "free", "plus_limit": 0], ["plan": "free", "limit": 0], ["plan": "free", "limit": -1]
+        ] {
+            XCTAssertThrowsError(try checked(fields))
+        }
+    }
+
+    func testServiceUnavailableCannotPresentAnUpgradeEvenWithAFreeBody() async throws {
+        let wire = BalanceTransport(try data(["plan": "free", "plus_limit": 10, "used": 2, "pending": 0]))
+        await wire.respond(status: 503)
+        var states: [LiteOfferPlanStatus] = []
+        await LiteOfferPlanStatus.observe(fetch: {
+            try await LitePersonalBalance.fetch(context: self.context, transport: wire, now: { self.date })
+        }, checkSavedPurchase: { XCTFail("Unavailable plan must not proceed") },
+           waitUntil: { _ in XCTFail("No verified balance") }, publish: { states.append($0) })
+        XCTAssertEqual(states, [.checking, .unavailable])
+    }
+
     func testOfferRechecksAtUTCResetAndStopsAfterSecondSnapshotExpires() async throws {
         let midnight = (day / 86400 + 1) * 86400
         let free = try JSONDecoder().decode(LitePersonalBalance.self, from: data(["as_of": midnight - 2]))
@@ -168,7 +232,7 @@ private actor BalanceTransport: LiteAuthenticatedTransport {
     }
 
     func testForeignAccountOldDayOrResearchQuotaCannotAppearAsPersonalBalance() throws {
-        for changes: [String:Any] in [["account_sha256":String(repeating:"4",count:64)],["limit":5],
+        for changes: [String:Any] in [["account_sha256":String(repeating:"4",count:64)],
                                       ["remaining":2],["pending":31],["used":-1],["resets_at":day],
                                       ["as_of":Int.max],["as_of":day+120]] {
             let v = try JSONDecoder().decode(LitePersonalBalance.self,from:data(changes))

@@ -49,7 +49,8 @@ class LedgerTests(unittest.TestCase):
         self.l.initialize_day(SUBJECT, self.day, baseline_successes=0, baseline_attempts=0, manifest_sha256=BASELINE)
 
     def grant(self, limit=2):
-        return DailyGrant(SUBJECT, limit, digest(['synthetic-verification',limit]), self.now, self.now+30)
+        return DailyGrant(SUBJECT, limit, digest(['synthetic-verification',limit]), self.now, self.now+30,
+                          plan={2:'free',10:'plus'}[limit])
 
     def reserve(self, n=1, grant=None, day=None):
         return self.l.reserve(SUBJECT, self.day if day is None else day, f'{n:032x}', 'b'*64, grant or self.grant())
@@ -109,6 +110,14 @@ class LedgerTests(unittest.TestCase):
         for n in range(3,11):self.complete(n,limit=10)
         with self.assertRaises(UsageLimit):self.reserve(11,self.grant(10))
         self.assertEqual(self.snapshot(10)['used'],10)
+
+    def test_wrong_or_unknown_plan_cannot_create_a_reservation_or_show_a_balance(self):
+        for plan in ('plus','unknown',None,True):
+            grant=replace(self.grant(),plan=plan)
+            with self.subTest(plan=plan):
+                with self.assertRaises(UsageConflict):self.reserve(1,grant)
+                with self.assertRaises(UsageConflict):self.l.current_balance(SUBJECT,grant)
+        self.assertEqual(self.snapshot()['attempts'],0)
 
     def test_pending_retry_is_clipped_at_midnight_and_returns_same_ticket(self):
         self.now = (self.day + 1) * 86400 - 4

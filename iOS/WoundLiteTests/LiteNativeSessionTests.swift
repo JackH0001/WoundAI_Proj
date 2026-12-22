@@ -5062,7 +5062,7 @@ extension LiteNativeSessionTests {
                 app_account_token: sessionToken, expires_at: issued + untilExpiry)
             let value = LitePersonalBalance(v: 1, as_of: issued, resets_at: reset, used: used, pending: pending,
                 limit: 2, remaining: max(0, 2-used-pending), account_sha256: other ? String(repeating: "c", count: 64) : sessionHash,
-                attempt_limit_reached: capped)
+                attempt_limit_reached: capped, plan: .free, plusLimit: 10)
             return value.canReuseForDisplay(at: Date(timeIntervalSince1970: Double(issued) + age), session: state)
         }
         XCTAssertTrue(eligible(age: 29.99))

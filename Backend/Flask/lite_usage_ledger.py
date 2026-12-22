@@ -11,6 +11,7 @@ unknown write outcome NEVER authorizes inference. A claimed job never expires or
 re-executes automatically. This trades availability for bounded paid work.
 """
 from dataclasses import dataclass
+from types import MappingProxyType
 import copy
 import hashlib
 import json
@@ -53,6 +54,11 @@ def _integer(value):
     return value
 
 
+# Current signed cutover policy. Stored v1 proof and ledger formats stay unchanged.
+# Entitlement chooses a plan first. No amount can confer an entitlement.
+DAILY_LIMITS = MappingProxyType({'free': 2, 'plus': 10})
+
+
 @dataclass(frozen=True)
 class DailyGrant:
     """Internal trusted-policy result, never deserialize from an HTTP body.
@@ -65,9 +71,11 @@ class DailyGrant:
     proof: str
     issued_at: int
     valid_until: int
+    plan: str
 
     def validate(self, subject, now):
-        if (self.subject != _subject(subject) or type(self.limit) is not int or self.limit not in (2, 10)
+        if (self.subject != _subject(subject) or type(self.plan) is not str
+                or type(self.limit) is not int or DAILY_LIMITS.get(self.plan) != self.limit
                 or not _integer(self.issued_at) <= now < _integer(self.valid_until)
                 or self.valid_until - self.issued_at > 60):
             raise UsageConflict('invalid or expired server grant')
@@ -76,7 +84,7 @@ class DailyGrant:
 
 def free_grant(subject, now):
     _subject(subject); _integer(now)
-    return DailyGrant(subject, 2, digest({'policy': 'free2/v1'}), now, now+30)
+    return DailyGrant(subject, DAILY_LIMITS['free'], digest({'policy': 'free2/v1'}), now, now+30, plan='free')
 
 
 @dataclass(frozen=True)
@@ -327,7 +335,8 @@ class UsageLedger:
         if current // 86400 != day:
             raise StateUnavailable('UTC day changed during balance read')
         return dict(v=1, account_sha256=digest(subject), as_of=now, resets_at=(day+1)*86400, used=used,
-                    pending=pending, limit=grant.limit, remaining=max(0, grant.limit-used-pending),
+                    pending=pending, plan=grant.plan, plus_limit=DAILY_LIMITS['plus'],
+                    limit=grant.limit, remaining=max(0, grant.limit-used-pending),
                     attempt_limit_reached=attempts>=self.ATTEMPT_LIMIT)
 
     def snapshot(self, subject, day, grant):
@@ -338,14 +347,15 @@ class UsageLedger:
         return dict(day=day, used=used, pending=pending, attempts=attempts, limit=grant.limit,
                     remaining=max(0, grant.limit-used-pending), attempt_limit=self.ATTEMPT_LIMIT)
 
-    def require_available(self, used, pending, attempts, limit, now):
+    def require_available(self, used, pending, attempts, grant, now):
+        limit = grant.limit
         until_reset = 86400 - now % 86400
         if attempts >= self.ATTEMPT_LIMIT:
             raise UsageLimit('attempt_quota', until_reset)
         if used + pending >= limit:
             state = 'pending' if used < limit else 'used'
             # A reservation can close or a free account can upgrade during the day.
-            can_change_today = state == 'pending' or (limit == 2 and used < 10)
+            can_change_today = state == 'pending' or (grant.plan == 'free' and used < DAILY_LIMITS['plus'])
             retry = min(30, until_reset) if can_change_today else until_reset
             raise UsageLimit('success_quota', retry, success_quota_state=state)
 
@@ -372,7 +382,7 @@ class UsageLedger:
                 raise UsageConflict('day/clock changed during admission')
             grant.validate(subject, now)
             used, pending, attempts = self._counts(state)
-            self.require_available(used, pending, attempts, grant.limit, now)
+            self.require_available(used, pending, attempts, grant, now)
             state['entries'][operation] = dict(digest=request_digest, proof=grant.proof,
                 limit=grant.limit, worker=None, history=[[now, 'reserved']])
             state['updated'] = now

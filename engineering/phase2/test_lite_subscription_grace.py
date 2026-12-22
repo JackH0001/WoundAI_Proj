@@ -57,7 +57,7 @@ class GraceAuthorityTests(unittest.TestCase):
 
     def test_valid_grace_admits_ten_with_both_signed_proofs_and_expiry(self):
         with patch.object(self.a.client,'get_all_subscription_statuses',wraps=self.a.client.get_all_subscription_statuses) as q:
-            g=self.grant();self.assertEqual(q.call_count,1)
+            g=self.grant();self.assertEqual(q.call_count,1);self.assertEqual(g.plan,"plus")
         g.validate(apple.BINDING.subject,self.a.now)
         self.assertEqual((g.limit,g.valid_until),(10,self.a.now+30))
         p=self.proof(g);self.assertEqual(p['v'],2);self.assertEqual(p['entitlement_basis'],'billing-grace')

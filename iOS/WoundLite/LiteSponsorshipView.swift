@@ -28,7 +28,7 @@ struct LiteNativeSponsorSection: View {
             let known = try await session.purchases.provider.knownPurchases()
             guard generation == session.identity.generation, !session.identity.busy, !session.purchases.busy,
                   let storefront = await Storefront.current else { throw LiteSponsorError.unavailable }
-            return LiteSponsorEligibility(free: balance.limit == 2 && known.isEmpty,
+            return LiteSponsorEligibility(free: balance.plan == .free && known.isEmpty,
                 market: storefront.countryCode, checkedAt: Date(timeIntervalSince1970: Double(balance.as_of)))
         })
     }

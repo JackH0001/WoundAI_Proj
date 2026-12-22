@@ -282,7 +282,7 @@ class CustodyTests(unittest.TestCase):
             now = 1793810000
             ledger = UsageLedger(SQLiteStateStore(path), namespace='synthetic-quota', clock=lambda: now)
             ledger.initialize_day(original, now//86400, baseline_successes=0, baseline_attempts=0, manifest_sha256='a'*64)
-            grant = DailyGrant(original, 2, 'b'*64, now, now+30)
+            grant = DailyGrant(original, 2, 'b'*64, now, now+30, plan='free')
             ticket = ledger.reserve(original, now//86400, 'c'*32, 'd'*64, grant)
             self.assertTrue(ledger.claim(ticket, 'e'*32))
             ledger.settle(ticket, 'e'*32, 'succeeded', 'f'*64)

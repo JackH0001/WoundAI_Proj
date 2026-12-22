@@ -13,7 +13,7 @@ from lite_attest_state import StateUnavailable
 from lite_service_subscription_links import (ServiceSubscriptionLinks, SubscriptionLinkConflict,
     SubscriptionMigrationRequired, stable_subscription_key)
 from lite_subscription_authority import ServiceBinding
-from lite_usage_ledger import DailyGrant, digest, _hex, _integer
+from lite_usage_ledger import DailyGrant, UsageConflict, digest, _hex, _integer
 
 
 def scope(policy):
@@ -264,8 +264,10 @@ class StableSubscriptionLinks:
             intent=self._intent(identity)
             if intent is None or intent['authorization']!=authorization_sha256:raise StateUnavailable('intent not confirmed')
         def fresh():
-            if intent['apple_proof'] is not None:
-                DailyGrant(s,intent['observed_limit'],intent['apple_proof'],intent['verified_at'],intent['valid_until']).validate(s,self.now())
+            # _intent validated this immutable v1 observation. It contains no plan.
+            # Recheck its lease without turning a historical limit into a grant.
+            if intent['apple_proof'] is not None and not intent['verified_at'] <= self.now() < intent['valid_until']:
+                raise UsageConflict('invalid or expired server grant')
         fresh()
         guard=dict(v=1,scope=self.scope,subject_hash=digest(s),token_hash=digest(t))
         key=stable_subscription_key(self.policy,s,'guard');g=self.store.load(key)

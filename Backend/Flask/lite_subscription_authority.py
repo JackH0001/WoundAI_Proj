@@ -11,7 +11,7 @@ import hashlib
 import re
 import time
 import uuid
-from lite_usage_ledger import DailyGrant, UsageConflict, digest, _integer, _subject
+from lite_usage_ledger import DAILY_LIMITS, DailyGrant, UsageConflict, digest, _integer, _subject
 from lite_attest_state import StateUnavailable
 from audit_chain_contract import loads_json_object_strict
 
@@ -236,16 +236,17 @@ class AppleSubscriptionAuthority:
             raise SubscriptionRejected('invalid revocation')
         if status==4:
             renewal,grace,ended,until=self._grace(row,binding,expires,began,revoked)
-            limit=10
+            plan='plus'
         elif status==1:
             if revoked is not None or expires<=ended*1000:
                 raise StateUnavailable('contradictory active status; refresh instead of grant')
-            limit=10; until=min(expires//1000,ended+30)
+            plan='plus'; until=min(expires//1000,ended+30)
             if until<=ended: raise StateUnavailable('expiry boundary; refresh')
         else:
             if status in (2,3) and expires>ended*1000:
                 raise StateUnavailable('contradictory expired/retry status')
-            limit=2;until=ended+30
+            plan='free';until=ended+30
+        limit=DAILY_LIMITS[plan]
         evidence=dict(v=1,kind='apple-status-query',subject_hash=digest(binding.subject),
             account_binding_hash=digest([binding.app_account_token,binding.original_transaction]),
             bundle=p.bundle,app_id=p.app_id,environment=p.environment,product=p.product,
@@ -272,4 +273,4 @@ class AppleSubscriptionAuthority:
         stored=self.proofs.load(key)
         if stored is None or stored[1]!=evidence:
             raise StateUnavailable('subscription proof not confirmed')
-        return DailyGrant(binding.subject,limit,proof,ended,until)
+        return DailyGrant(binding.subject,limit,proof,ended,until,plan=plan)
