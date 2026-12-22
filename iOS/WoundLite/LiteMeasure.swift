@@ -749,6 +749,10 @@ final class LiteMeasureVM: ObservableObject {
     }
     /// An alert or slot lookup cannot authorize a different photo or save mode.
     var saveGeneration: Int { gen }
+    var pendingSaveOperation: String? {
+        guard draft != nil, hasManualContour, let result = serviceResult, result.next == "status" else { return nil }
+        return result.operation
+    }
 
     /// The UI and recovery tests use this same commit path. Photos/depth stay
     /// intact on an uncertain index write; only a verified save clears the UI.
@@ -783,6 +787,7 @@ final class LiteMeasureVM: ObservableObject {
             quality: outlineOnly ? LiteRecord.outlineOnlyQuality : (warnings.isEmpty ? "ok" : "注意"),
             imageName: name, source: source,
             polysJson: polysJSON, depthName: depthName)
+        record.savedRecognitionOperation = pendingSaveOperation
         record.cloudSync = cloudBinding.map { LiteCloudSyncState(binding: $0) }
         record.measurementContext = measured.map { LiteMeasurementContext(depth: depth, result: $0, warnings: warnings) }
         record.contourOrigin = contourOrigin
@@ -1226,6 +1231,7 @@ struct LiteMeasureView: View {
     @State private var showSaveConfirmation = false
     @State private var saveGeneration = -1
     @State private var saveWithoutArea = false
+    @State private var saveOperation: String?
     @State private var saveNotice: String?
     @State private var blockedSave: (image: UIImage, target: LiteWoundSaveTarget, generation: Int?, limit: LiteWoundSlotLimit?)?
     private enum SlotDestination: String, Identifiable {
@@ -1474,10 +1480,15 @@ struct LiteMeasureView: View {
                 Text(copy.text("這會取代這次拍攝尚未存入紀錄的圈選，不會重新辨識或使用額度。"))
             }
             .alert(copy.text("確認傷口位置"), isPresented: $showSaveConfirmation, presenting: saveTarget) { target in
-                Button(copy.text("返回修改"), role: .cancel) { saveTarget = nil }
-                Button(copy.text(saveWithoutArea ? "確認存成無面積紀錄" : "確認並存入")) { saveConfirmed(target) }
+                if saveOperation != nil {
+                    Button(copy.text("繼續等待"), role: .cancel) { saveTarget = nil }
+                    Button(copy.text(saveWithoutArea ? "先存手繪（無面積）" : "先存手繪")) { saveConfirmed(target) }
+                } else {
+                    Button(copy.text("返回修改"), role: .cancel) { saveTarget = nil }
+                    Button(copy.text(saveWithoutArea ? "確認存成無面積紀錄" : "確認並存入")) { saveConfirmed(target) }
+                }
             } message: { target in
-                Text(copy.confirmation(target))
+                Text(copy.confirmation(target) + (saveOperation == nil ? "" : "\n\n" + copy.text("雲端辨識尚未確認。先存手繪不會取消辨識，完成時仍可能扣額。可在紀錄頁查詢原結果，手繪不會被取代。")))
             }
             .fullScreenCover(isPresented: $showCamera) {
                 CameraCaptureView(
@@ -1679,6 +1690,7 @@ struct LiteMeasureView: View {
                 saveTarget = target
                 saveGeneration = vm.saveGeneration
                 saveWithoutArea = outlineOnly
+                saveOperation = vm.pendingSaveOperation
                 showSaveConfirmation = true
             } label: {
                 if woundCheck == .saving {
@@ -1720,6 +1732,11 @@ struct LiteMeasureView: View {
         defer { saveTarget = nil }
         let generation = saveGeneration
         let outlineOnly = saveWithoutArea
+        let operation = saveOperation
+        guard operation == vm.pendingSaveOperation else {
+            saveNotice = "辨識狀態已更新，請重新確認後存入。"
+            return
+        }
         guard vm.savedId == nil, !vm.busy, !store.needsReload, generation == vm.saveGeneration,
               outlineOnly ? vm.canSaveOutlineOnly : vm.estimate.map({ liteVerdict($0).usable }) == true else { return }
         guard currentSaveTarget == target else {
@@ -1746,7 +1763,7 @@ struct LiteMeasureView: View {
                     ? try LiteWoundRoster.newID(for: draftID ?? UUID().uuidString) : target.woundID
                 let permit = try await nativeSession?.woundPermit(id: id, owner: owner) { fullRoster = $0 }
                 guard nativeSession?.identity.generation == accountGeneration, vm.image === image,
-                      vm.draft?.id == draftID, currentSaveTarget == target,
+                      vm.draft?.id == draftID, currentSaveTarget == target, vm.pendingSaveOperation == operation,
                       vm.saveGeneration == generation, !store.needsReload, !vm.busy, vm.savedId == nil else { throw LiteWoundTrackingError.changed }
                 guard store.maySave(to: id, permit: permit) else {
                     if permit == nil {

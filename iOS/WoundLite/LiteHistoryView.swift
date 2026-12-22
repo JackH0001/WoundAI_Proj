@@ -313,6 +313,12 @@ struct LiteRecordDetailView: View {
                                         imageH: img.cgImage?.height ?? 1)
                         }
                         detailCard(r)
+                        if r.source == "manual", let nativeSession, !store.needsReload {
+                            LiteHistoryRecognitionPanel(record: r, store: store, identity: nativeSession.identity,
+                                                        service: nativeSession.service)
+                                .id([r.id, r.imageName, r.woundAccount ?? "", r.savedRecognitionOperation ?? ""])
+                                .disabled(busy || pdfBusy)
+                        }
                         if !r.isOutlineOnly, LiteNativeBuild.showsSavedRecordTest, let nativeSession {
                             NavigationLink(copy.text("此筆服務辨識驗收（內部）")) {
                                 LiteSavedServiceView(recordID:r.id,records:store,session:nativeSession)

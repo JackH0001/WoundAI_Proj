@@ -60,6 +60,8 @@ struct LiteRecord: Codable, Identifiable {
     var woundEnded: Bool? = nil
     var cloudSync: LiteCloudSyncState? = nil
     var researchCapture: LitePendingResearchCapture? = nil
+    /// Pins a pending personal lookup. Never used to submit a photo or authorize research.
+    var savedRecognitionOperation: String? = nil
     var manuallyConfirmed: Bool? = nil
     /// Old values remain unchanged; missing provenance is not retroactively certified.
     var measurementContext: LiteMeasurementContext? = nil

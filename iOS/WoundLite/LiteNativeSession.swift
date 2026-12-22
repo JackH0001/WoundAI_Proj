@@ -1079,7 +1079,9 @@ extension ImageLoadQueue {
     }
 }
 
-private struct LiteSavedServicePreview: View {
+struct LiteSavedServicePreview: View {
+    @Environment(\.locale) private var locale
+    private var copy: LiteHistoryCopy { LiteHistoryCopy(locale: locale) }
     let journal: LiteServiceRecord
     let answer: LiteServiceResult
     let images: LocalImageStore
@@ -1092,11 +1094,11 @@ private struct LiteSavedServicePreview: View {
             if let image {
                 LitePreview(image: image, polys: answer.wound_polygons.map { $0.map { $0.map(Int.init) } },
                             imageW: answer.image_w, imageH: answer.image_h)
-                Text("服務圈選參照；未覆寫原紀錄或重新計算原面積。")
+                Text(copy.text("雲端圈選僅供對照，紀錄中的手繪與面積不變。"))
             } else if checked {
-                Text("無法核對原照片，這次不顯示服務圈選。原紀錄與辨識回執保留。")
+                Text(copy.text("無法核對原照片，這次不顯示服務圈選。原紀錄與辨識回執保留。"))
             } else {
-                ProgressView("正在核對原照片…")
+                ProgressView(copy.text("正在核對原照片…"))
             }
         }.task {
             if let name {
