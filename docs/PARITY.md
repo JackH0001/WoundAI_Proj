@@ -43,7 +43,7 @@ allow:
 }
 ```
 
-此登記只允許 **Android 29 對醫療 iOS 27（原始碼版號；已安裝 MMH iOS 的獨立建置號為 37）**。缺理由、缺對齊條件、任一版號改變、重複登記或兩端已同號但未刪除登記，一律拒絕。WoundLite 是不同產品，build 28 不作 Android 醫療版的比較值。這是目前可覆核候選，尚未推送或宣稱 Windows 驗證通過。
+本次版號例外僅限 **Android 31 與醫療 iOS 27**，依據為 `Android/version.properties` 與 `iOS/project.yml`。機構版的 `iOS/project.institution.yml` 另設 39，WoundLite 也單獨編號。此處核對原始碼設定，實際分發版本須另查。缺少理由或對齊條件、任一版號變更、重複登記或同號後仍保留例外，均應拒絕。
 
 `/api/v1/lite/annotation/revision` 是 Lite 28 的修訂回執端點，仍屬 iOS Lite 產品邊界；Android Lite 若日後建立，必須撤銷相應宣告並實作同一契約。
 
@@ -164,12 +164,12 @@ Android 已在 `BackendClient.health()`、`BackendWarmup.degradedBanner()` 補�
 | 拍攝：圓形快門鍵 | ❌ | ✅ | iOS 72pt 圓形（相機的標準操作語彙）；Android 是文字按鈕「拍攝」。純外觀，列入備查 |
 | 修邊：組織按鈕色塊實心可辨 | ❌ | ✅ | `fda4c8a`（Android）先做，iOS 抄過去後**實機回報「α115 再乘 0.4 淡到像空心按鈕」**，改為不透明底色（選中 0.95／可用 0.65／停用 0.35）。Android 仍是 `Color(T_COLORS[c])` 半透明 α≈0.45、停用 α≈0.18——正是 iOS 回報的那個值。<br>這一列是**反向 backport**：差異的來源是 iOS 多做了一輪實機修正 |
 | 修邊：底稿 `seedAuto` 不卡主執行緒 | ❌ | ✅ | iOS `25cbff7` 註明**實測 >10 秒白凍**，改背景 `runSeed` ＋鎖畫布提示。Android `WoundEditScreen.kt` 的 `seedAuto` 仍在 `remember { }`（＝組合／主執行緒）。<br>諷刺的是 Android 自己在 `stamp()` 裡已寫明 seedAuto「在 2200² 上是近千萬次寫入，跑在筆畫進行中的主執行緒上」並為此限定只在 B_PAINT 呼叫——**但開畫面那一次仍是同步的** |
-| 結果頁：組織圖層 | ✅ | ❌ | Android 參照圖三層（輪廓／組織／校正框）且等比全寬；iOS `AnalysisPreview` 使用可雙指操作的 `WoundImagePreview`、僅輪廓＋校正框兩個開關。**此列 Android 領先** |
-| 結果頁：組織層取自醫師修邊柵格 | ✅ | ❌ | Android 2026-10-06 起優先用 `EditRaster`（修改前無條件重跑色彩啟發式 → 百分比更新了圖沒更新）。iOS 無組織層，不適用 |
-| 結果頁：雙指縮放平移檢視細節 | ✅ 本機候選 | ✅ | Android `AnalysisPreview` 已加入雙指縮放／平移及重設；iOS `WoundZoomPreview` 使用 UIScrollView。Android r5 尚待實機／Play 分發驗收，不能以契約通過當成手勢等價。 |
-| 紀錄檢視（時間軸）：疊加已存輪廓 | ✅ 本機候選 | ✅ | Android `MeasurementReviewScreen` 已接上 `AnalysisPreview` 與保存的輪廓／修邊柵格；iOS `ReviewView` 使用共用預覽。座標尺寸不符時不畫誤位疊圖；仍需實機驗收。 |
+| 結果頁：組織圖層 | ✅ | ✅ | Android `AnalysisPreview.kt` 提供輪廓、組織及校正框。iOS `TissuePreview.swift` 可切換組織遮罩，並標示自動預覽或已儲存修邊。 |
+| 結果頁：組織層取自醫師修邊柵格 | ✅ | ✅ | Android `rasterTissueOverlay` 和 iOS `TissuePreviewRenderer.render` 優先使用已存柵格。自動預覽需另外區分，不能視為醫師確認。 |
+| 結果頁：雙指縮放平移檢視細節 | ✅ | ✅ | Android `AnalysisPreview` 支援縮放、平移與重設。iOS `WoundZoomPreview` 使用 UIScrollView。兩端手勢仍需分別實機驗收。 |
+| 紀錄檢視（時間軸）：疊加已存輪廓 | ✅ | ✅ | Android `MeasurementReviewScreen` 與 iOS `ReviewView` 都有已存輪廓與修邊柵格的顯示路徑。需核對照片座標與尺寸，避免錯位。 |
 | 結果頁：圖層開關的狀態編碼 | ❌ | ✅ | iOS 實心＝顯示／空心＝隱藏，底色對應圖上框色，再加眼睛圖示（雙重編碼，強光下仍可辨）。Android 為 Material `FilterChip`，只有深淺差 |
-| 校正框顏色 | 綠 `0xFF39FF6A` | 綠 | ⚠ 同一個安全檢查，兩個 App 教使用者看**兩種顏色**（文案也各自寫「綠框」／「黃框」）。同院同時發兩個平台時，換機就會認錯。<br>**2026-10-06 決議：統一為綠**——黃在黃色膠帶、反光與膚色上辨識度較差，且綠已在 Android 實機驗過。**iOS 已改為綠框與一致文案**（2026-10-07 本機候選；尚未發行） |
+| 校正框顏色 | 綠 `0xFF39FF6A` | 綠 | Android `AnalysisPreview.kt` 與 iOS `MeasureFlowView.swift` 都提示使用者確認綠框是否框住校正貼紙。 |
 | 匯出量測結果疊圖 | internalTest 可寫共用相簿；MMH 配置關閉 | MMH 可選加密私密副本／手動匯出 | Android MMH `mmhValidation`／`mmhInternal` 未對齊 iOS 私密副本開關；不得以一般 internalTest 的共用相簿功能冒充 MMH 安全輸出。 |
 
 
