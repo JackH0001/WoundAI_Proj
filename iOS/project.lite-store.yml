@@ -5,6 +5,19 @@ include:
   - project.lite-sandbox.yml
 targets:
   WoundLite:
+    preBuildScripts:
+      - name: Require a dedicated production service before archiving
+        basedOnDependencyAnalysis: false
+        inputFiles:
+          - "$(SRCROOT)/ci/check_store_origin.py"
+          - "$(SRCROOT)/LiteNativeStore/PersonalService.plist"
+        script: |
+          set -eu
+          case "$ACTION" in
+            install|archive)
+              exec /usr/bin/python3 -ISB "$SCRIPT_INPUT_FILE_0" "$SCRIPT_INPUT_FILE_1" "$WOUNDLITE_NATIVE_SANDBOX_ORIGIN" "$WOUNDLITE_BACKEND_URL"
+              ;;
+          esac
     sources:
       - path: LiteNativeStore/PersonalService.plist
         buildPhase: resources
