@@ -45,7 +45,7 @@ import SwiftUI
         XCTAssertEqual(a["關閉清單"], "Close list")
         XCTAssertEqual(en.format("照片 %@", "2"), "Photo 2")
         XCTAssertEqual(zh.format("照片 %@", "2"), "照片 2")
-        XCTAssertEqual(a.count, 201); XCTAssertEqual(Set(a.keys), Set(b.keys))
+        XCTAssertEqual(a.count, 204); XCTAssertEqual(Set(a.keys), Set(b.keys))
         for (key, value) in a {
             XCTAssertEqual(b[key],key); XCTAssertFalse(value.isEmpty)
             XCTAssertEqual(key.components(separatedBy: "%@").count,value.components(separatedBy: "%@").count)
@@ -65,6 +65,8 @@ import SwiftUI
         }
     }
     func testPersonalAnalysisNoticeMatchesInstalledResearchScopeInBothLanguages() {
+        let en = LiteCaptureCopy(locale: Locale(identifier: "en_US"), presentation: .sandbox)
+        let zh = LiteCaptureCopy(locale: Locale(identifier: "zh_Hant_TW"), presentation: .sandbox)
         #if WOUND_LITE_STORE_DISTRIBUTION
         if Bundle.main.object(forInfoDictionaryKey: "LiteResearchCaptureEnabled") as? String != "YES" {
             XCTAssertTrue(en.personalAnalysisNotice.contains("only this photo is sent"))
@@ -79,12 +81,50 @@ import SwiftUI
         XCTAssertEqual(en.personalAnalysisNotice, "Send only photos of paper targets or artificial models. Personal cloud analysis sends this photo and checks your allowance. You can also trace the outline on your device. Research upload requires separate consent.")
         XCTAssertEqual(zh.personalAnalysisNotice, "請只送出紙上標靶或人造模型的照片。個人雲端辨識會傳送這張照片並核對您的額度。您也可以在手機上自行圈選。研究上傳須另行同意。")
     }
+    func testVerifiedProductionAndSandboxHaveSeparateCopyInBothLanguages() throws {
+        for language in ["en", "zh-Hant"] {
+            let english = language == "en"
+            let locale = Locale(identifier: language)
+            let store = LiteCaptureCopy(locale: locale, presentation: .production)
+            let beta = LiteCaptureCopy(locale: locale, presentation: .sandbox)
+            let unresolved = LiteCaptureCopy(locale: locale, presentation: .unverified)
+            let research = LiteResearchCopy(locale: locale)
+            XCTAssertNil(store.presentation.consentWarning)
+            let caution = try XCTUnwrap(beta.presentation.consentWarning)
+            XCTAssertTrue(research.text(caution).contains(english ? "Do not photograph or upload" : "請勿拍攝或上傳"))
+            let warning = try XCTUnwrap(unresolved.presentation.consentWarning)
+            XCTAssertTrue(research.text(warning).contains(english ? "not been verified" : "尚未確認"))
+            XCTAssertEqual(unresolved.personalAnalysisNotice, research.text(warning))
+            XCTAssertTrue(store.personalAnalysisNotice.contains(english ? "only this photo is sent" : "僅送出這張照片"))
+            XCTAssertTrue(store.personalAnalysisNotice.contains(english ? "depth map stays" : "深度圖留在手機"))
+            let limited = LiteResearchCopy.limitedCaptureNotice != nil
+            XCTAssertEqual(store.personalAnalysisNotice.contains(english ? "does not send new photos" : "不會將新拍的照片"), limited)
+            XCTAssertEqual(store.personalAnalysisNotice.contains(english ? "separate consent" : "另行同意"), !limited)
+            for inCamera in [false, true] {
+                let hint = store.captureHint(inCamera: inCamera)
+                XCTAssertTrue(hint.contains(english ? "wound" : "傷口"))
+                XCTAssertTrue(beta.captureHint(inCamera: inCamera).contains(english ? "paper target" : "紙上標靶"))
+                XCTAssertTrue(unresolved.captureHint(inCamera: inCamera).contains(english ? "Do not photograph" : "請勿拍攝"))
+                for term in ["標靶", "人造模型", "真人傷口", "測試", "paper target", "artificial model", "beta", "Sandbox"] {
+                    XCTAssertFalse((hint + store.personalAnalysisNotice).contains(term))
+                }
+            }
+        }
+    }
+
     func testCaptureGuidanceMatchesBuildForBothLanguages() {
+        #if WOUND_LITE_STORE_DISTRIBUTION
+        XCTAssertEqual(LitePresentationScope.initial, .unverified)
+        #elseif WOUND_LITE_NATIVE_SANDBOX
+        XCTAssertEqual(LitePresentationScope.initial, .sandbox)
+        #else
+        XCTAssertEqual(LitePresentationScope.initial, .local)
+        #endif
         for insideCamera in [false, true] {
             let english = en.captureHint(inCamera: insideCamera)
             let chinese = zh.captureHint(inCamera: insideCamera)
-            XCTAssertEqual(english.contains("only a paper target or an artificial model"), LiteNativeBuild.includesService)
-            XCTAssertEqual(chinese.contains("只拍攝紙上標靶或人造模型"), LiteNativeBuild.includesService)
+            XCTAssertEqual(english.contains("only a paper target or an artificial model"), LitePresentationScope.initial == .sandbox)
+            XCTAssertEqual(chinese.contains("只拍攝紙上標靶或人造模型"), LitePresentationScope.initial == .sandbox)
             XCTAssertTrue(english.contains("25–40 cm")); XCTAssertTrue(chinese.contains("25–40 公分"))
         }
     }
@@ -108,7 +148,9 @@ import SwiftUI
         try FileManager.default.createDirectory(at:folder,withIntermediateDirectories:true)
         let store = LiteStore(fileURL: folder.appendingPathComponent("records.json"))
         let vm = LiteMeasureVM(captureParticipation: { nil })
-        XCTAssertEqual(en.text(vm.captureButtonTitle), LiteNativeBuild.includesService ? "Photograph test target" : "Photograph wound")
+        XCTAssertEqual(en.text(vm.captureButtonTitle(for: .production)), "Photograph wound")
+        XCTAssertEqual(en.text(vm.captureButtonTitle(for: .sandbox)), "Photograph test target")
+        XCTAssertEqual(en.text(vm.captureButtonTitle(for: .unverified)), "Take a new photo")
         _ = await vm.ingest(photo(),depth:nil)
         let bytes = try XCTUnwrap(vm.captureJPEG), note = try XCTUnwrap(vm.note)
         for copy in [en,zh,en] {
@@ -117,7 +159,7 @@ import SwiftUI
             XCTAssertEqual(vm.captureJPEG,bytes); XCTAssertEqual(vm.note,note)
             XCTAssertNil(vm.depth); XCTAssertNil(vm.estimate); XCTAssertNil(vm.cloudBinding)
         }
-        XCTAssertEqual(en.text(vm.captureButtonTitle),"Retake photo")
+        XCTAssertEqual(en.text(vm.captureButtonTitle(for: .initial)),"Retake photo")
         XCTAssertTrue(en.message(note).contains("has no LiDAR depth")); XCTAssertTrue(store.records.isEmpty)
     }
     func testMismatchedDepthRemainsUnboundAfterRenderingError() async throws {

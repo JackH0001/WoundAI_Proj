@@ -16,6 +16,49 @@ enum LiteNativeBuild {
     }
 }
 
+/// A store binary runs in both TestFlight and production. This presentation
+/// value follows the verified binding. It never grants access or selects a URL.
+enum LitePresentationScope: Sendable {
+    case local, sandbox, unverified, production
+
+    static var initial: Self {
+        #if WOUND_LITE_STORE_DISTRIBUTION
+        return .unverified
+        #elseif WOUND_LITE_NATIVE_SANDBOX
+        return .sandbox
+        #else
+        return .local
+        #endif
+    }
+
+    var firstPhotoTitle: String {
+        switch self {
+        case .sandbox: return "拍攝測試目標"
+        case .unverified: return "拍新照片"
+        case .local, .production: return "拍攝傷口"
+        }
+    }
+
+    var consentWarning: String? {
+        switch self {
+        case .sandbox: return "本次測試只使用紙上標靶或人造模型。請勿拍攝或上傳真人傷口。"
+        case .unverified: return "尚未確認 App 版本。請勿拍攝或上傳真人影像。"
+        case .local, .production: return nil
+        }
+    }
+}
+
+private struct LitePresentationKey: EnvironmentKey {
+    static let defaultValue = LitePresentationScope.initial
+}
+
+extension EnvironmentValues {
+    var litePresentation: LitePresentationScope {
+        get { self[LitePresentationKey.self] }
+        set { self[LitePresentationKey.self] = newValue }
+    }
+}
+
 enum LiteNativeSetupNotice {
     case missingConfiguration
     case distributionUnavailable(retry: () -> Void)
@@ -28,6 +71,7 @@ enum LiteNativeSetupNotice {
 struct LiteNativeCandidateBinding {
     let origin: URL
     let environment: LiteNativePurchaseEnvironment
+    var presentation: LitePresentationScope { environment == .production ? .production : .sandbox }
     private init(_ origin: URL, _ environment: LiteNativePurchaseEnvironment) {
         self.origin = origin
         self.environment = environment
@@ -96,6 +140,7 @@ private struct CandidateWindowProbe: UIViewRepresentable {
 
 @MainActor private final class NativeCandidateEntry: ObservableObject {
     let presentation = CandidatePresentationWindow()
+    @Published private(set) var presentationScope = LitePresentationScope.initial
     @Published private(set) var session: LiteNativeSession?
     @Published private(set) var notice: LiteNativeSetupNotice?
     private var preparing = false
@@ -105,7 +150,9 @@ private struct CandidateWindowProbe: UIViewRepresentable {
         preparing = true
         defer { preparing = false }
         do {
+            presentationScope = .initial
             let scope = try await LiteNativeCandidateBinding.installed()
+            presentationScope = scope.presentation
             let client = try await LiteAttestClients.shared.client(origin: scope.origin, audience: scope.environment.audience)
             try Task.checkCancellation()
             let support = try FileManager.default.url(for: .applicationSupportDirectory,
@@ -129,6 +176,7 @@ struct LiteNativeCandidateRoot: View {
     @StateObject private var entry = NativeCandidateEntry()
     var body: some View {
         LiteRootView(nativeSession: entry.session, nativeSetupNotice: entry.notice)
+        .environment(\.litePresentation, entry.presentationScope)
         .background(CandidateWindowProbe(source: entry.presentation).frame(width: 0, height: 0))
         .task { await entry.prepare() }
     }

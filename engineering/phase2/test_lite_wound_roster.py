@@ -30,7 +30,7 @@ class WoundRosterTests(SignedServiceClient, TestCase):
 
     def plus(self):
         return patch.object(self.ops.accounts, "grant", side_effect=lambda a, now:
-                           DailyGrant(a["subject"], 10, "b"*64, now, now+30))
+                           DailyGrant(a["subject"], 10, "b"*64, now, now+30, plan='plus'))
 
     def test_free_slot_replay_finish_and_swap_preserve_service_and_research_rows(self):
         led = self.h.release.ledger.store

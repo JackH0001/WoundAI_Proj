@@ -938,7 +938,7 @@ private actor PurchaseJournal:LiteServiceJournal {
                 XCTAssertEqual(state, .offline)
                 XCTAssertEqual(error.code, .notConnectedToInternet)
                 let free = LitePersonalBalance(v: 1, as_of: purchaseNow, resets_at: (purchaseNow / 86400 + 1) * 86400,
-                    used: 1, pending: 0, limit: 2, remaining: 1, account_sha256: service.account, attempt_limit_reached: false)
+                    used: 1, pending: 0, limit: 2, remaining: 1, account_sha256: service.account, attempt_limit_reached: false, plan: .free, plusLimit: 10)
                 var states: [LiteOfferPlanStatus] = []
                 await LiteOfferPlanStatus.observe(fetch: { free }, checkSavedPurchase: {
                     try await reopened.checkSavedAssociation(for: account)

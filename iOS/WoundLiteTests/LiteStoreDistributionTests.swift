@@ -19,6 +19,7 @@ import XCTest
         let route = try binding(.sandbox, production: nil)
         XCTAssertEqual(route.origin, old.origin)
         XCTAssertEqual(route.environment, .sandbox)
+        XCTAssertEqual(route.presentation, .sandbox)
         XCTAssertEqual(route.environment.audience, "woundlite-native-sandbox-v1")
         XCTAssertEqual(route.environment.storageDirectory, "lite-native-sandbox-v1")
         XCTAssertThrowsError(try LiteNativeCandidateBinding.store(verified: .sandbox, verifiedBundle: bundle, bundleID: bundle,
@@ -42,6 +43,7 @@ import XCTest
         let route = try binding(.production, production: production)
         XCTAssertEqual(route.origin.absoluteString, production)
         XCTAssertEqual(route.environment, .production)
+        XCTAssertEqual(route.presentation, .production)
         XCTAssertEqual(route.environment.audience, "woundlite-native-production-v1")
     }
 
@@ -66,6 +68,14 @@ import XCTest
         try await legacy.purchases.journal.replace(key, expected: nil, with: bytes)
         let fromTestFlight = try LiteNativeSession.bound(client: a, scope: sandbox, window: { nil }, support: support)
         let fromStore = try LiteNativeSession.bound(client: b, scope: store, window: { nil }, support: support)
+        for language in ["en", "zh-Hant"] {
+            let locale = Locale(identifier: language)
+            let live = fromStore.presentationSignInStatus(fromStore.message, locale: locale)
+            let beta = fromTestFlight.presentationSignInStatus(fromTestFlight.message, locale: locale)
+            XCTAssertTrue(beta.contains("Sandbox"))
+            XCTAssertFalse(live.contains("Sandbox"))
+            XCTAssertTrue(live.contains(language == "en" ? "research" : "研究"))
+        }
         let same = try await fromTestFlight.purchases.journal.load(key)
         let other = try await fromStore.purchases.journal.load(key)
         XCTAssertEqual(same, bytes)

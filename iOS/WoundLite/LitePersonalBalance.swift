@@ -6,13 +6,16 @@ struct LitePersonalBalance: Decodable, Equatable {
     let v, as_of, resets_at, used, pending, limit, remaining: Int
     let account_sha256: String
     let attempt_limit_reached: Bool
+    enum Plan: String, Decodable { case free, plus }
+    let plan: Plan
+    let plusLimit: Int?
 
     func validate(account: String, at date: Date) throws {
         let now = date.timeIntervalSince1970
         guard v == 1, LiteServiceBytes.hex(account), account_sha256 == account,
               (0...253402214399).contains(as_of), Double(as_of) <= now + 60,
               resets_at == (as_of / 86400 + 1) * 86400, now < Double(resets_at), now < Double(as_of) + 300,
-              limit == 2 || limit == 10, used >= 0, (0...30).contains(pending),
+              limit > 0, used >= 0, (0...30).contains(pending),
               remaining == max(0, max(0, limit - used) - pending) else { throw LiteAccountFailure.invalid }
     }
 
@@ -32,7 +35,8 @@ struct LitePersonalBalance: Decodable, Equatable {
     }
 
     var canGainUsesWithPlus: Bool {
-        limit == 2 && used >= limit && used < 10 && pending == 0 && remaining == 0 && !attempt_limit_reached
+        guard plan == .free, let plusLimit else { return false }
+        return used >= limit && used < plusLimit && pending == 0 && remaining == 0 && !attempt_limit_reached
     }
 
     var expiresAt: Date {
@@ -74,6 +78,50 @@ struct LitePersonalBalance: Decodable, Equatable {
         let value = try JSONDecoder().decode(Self.self, from: data)
         try value.validate(account: context.account, at: now())
         return value
+    }
+}
+
+extension LitePersonalBalance {
+    private enum Keys: String, CodingKey {
+        case v, as_of, resets_at, used, pending, limit, remaining, account_sha256, attempt_limit_reached, plan
+        case plusLimit = "plus_limit"
+    }
+
+    init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: Keys.self)
+        let v = try fields.decode(Int.self, forKey: .v)
+        let limit = try fields.decode(Int.self, forKey: .limit)
+        let plan: Plan
+        let plusLimit: Int?
+        if fields.contains(.plan) {
+            // An explicit null or unknown plan must not revive the legacy fallback.
+            plan = try fields.decode(Plan.self, forKey: .plan)
+            if fields.contains(.plusLimit) {
+                let total = try fields.decode(Int.self, forKey: .plusLimit)
+                guard total > 0, plan != .plus || total == limit else { throw LiteAccountFailure.invalid }
+                plusLimit = total
+            } else {
+                // The plan is known, but another allowance cannot be promised.
+                plusLimit = nil
+            }
+        } else {
+            // A pre-plan v1 server could only issue free2-plus10 balances.
+            guard v == 1, !fields.contains(.plusLimit) else { throw LiteAccountFailure.invalid }
+            switch limit {
+            case 2: plan = .free
+            case 10: plan = .plus
+            default: throw LiteAccountFailure.invalid
+            }
+            plusLimit = 10
+        }
+        self.init(v: v, as_of: try fields.decode(Int.self, forKey: .as_of),
+                  resets_at: try fields.decode(Int.self, forKey: .resets_at),
+                  used: try fields.decode(Int.self, forKey: .used),
+                  pending: try fields.decode(Int.self, forKey: .pending),
+                  limit: limit, remaining: try fields.decode(Int.self, forKey: .remaining),
+                  account_sha256: try fields.decode(String.self, forKey: .account_sha256),
+                  attempt_limit_reached: try fields.decode(Bool.self, forKey: .attempt_limit_reached),
+                  plan: plan, plusLimit: plusLimit)
     }
 }
 

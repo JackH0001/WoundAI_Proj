@@ -202,3 +202,6 @@
 "選擇要繼續的拍攝" = "Choose a capture";
 "照片 %@" = "Photo %@";
 "關閉清單" = "Close list";
+"您可在手機上圈選。若選擇個人雲端辨識，僅送出這張照片並核對額度，深度圖留在手機。本版不會將新拍的照片或深度圖送往研究服務。" = "You can trace the outline on your device. If you choose personal cloud analysis, only this photo is sent and your allowance is checked. The depth map stays on your device. This version does not send new photos or depth maps to the research service.";
+"您可在手機上圈選。若選擇個人雲端辨識，僅送出這張照片並核對額度，深度圖留在手機。研究上傳須另行同意。" = "You can trace the outline on your device. If you choose personal cloud analysis, only this photo is sent and your allowance is checked. The depth map stays on your device. Research upload requires separate consent.";
+"尚未確認 App 版本。請勿拍攝或傳送真人影像。請正對目標，距離 25–40 公分，等對焦框變綠再拍。" = "The app version has not been verified. Do not photograph or send images of people. Face the target straight on from 25–40 cm away and wait for the focus frame to turn green.";

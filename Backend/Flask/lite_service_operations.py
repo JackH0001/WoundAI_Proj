@@ -303,7 +303,7 @@ class ServiceOperations:
             if type(version) is not int or not 0 <= version < 2**53: raise UsageConflict('invalid roster revision')
         grant = self.accounts.grant(account,self.now())
         grant.validate(subject,self.now())
-        limit = 5 if grant.limit == 10 else 1
+        limit = 5 if grant.plan == 'plus' else 1
         person = subject[6:]
         from lite_attest_state import CAS_ATTEMPTS
         for _ in range(CAS_ATTEMPTS):
@@ -344,7 +344,7 @@ class ServiceOperations:
         if row is None:
             now=self.now();grant=self.accounts.grant(account,now)
             quota=self.ledger.snapshot(subject,now//86400,grant)
-            self.ledger.require_available(quota['used'], quota['pending'], quota['attempts'], grant.limit, now)
+            self.ledger.require_available(quota['used'], quota['pending'], quota['attempts'], grant, now)
             self.admit_operation(subject,operation)
             value=dict(v=1,subject_hash=digest(subject),operation=operation,day=now//86400,created=now,
                 expires=now+RESULT_TTL,image_sha256=image_sha256,model=self.model_version,

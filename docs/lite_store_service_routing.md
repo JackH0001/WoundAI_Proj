@@ -19,3 +19,9 @@
 | 研究資料 | 維持研究服務獨立同意。正式版啟用前另驗收正式帳號的研究撤回與刪帳關聯。 |
 
 TestFlight 和 App Review 的 IAP 使用 Sandbox。Apple 定義 App 下載交易與 IAP 交易的環境各自代表該交易的簽署環境。仍須用 Apple 分發的實物驗證首次登入、新購、舊訂閱恢復，以及審查員進入同一組建時可使用的服務。在只有正式服務或只有候選服務可用時，不以另一服務代為確認交易。[TestFlight 訂閱測試](https://developer.apple.com/help/app-store-connect/test-a-beta-version/testing-subscriptions-and-in-app-purchases-in-testflight/) · [App Review 的購買環境](https://developer.apple.com/help/app-review/before-submitting-for-review/configure-in-app-purchases)
+
+## 封存檢查
+
+商店專案在 Xcode Archive 前執行 `iOS/ci/check_store_origin.py`，使用已追蹤的 `LiteNativeStore/PersonalService.plist`。正式網址留白、與已知 Sandbox 或研究網址共用、含帳密、連接埠、路徑、查詢或非 HTTPS 時中止。這項檢查也套用於想透過同一份商店封存交付的 TestFlight。獨立的測試專案及模擬器的一般 build 和 test 繼續可用。
+
+在 iOS 目錄執行 `python3 -B ci/verify_store_profile.py` 可核對產生的建置階段、模擬封存正反例與 URL 驗證。檢查不連線，無法證明服務存在或已接受正式交易。設定正式網址前仍需確認獨立部署、服務版本、簽署、審查與正式隱私頁。保留空值直到完成實際驗收。

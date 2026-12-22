@@ -52,7 +52,7 @@ enum LiteOfferPlanStatus: Equatable {
     /// only changes what is displayed. A separate tap accepts the refreshed offer.
     @MainActor func handlePurchaseTap(displayed: LitePersonalBalance, at date: Date,
                                       refresh: () -> Void, purchase: () async -> Void) async {
-        guard self == .available(displayed), displayed.limit == 2, displayed.isFresh(at: date) else {
+        guard self == .available(displayed), displayed.plan == .free, displayed.isFresh(at: date) else {
             refresh()
             return
         }
@@ -74,7 +74,7 @@ enum LiteOfferPlanStatus: Equatable {
             do {
                 let balance = try await fetch()
                 try Task.checkCancellation()
-                if balance.limit == 2 {
+                if balance.plan == .free {
                     do {
                         try await checkSavedPurchase()
                         try Task.checkCancellation()
@@ -338,12 +338,12 @@ struct LiteNativePurchaseView: View {
     @ViewBuilder private func currentPlan(for account: LiteNativeSession.PurchaseAccount, at date: Date) -> some View {
         switch checked == query ? plan : .checking {
         case .available(let balance) where balance.isFresh(at: date):
-            let review = balance.limit == 2 ? store.purchaseReview(for: account, at: date) : nil
-            Text(copy(review?.title ?? (balance.limit == 10 ? "目前方案：Plus" : "目前方案：免費")))
+            let review = balance.plan == .free ? store.purchaseReview(for: account, at: date) : nil
+            Text(copy(review?.title ?? (balance.plan == .plus ? "目前方案：Plus" : "目前方案：免費")))
                 .accessibilityIdentifier("lite.offer.currentPlan")
             if review != nil { Text(copy("服務上次確認的方案：免費")) }
             Text(balance.availabilityMessage(locale: locale))
-            if canSubscribe, balance.limit == 2, review == nil, let offer = store.offer {
+            if canSubscribe, balance.plan == .free, review == nil, let offer = store.offer {
                 Button(LiteServiceCopy.format("以 %@／月訂閱", locale: locale, offer.displayPrice)) {
                     Task { @MainActor in
                         // A tap may arrive after the last screen update.

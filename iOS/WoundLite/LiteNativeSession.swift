@@ -289,7 +289,7 @@ struct LiteSandboxSignedTransport: LiteAuthenticatedTransport {
         return preparationCopy?.render(matching: purchasePreparationMessage, locale: locale)
             ?? LiteServiceCopy.text(purchasePreparationMessage, locale: locale)
     }
-    @Published private(set) var message = "內部 Sandbox 驗收；服務登入、訂閱與研究同意分開處理。"
+    @Published private(set) var message: String
 
     /// Explicit injected transport also permits signed synthetic HTTP replay.
     /// No credentials, enrollment or request is made during construction.
@@ -317,6 +317,9 @@ struct LiteSandboxSignedTransport: LiteAuthenticatedTransport {
               origin.user == nil, origin.password == nil, origin.query == nil, origin.fragment == nil,
               !origin.absoluteString.contains("%"),
               resumableEnrollment == nil || resumableEnrollment?.origin == origin else { throw LiteAccountFailure.invalid }
+        self.message = serviceEnvironment == .production
+            ? "登入個人服務、訂閱與參與研究可分別決定。"
+            : "內部 Sandbox 驗收；服務登入、訂閱與研究同意分開處理。"
         // The owner-only enrollment window is pinned to a pre-approved key.
         self.resumableEnrollment = LiteNativeBuild.showsOwnerReview ? nil : resumableEnrollment
         self.captures = captures ?? LiteCaptureDraftStore(directory:
@@ -1076,7 +1079,9 @@ extension ImageLoadQueue {
     }
 }
 
-private struct LiteSavedServicePreview: View {
+struct LiteSavedServicePreview: View {
+    @Environment(\.locale) private var locale
+    private var copy: LiteHistoryCopy { LiteHistoryCopy(locale: locale) }
     let journal: LiteServiceRecord
     let answer: LiteServiceResult
     let images: LocalImageStore
@@ -1089,11 +1094,11 @@ private struct LiteSavedServicePreview: View {
             if let image {
                 LitePreview(image: image, polys: answer.wound_polygons.map { $0.map { $0.map(Int.init) } },
                             imageW: answer.image_w, imageH: answer.image_h)
-                Text("服務圈選參照；未覆寫原紀錄或重新計算原面積。")
+                Text(copy.text("雲端圈選僅供對照，紀錄中的手繪與面積不變。"))
             } else if checked {
-                Text("無法核對原照片，這次不顯示服務圈選。原紀錄與辨識回執保留。")
+                Text(copy.text("無法核對原照片，這次不顯示服務圈選。原紀錄與辨識回執保留。"))
             } else {
-                ProgressView("正在核對原照片…")
+                ProgressView(copy.text("正在核對原照片…"))
             }
         }.task {
             if let name {

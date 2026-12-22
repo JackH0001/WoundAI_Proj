@@ -40,7 +40,7 @@ final class LiteGuideCopyTests: XCTestCase {
             return try XCTUnwrap(PropertyListSerialization.propertyList(from: Data(contentsOf: url), format: nil) as? [String: String])
         }
         let a = try table("en"), b = try table("zh-Hant")
-        XCTAssertEqual(a.count, 64); XCTAssertEqual(Set(a.keys), Set(b.keys))
+        XCTAssertEqual(a.count, 70); XCTAssertEqual(Set(a.keys), Set(b.keys))
         for (key, value) in a {
             XCTAssertEqual(b[key], key); XCTAssertFalse(value.isEmpty)
             XCTAssertEqual(key.components(separatedBy: "%@").count, value.components(separatedBy: "%@").count)
@@ -89,6 +89,27 @@ final class LiteGuideCopyTests: XCTestCase {
         }
     }
 
+    func testGuideScopeMatchesCaptureAndPreventsTestPricingInProductionOrBeforeVerification() throws {
+        for locale in [en, zh] {
+            let copy = LiteGuideCopy(locale: locale)
+            for scope in [LitePresentationScope.production, .sandbox, .unverified] {
+                let topics = LiteHelpTopic.topics(personal: true, locale: locale, presentation: scope)
+                let camera = try XCTUnwrap(topics.first { $0.id == "camera" })
+                let title = LiteCaptureCopy(locale: locale).text(scope.firstPhotoTitle)
+                XCTAssertTrue(camera.path.contains(title))
+                let all = topics.map { $0.path + $0.steps }.joined() + copy.support(presentation: scope)
+                XCTAssertEqual(all.contains("TestFlight"), scope == .sandbox)
+                XCTAssertEqual(all.contains(locale == en ? "paper target" : "紙上圖形"), scope == .sandbox)
+                XCTAssertEqual(all.contains(locale == en ? "not been verified" : "尚未確認"), scope == .unverified)
+                if scope == .production {
+                    XCTAssertTrue(camera.steps.contains(locale == en ? "faces" : "臉部"))
+                    XCTAssertTrue(all.contains(locale == en ? "original service account" : "原服務帳號"))
+                    XCTAssertTrue(all.contains(locale == en ? "refund" : "退款"))
+                }
+            }
+        }
+    }
+
     func testMenuPathsUseTheSameEnglishLabelsAsTheirDestinationScreens() throws {
         let topics = LiteHelpTopic.topics(personal: true, locale: en)
         let history = LiteHistoryCopy(locale: en), service = LiteServiceCopy.self
@@ -121,7 +142,7 @@ final class LiteGuideCopyTests: XCTestCase {
             (en, "before signing in", "TestFlight purchases are free", "do not carry over to the App Store version", "original service account", "actual charge")
         ]
         for (locale, price, free, carryOver, account, charge) in expectations {
-            let topics = LiteHelpTopic.topics(personal: true, locale: locale)
+            let topics = LiteHelpTopic.topics(personal: true, locale: locale, presentation: .sandbox)
             let subscription = try XCTUnwrap(topics.first { $0.id == "subscription" })
             let billing = try XCTUnwrap(topics.first { $0.id == "billing" })
             for phrase in [price, free, carryOver, account] {

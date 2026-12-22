@@ -1,5 +1,6 @@
 """Check the generated store profile without building, signing or changing the main project."""
 import json
+import sys
 from pathlib import Path
 import subprocess
 import tempfile
@@ -40,6 +41,34 @@ def verify(ios, output):
                 for key in ("WOUNDLITE_OWNER_REVIEW", "WOUNDLITE_SAVED_RECORD_TEST", "WOUNDLITE_RESEARCH_CAPTURE"):
                     require(cfg[key] == "NO", f"{name} unexpectedly sets {key} to {cfg[key]}")
 
+    phases = [objects[k] for k in app["buildPhases"]]
+    checks = [phase for phase in phases if phase.get("isa") == "PBXShellScriptBuildPhase"
+              and "check_store_origin.py" in " ".join(phase.get("inputPaths", []))]
+    require(len(checks) == 1, "Store archive must validate the production origin")
+    check = checks[0]
+    require(check.get("inputPaths") == ["$(SRCROOT)/ci/check_store_origin.py",
+                                        "$(SRCROOT)/LiteNativeStore/PersonalService.plist"]
+            and str(check.get("alwaysOutOfDate")) == "1"
+            and phases.index(check) < next(i for i, ph in enumerate(phases) if ph["isa"] == "PBXSourcesBuildPhase"),
+            "Store origin validation must run before compiling on every archive")
+    # Execute the generated phase against isolated inputs. Empty production
+    # config must block Archive (ACTION=install), but not simulator tests.
+    sample = output / "origin.plist"
+    import plistlib
+    for action, origin, should_allow in (("build", "", True), ("install", "", False),
+                                         ("archive", "http://service.example.org", False),
+                                         ("install", "https://personal.example.org", True)):
+        sample.write_bytes(plistlib.dumps({"ProductionOrigin": origin}))
+        result = subprocess.run(["/bin/sh", "-c", check["shellScript"]], capture_output=True, text=True,
+                                env={"ACTION": action, "PATH": "/usr/bin:/bin",
+                                     "SCRIPT_INPUT_FILE_0": str(ios / "ci/check_store_origin.py"),
+                                     "SCRIPT_INPUT_FILE_1": str(sample),
+                                     "WOUNDLITE_NATIVE_SANDBOX_ORIGIN": "https://sandbox.example.org",
+                                     "WOUNDLITE_BACKEND_URL": "https://research.example.org"})
+        require((result.returncode == 0) == should_allow and
+                (should_allow or "WoundLite store archive blocked" in result.stderr),
+                f"Unexpected production guard result for {action}")
+
     parent = {child: key for key, group in objects.items() for child in group.get("children", [])}
 
     def resource_path(ref):
@@ -60,4 +89,5 @@ if __name__ == "__main__":
     ios = Path(__file__).resolve().parents[1]
     with tempfile.TemporaryDirectory(prefix=".ci-store-profile-", dir=ios) as directory:
         verify(ios, Path(directory))
+    subprocess.run([sys.executable, "-ISB", str(ios / "ci/test_store_origin.py")], check=True)
     print("Store archive scheme, app and test settings, and app resources verified.")

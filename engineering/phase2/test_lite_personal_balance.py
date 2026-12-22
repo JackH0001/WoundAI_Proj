@@ -37,6 +37,27 @@ class BalanceHTTPTests(SignedServiceClient, TestCase):
         self.assertEqual(self.protected_rows(),before)
         self.assertEqual(self.h.model_calls,0)
 
+    def test_balance_adds_service_plan_without_accepting_client_plan_or_plus_limit(self):
+        self.login()
+        before = self.protected_rows()
+        response = self.read()
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual((response.json["plan"], response.json["plus_limit"]), ("free", 10))
+        self.assertEqual(response.json["v"], 1)
+        for bad in ({"plan":"plus"}, {"plus_limit":20}, {"limit":10}):
+            self.assertEqual(self.read(**bad).status_code, 409)
+        self.assertEqual(before, self.protected_rows())
+        self.assertEqual(self.h.model_calls, 0)
+
+    def test_verification_outage_does_not_make_up_a_free_plan(self):
+        self.login()
+        with patch.object(self.backend.operations.accounts, "grant", side_effect=StateUnavailable()):
+            result = self.read()
+        self.assertEqual(result.status_code, 503)
+        self.assertNotIn("plan", result.json)
+        self.assertNotIn("plus_limit", result.json)
+        self.assertNotIn("limit", result.json)
+
     def test_reserved_then_completed_work_is_visible_and_replay_never_deducts(self):
         self.login()
         self.assertEqual(self.json_request("prepare").status_code,200)
@@ -63,14 +84,16 @@ class BalanceHTTPTests(SignedServiceClient, TestCase):
     def test_plus_is_daily_total_and_downgrade_preserves_used(self):
         self.login();self.complete()
         def plus(account,now):
-            return DailyGrant(account["subject"],10,"b"*64,now,now+30)
+            return DailyGrant(account["subject"],10,"b"*64,now,now+30, plan='plus')
         before=self.protected_rows()
         with patch.object(self.backend.operations.accounts,"grant",side_effect=plus) as grant:
             paid=self.read()
         self.assertEqual(paid.status_code,200,paid.json)
         self.assertEqual((paid.json["limit"],paid.json["remaining"]), (10,9))
+        self.assertEqual((paid.json["plan"],paid.json["plus_limit"]),("plus",10))
         grant.assert_called_once()
         back=self.read().json
+        self.assertEqual(back["plan"], "free")
         self.assertEqual((back["limit"],back["remaining"]),(2,1))
         self.assertEqual(self.protected_rows(),before)
 

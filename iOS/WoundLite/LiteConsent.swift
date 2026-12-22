@@ -2,6 +2,7 @@ import SwiftUI
 
 /// Optional research consent. Personal service recognition has its own explicit send action.
 struct LiteConsentView: View {
+    @Environment(\.litePresentation) private var presentation
     @Environment(\.locale) private var locale
     private var copy: LiteResearchCopy { LiteResearchCopy(locale: locale) }
     let onChoose: (Bool) -> Void
@@ -14,8 +15,8 @@ struct LiteConsentView: View {
                 VStack(alignment: .leading, spacing: 16) {
                     Text(copy.text(LiteNativeBuild.includesService ? "是否同意上傳研究資料？" : "選擇您的量測方式")).font(.title2).bold()
                         .accessibilityIdentifier("lite.research.consent.title")
-                    if LiteNativeBuild.includesService {
-                        Text(copy.text("本次測試只使用紙上標靶或人造模型。請勿拍攝或上傳真人傷口。"))
+                    if let warning = presentation.consentWarning {
+                        Text(copy.text(warning))
                             .accessibilityIdentifier("lite.research.betaTargets")
                     }
                     if let notice = LiteResearchCopy.limitedCaptureNotice {
