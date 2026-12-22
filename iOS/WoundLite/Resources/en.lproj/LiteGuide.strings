@@ -64,3 +64,9 @@
 "已有訂閱時，請用原服務帳號登入，再選「恢復購買」。若畫面提示交易待確認，請選「核對未完成購買」，避免重複訂閱。" = "If you already subscribe, sign in to your original service account and select “Restore purchases”. If a transaction is pending, select “Check pending purchase” to avoid subscribing again.";
 "請回到「設定」查看「個人服務」的提示。若畫面提供「重新準備服務入口」，可在該處重試。" = "In Settings, check the message under Personal service. If an option to prepare service access again appears, use it to retry.";
 "Apple 帳單、取消續訂與退款" = "Apple billing, cancellations and refunds";
+"使用有 LiDAR 的後相機，把一處傷口放在中央，距離 25–40 公分。請正對傷口，等對焦框變綠再拍，避免臉部或可辨識身分的物品入鏡。" = "Use the rear LiDAR camera. Center one wound and face it straight on from 25–40 cm away. Wait for the focus frame to turn green. Keep faces and identifying items out of the photo.";
+"登入前即可查看 Apple 顯示的當地月費。登入不會扣款，訂閱須向 Apple 確認。已有訂閱時，請使用原服務帳號與購買時的 Apple 帳號，點「恢復購買」，避免重複訂閱。" = "You can view the local monthly price before signing in. Signing in does not charge you. To subscribe, confirm with Apple. If you already subscribe, use your original service account and Apple purchase account. Select Restore purchases and do not purchase again.";
+"點「管理 Apple 訂閱」，用當時購買的 Apple 帳號查看續訂日期或取消續訂。如有扣款疑問，可到 Apple 帳單支援查看購買記錄或申請退款。" = "Select “Manage Apple subscriptions” and use the Apple Account that made the purchase to check the renewal date or cancel renewal. For billing questions, visit Apple billing support to review your purchase history or request a refund.";
+"如有資料撤回問題，請到「設定 → 管理研究與撤回 → 聯絡資料處理支援」。請勿傳送照片、身分資料或密碼。" = "For data withdrawal, go to Settings → Manage research and withdrawal → Contact data handling support. Do not send photos, identifying information or passwords.";
+"量測 → 拍新照片" = "Measure → Take a new photo";
+"尚未確認 App 版本。請勿拍攝或上傳真人影像。" = "The app version has not been verified. Do not photograph or upload images of people.";

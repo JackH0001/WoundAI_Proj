@@ -289,7 +289,7 @@ struct LiteSandboxSignedTransport: LiteAuthenticatedTransport {
         return preparationCopy?.render(matching: purchasePreparationMessage, locale: locale)
             ?? LiteServiceCopy.text(purchasePreparationMessage, locale: locale)
     }
-    @Published private(set) var message = "內部 Sandbox 驗收；服務登入、訂閱與研究同意分開處理。"
+    @Published private(set) var message: String
 
     /// Explicit injected transport also permits signed synthetic HTTP replay.
     /// No credentials, enrollment or request is made during construction.
@@ -317,6 +317,9 @@ struct LiteSandboxSignedTransport: LiteAuthenticatedTransport {
               origin.user == nil, origin.password == nil, origin.query == nil, origin.fragment == nil,
               !origin.absoluteString.contains("%"),
               resumableEnrollment == nil || resumableEnrollment?.origin == origin else { throw LiteAccountFailure.invalid }
+        self.message = serviceEnvironment == .production
+            ? "登入個人服務、訂閱與參與研究可分別決定。"
+            : "內部 Sandbox 驗收；服務登入、訂閱與研究同意分開處理。"
         // The owner-only enrollment window is pinned to a pre-approved key.
         self.resumableEnrollment = LiteNativeBuild.showsOwnerReview ? nil : resumableEnrollment
         self.captures = captures ?? LiteCaptureDraftStore(directory:

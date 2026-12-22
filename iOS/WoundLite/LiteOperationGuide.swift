@@ -11,10 +11,14 @@ struct LiteHelpTopic: Identifiable {
     let steps: String
     let terms: [String]
 
-    static func topics(personal: Bool, locale: Locale = .current, canCapture: Bool = true) -> [Self] {
+    static func topics(personal: Bool, locale: Locale = .current, canCapture: Bool = true,
+                       presentation: LitePresentationScope = .initial) -> [Self] {
         var topics: [Self] = [
-            .init(id: "camera", title: "第一次如何拍攝？", path: personal ? "量測 → 拍攝測試目標" : "量測 → 拍攝傷口",
-                  steps: "使用有 LiDAR 的後相機，把一處目標放在中央，約 25–40 公分、盡量正對。等對焦框變綠再拍。這次外測請使用紙上圖形或模擬模型。", terms: ["拍照", "拍攝", "相機", "對焦", "距離", "相機黑", "取景", "鏡頭", "模糊", "糊糊", "camera", "photo", "photos"]),
+            .init(id: "camera", title: "第一次如何拍攝？",
+                  path: presentation == .unverified ? "量測 → 拍新照片" : presentation == .sandbox ? "量測 → 拍攝測試目標" : "量測 → 拍攝傷口",
+                  steps: presentation == .unverified ? "尚未確認 App 版本。請勿拍攝或上傳真人影像。"
+                      : presentation == .production ? "使用有 LiDAR 的後相機，把一處傷口放在中央，距離 25–40 公分。請正對傷口，等對焦框變綠再拍，避免臉部或可辨識身分的物品入鏡。"
+                      : "使用有 LiDAR 的後相機，把一處目標放在中央，約 25–40 公分、盡量正對。等對焦框變綠再拍。這次外測請使用紙上圖形或模擬模型。", terms: ["拍照", "拍攝", "相機", "對焦", "距離", "相機黑", "取景", "鏡頭", "模糊", "糊糊", "camera", "photo", "photos"]),
             .init(id: "area", title: "為什麼這筆沒有面積？", path: "設定 → 精確度與限制",
                   steps: "深度不足時，這張照片可能無法估算面積。如果看見「存入照片與圈選（無面積）」，可選擇保留圈選，再按「確認存成無面積紀錄」。若需要面積，請依畫面提示調整角度或距離後重拍。", terms: ["面積", "深度", "品質", "lidar", "數值", "area"]),
             .init(id: "outline", title: "怎麼修正已存的圈選？", path: "紀錄 → 選取一筆 → 修正圈選並更新紀錄",
@@ -35,9 +39,13 @@ struct LiteHelpTopic: Identifiable {
                 .init(id: "balance", title: "如何核對今天剩餘的辨識次數？", path: "設定 → 查看個人帳號今日額度",
                       steps: "登入後查看服務回覆的餘額。每日成功辨識免費 2 次、Plus 共 10 次，由同帳戶所有傷口合計。在手機上保存或匯出 PDF 不會扣次。", terms: ["次數", "額度", "用完", "免費", "扣次", "餘額", "quota"]),
                 .init(id: "subscription", title: "在哪裡看月費或恢復購買？", path: "設定 → Plus 方案與價格",
-                      steps: "登入前即可查看 Apple 顯示的當地月費。若要訂閱，依提示登入並向 Apple 確認。TestFlight 的測試購買不收費，測試訂閱不會轉到 App Store 正式版。若要恢復既有訂閱，點「恢復購買」，並使用原服務帳號及當時購買的 Apple 帳號。", terms: ["月費", "價格", "訂閱", "恢復購買", "付費", "plus", "price", "restore purchases", "restore subscription"]),
+                      steps: presentation == .sandbox
+                          ? "登入前即可查看 Apple 顯示的當地月費。若要訂閱，依提示登入並向 Apple 確認。TestFlight 的測試購買不收費，測試訂閱不會轉到 App Store 正式版。若要恢復既有訂閱，點「恢復購買」，並使用原服務帳號及當時購買的 Apple 帳號。"
+                          : "登入前即可查看 Apple 顯示的當地月費。登入不會扣款，訂閱須向 Apple 確認。已有訂閱時，請使用原服務帳號與購買時的 Apple 帳號，點「恢復購買」，避免重複訂閱。", terms: ["月費", "價格", "訂閱", "恢復購買", "付費", "plus", "price", "restore purchases", "restore subscription"]),
                 .init(id: "billing", title: "怎麼取消續訂或申請退款？", path: "iPhone 或 iPad 的設定 → 您的姓名 → 訂閱",
-                      steps: "TestFlight 的測試購買不收費。如要管理 App Store 正式版的 Plus，點「管理 Apple 訂閱」，用當時購買的 Apple 帳號查看續訂日期或取消續訂。帳單若有實際扣款，可到 Apple 帳單支援查看購買記錄或申請退款。", terms: ["取消訂閱", "取消續訂", "取消續費", "自動續費", "自動續訂", "退訂", "退款", "refund", "cancel subscription"]),
+                      steps: presentation == .sandbox
+                          ? "TestFlight 的測試購買不收費。如要管理 App Store 正式版的 Plus，點「管理 Apple 訂閱」，用當時購買的 Apple 帳號查看續訂日期或取消續訂。帳單若有實際扣款，可到 Apple 帳單支援查看購買記錄或申請退款。"
+                          : "點「管理 Apple 訂閱」，用當時購買的 Apple 帳號查看續訂日期或取消續訂。如有扣款疑問，可到 Apple 帳單支援查看購買記錄或申請退款。", terms: ["取消訂閱", "取消續訂", "取消續費", "自動續費", "自動續訂", "退訂", "退款", "refund", "cancel subscription"]),
                 .init(id: "deletion", title: "如何刪除服務帳號？", path: "設定 → 服務登入、訂閱與刪帳 → 服務帳號與刪除",
                       steps: "刪帳會一併要求撤回可對應的研究資料，請先閱讀畫面並核對處理進度。Apple 續訂需另外到系統的訂閱設定管理。", terms: ["刪帳", "刪除帳號", "delete account"]),
             ]
@@ -169,6 +177,7 @@ enum LiteHelpLookup: Equatable {
 struct LiteOperationGuide: View {
     @Environment(\.liteRearLiDARAvailable) private var canCapture
     @Environment(\.locale) private var locale
+    @Environment(\.litePresentation) private var presentation
     let version: String
     let personal: Bool
     var nativeSession: LiteNativeSession? = nil
@@ -178,7 +187,7 @@ struct LiteOperationGuide: View {
 
     var body: some View {
         let copy = LiteGuideCopy(locale: locale)
-        let topics = LiteHelpTopic.topics(personal: personal, locale: locale, canCapture: canCapture)
+        let topics = LiteHelpTopic.topics(personal: personal, locale: locale, canCapture: canCapture, presentation: presentation)
         let query = question.trimmingCharacters(in: .whitespacesAndNewlines)
         let matches = LiteHelpTopic.matches(query, in: topics)
         List {
@@ -226,7 +235,7 @@ struct LiteOperationGuide: View {
                          destination: URL(string: "https://support.apple.com/billing")!)
                         .accessibilityIdentifier("lite.help.billingSupport")
                 }
-                Text(copy.text("外測問題可從 TestFlight 回報 App 版本與畫面提示。資料撤回問題請到「設定 → 管理研究與撤回 → 聯絡資料處理支援」。請勿傳送照片、身分資料或密碼。"))
+                Text(copy.support(presentation: presentation))
                 Text(copy.format("說明對應 WoundAILite %@。搜尋只在本機進行，App 不儲存搜尋紀錄。AI 只建議本版說明，不判讀傷口。", version)).font(.footnote)
             }
         }

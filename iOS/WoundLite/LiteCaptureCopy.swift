@@ -3,6 +3,7 @@ import Foundation
 /// Read-only capture presentation. Never modify the capture/journal for a language change.
 struct LiteCaptureCopy {
     let locale: Locale
+    var presentation: LitePresentationScope = .initial
     var history: LiteHistoryCopy { LiteHistoryCopy(locale: locale) }
     var english: Bool { history.english }
     func text(_ source: String) -> String {
@@ -14,13 +15,24 @@ struct LiteCaptureCopy {
         return history.text(source)
     }
     var personalAnalysisNotice: String {
+        if presentation == .unverified, let warning = presentation.consentWarning {
+            return LiteResearchCopy(locale: locale).text(warning)
+        }
+        if presentation == .production {
+            return text(LiteResearchCopy.limitedCaptureNotice != nil
+                ? "您可在手機上圈選。若選擇個人雲端辨識，僅送出這張照片並核對額度，深度圖留在手機。本版不會將新拍的照片或深度圖送往研究服務。"
+                : "您可在手機上圈選。若選擇個人雲端辨識，僅送出這張照片並核對額度，深度圖留在手機。研究上傳須另行同意。")
+        }
         if LiteResearchCopy.limitedCaptureNotice != nil {
             return text("請只使用紙上標靶或人造模型。您可在手機上圈選。若選擇個人雲端辨識，僅送出這張照片並核對額度，深度圖留在手機。本版不會將新拍的照片或深度圖送往研究服務。")
         }
         return text("請只送出紙上標靶或人造模型的照片。個人雲端辨識會傳送這張照片並核對您的額度。您也可以在手機上自行圈選。研究上傳須另行同意。")
     }
     func captureHint(inCamera: Bool) -> String {
-        if LiteNativeBuild.includesService {
+        if presentation == .unverified {
+            return text("尚未確認 App 版本。請勿拍攝或傳送真人影像。請正對目標，距離 25–40 公分，等對焦框變綠再拍。")
+        }
+        if presentation == .sandbox {
             return text("本次測試只拍攝紙上標靶或人造模型。請正對目標，距離 25–40 公分，等對焦框變綠再拍。")
         }
         return text(inCamera

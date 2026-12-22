@@ -131,9 +131,8 @@ final class LiteMeasureVM: ObservableObject {
     private var userEdited = false
     private var gen = 0
 
-    var captureButtonTitle: String {
-        if image != nil { return "重新拍攝" }
-        return LiteNativeBuild.includesService ? "拍攝測試目標" : "拍攝傷口"
+    func captureButtonTitle(for presentation: LitePresentationScope) -> String {
+        image == nil ? presentation.firstPhotoTitle : "重新拍攝"
     }
 
     /// Clear only after the durable index contains this capture. Pending sync belongs
@@ -1202,7 +1201,8 @@ private struct LiteDraftRow: View {
 
 struct LiteMeasureView: View {
     @Environment(\.locale) private var locale
-    private var copy: LiteCaptureCopy { LiteCaptureCopy(locale: locale) }
+    @Environment(\.litePresentation) private var presentation
+    private var copy: LiteCaptureCopy { LiteCaptureCopy(locale: locale, presentation: presentation) }
     @ObservedObject var store: LiteStore
     var onSaved: (String) -> Void = { _ in }
     @StateObject private var vm: LiteMeasureVM
@@ -1300,7 +1300,7 @@ struct LiteMeasureView: View {
                             if vm.image != nil, vm.savedId == nil { confirmRetake = true }
                             else { showCamera = true }
                         } label: {
-                            Label(copy.text(recent == nil ? vm.captureButtonTitle : "拍新照片"), systemImage: "camera.fill")
+                            Label(copy.text(recent == nil ? vm.captureButtonTitle(for: presentation) : "拍新照片"), systemImage: "camera.fill")
                                 .frame(maxWidth: .infinity).padding(.vertical, 10)
                         }
                         .disabled(vm.busy)

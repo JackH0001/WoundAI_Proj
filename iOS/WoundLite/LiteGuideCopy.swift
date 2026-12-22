@@ -12,6 +12,12 @@ struct LiteGuideCopy {
         return bundle.localizedString(forKey: source, value: source, table: "LiteGuide")
     }
 
+    func support(presentation: LitePresentationScope) -> String {
+        text(presentation == .sandbox || presentation == .local
+            ? "外測問題可從 TestFlight 回報 App 版本與畫面提示。資料撤回問題請到「設定 → 管理研究與撤回 → 聯絡資料處理支援」。請勿傳送照片、身分資料或密碼。"
+            : "如有資料撤回問題，請到「設定 → 管理研究與撤回 → 聯絡資料處理支援」。請勿傳送照片、身分資料或密碼。")
+    }
+
     func format(_ source: String, _ arguments: String...) -> String {
         String(format: text(source), locale: locale, arguments: arguments)
     }
