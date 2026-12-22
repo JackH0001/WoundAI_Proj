@@ -6211,3 +6211,36 @@ extension LiteNativeSessionTests {
         XCTAssertEqual(calls["service/prepare"], 1)
     }
 }
+
+extension LiteNativeSessionTests {
+    func testPendingManualCaptureCannotClaimAnotherAccountsWoundOrConsumeItsSlot() async throws {
+        let (wire, journal, files, draft, store) = try await interruptedPhoto()
+        let old = try runtime(wire, journal, captures: files)
+        await old.identity.signOut()
+        let other = try runtime(wire, journal, time: sessionTime + 10, captures: files)
+        let otherOwner = String(repeating: "b", count: 64)
+        await wire.setLoginAccount(otherOwner)
+        await other.identity.signIn()
+        let vm = LiteMeasureVM(native: other, captureParticipation: { nil })
+        await vm.restoreDraft(draft.id, in: store)
+        await vm.applyManual([[[5,5],[5,55],[55,55],[55,5]]], correctionIoU: 0.7)
+        XCTAssertEqual(vm.pendingRecognitionOwner, sessionHash)
+        let wound = try LiteWoundRoster.newID(for: draft.id)
+        do {
+            _ = try await other.woundPermit(id: wound, owner: nil, recognitionOwner: vm.pendingRecognitionOwner)
+            XCTFail("A different account must not open a wound for the pending job")
+        } catch LiteWoundTrackingError.otherAccount {}
+        XCTAssertNil(vm.saveCapture(in: store, selectedWoundID: "",
+            location: .init(side: "right", site: "heel"), permit: LiteWoundPermit(id: wound, account: otherOwner)))
+        XCTAssertEqual(vm.note, LiteRecognitionAccountMismatch.message)
+        XCTAssertTrue(store.records.isEmpty)
+        let retained = try await files.load(draft.id)
+        XCTAssertTrue(retained.manuallyEdited)
+        XCTAssertNil(retained.savedRecordID)
+        XCTAssertEqual(retained.jpeg, draft.jpeg)
+        let counts = await wire.counts()
+        XCTAssertNil(counts["service/wounds"])
+        XCTAssertNil(counts["service/status"])
+        XCTAssertEqual(counts["service/run"], 1)
+    }
+}

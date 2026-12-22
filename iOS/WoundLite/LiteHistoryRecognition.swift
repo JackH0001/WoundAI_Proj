@@ -29,8 +29,12 @@ enum LiteHistoryRecognition {
         else { throw LiteServiceFailure.conflict }
 
         func verify(_ value: LiteServiceRecord) async throws {
-            guard case .available = await identity.readRecognitionAccess(),
-                  let context = try? await identity.localServiceContext(),
+            switch await identity.readRecognitionAccess() {
+            case .checking, .unavailable: throw LiteServiceFailure.busy
+            case .signedOut: throw LiteRecognitionAccountMismatch()
+            case .available: break
+            }
+            guard let context = try? await identity.localServiceContext(),
                   context.account == value.expectedAccount,
                   context.installation == value.installation, context.origin == value.origin,
                   record.woundAccount == nil || record.woundAccount == context.account

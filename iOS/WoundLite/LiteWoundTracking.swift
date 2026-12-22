@@ -147,14 +147,17 @@ extension LiteNativeSession {
 
   /// Previously bound groups cannot be silently reopened by a stale handset.
   func woundPermit(id: String, owner: String?, resume: Bool = false,
-                   onLimit: ((LiteWoundRoster) -> Void)? = nil) async throws
+                   recognitionOwner: String? = nil, onLimit: ((LiteWoundRoster) -> Void)? = nil) async throws
     -> LiteWoundPermit?
   {
     guard let context = try await trackingContext() else {
       if owner != nil { throw LiteWoundTrackingError.otherAccount }
       return nil
     }
-    guard owner == nil || owner == context.account else {
+    // A pending capture may be attached to a new wound, so its owner
+    // must be checked separately before reading or claiming a roster slot.
+    guard recognitionOwner == nil || recognitionOwner == context.account,
+          owner == nil || owner == context.account else {
       throw LiteWoundTrackingError.otherAccount
     }
     let wire = try LiteWoundRoster.wireID(id)

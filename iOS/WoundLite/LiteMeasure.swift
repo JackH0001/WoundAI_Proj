@@ -753,6 +753,9 @@ final class LiteMeasureVM: ObservableObject {
         guard draft != nil, hasManualContour, let result = serviceResult, result.next == "status" else { return nil }
         return result.operation
     }
+    var pendingRecognitionOwner: String? {
+        pendingSaveOperation == nil ? nil : serviceResult?.expectedAccount
+    }
 
     /// The UI and recovery tests use this same commit path. Photos/depth stay
     /// intact on an uncertain index write; only a verified save clears the UI.
@@ -770,6 +773,10 @@ final class LiteMeasureVM: ObservableObject {
         }
         if let draft, store.records.contains(where: { $0.id == draft.id }) {
             note = "這次拍攝已存入紀錄，請從紀錄頁繼續；未建立重複資料。"
+            return nil
+        }
+        if let permit, let expected = pendingRecognitionOwner, permit.account != expected {
+            note = LiteRecognitionAccountMismatch.message
             return nil
         }
         guard let name = store.images.save(jpeg: jpeg),
@@ -1733,6 +1740,7 @@ struct LiteMeasureView: View {
         let generation = saveGeneration
         let outlineOnly = saveWithoutArea
         let operation = saveOperation
+        let recognitionOwner = vm.pendingRecognitionOwner
         guard operation == vm.pendingSaveOperation else {
             saveNotice = "辨識狀態已更新，請重新確認後存入。"
             return
@@ -1761,7 +1769,8 @@ struct LiteMeasureView: View {
             do {
                 let id = target.woundID.isEmpty
                     ? try LiteWoundRoster.newID(for: draftID ?? UUID().uuidString) : target.woundID
-                let permit = try await nativeSession?.woundPermit(id: id, owner: owner) { fullRoster = $0 }
+                let permit = try await nativeSession?.woundPermit(id: id, owner: owner,
+                    recognitionOwner: recognitionOwner) { fullRoster = $0 }
                 guard nativeSession?.identity.generation == accountGeneration, vm.image === image,
                       vm.draft?.id == draftID, currentSaveTarget == target, vm.pendingSaveOperation == operation,
                       vm.saveGeneration == generation, !store.needsReload, !vm.busy, vm.savedId == nil else { throw LiteWoundTrackingError.changed }
