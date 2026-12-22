@@ -26,15 +26,16 @@ internal class ClinicalAnnotationOutbox(context: Context, private val scope: Med
     private val mutex = locks.getOrPut(directory.canonicalPath) { Mutex() }
     private val processor = processors.getOrPut(directory.canonicalPath) { Mutex() }
     enum class State { PENDING, RETRY, PAUSED, RECEIPT_SAVED, COMPLETE, CANCELLED }
-    enum class Permission { ALLOW, WAIT, REVOKED }
+    enum class Permission { ALLOW, WAIT, REVOKED, SUPERSEDED, MEDIA_UNAVAILABLE }
     data class Binding(val origin: String, val configuredUser: String, val actor: String)
-    data class Response(val httpCode: Int, val body: String)
+    data class Response(val httpCode: Int, val body: String, val retryAfter: String? = null, val serverDate: String? = null)
     data class Job(
         val schema: Int = 1, val id: String, val scope: String, val key: String,
         val binding: Binding, val rowJson: String, val rasterBase64: String,
         val imageSHA: String, val rasterSHA: String, val woundSHA: String, val tissueSHA: String,
         val createdAt: Long, val state: State = State.PENDING, val attempts: Int = 0,
         val nextAttemptAt: Long = 0, val issue: String? = null,
+        val capacityNotBefore: Long = 0,
         val receiptID: String? = null, val receiptBody: String? = null,
         val localAcknowledged: Boolean = false
     ) {
@@ -48,23 +49,25 @@ internal class ClinicalAnnotationOutbox(context: Context, private val scope: Med
         savedAssets: suspend () -> Pair<ByteArray,ByteArray>?,
         permitted: suspend () -> Permission): Job = withContext(Dispatchers.IO) { mutex.withLock {
         val jobs = loadAll() // Any unreadable job stops new writes; never silently discard it.
-        require(binding.origin.startsWith("https://") && binding.configuredUser.isNotBlank() && binding.actor.isNotBlank())
-        require(row.id > 0 && row.doctorVerified && !row.wdCode.isNullOrBlank() && !row.imageId.isNullOrBlank())
-        require(!row.annotationSubmitted && current() == row && permitted() == Permission.ALLOW)
+        require(binding.origin.startsWith("https://") && binding.configuredUser.isNotBlank() && binding.actor.isNotBlank()) { "登入身分尚未確認，請先完成 Google／WoundAI 登入" }
+        require(row.id > 0 && row.doctorVerified && !row.wdCode.isNullOrBlank() && !row.imageId.isNullOrBlank()) { "缺少醫師確認或已保存影像綁定，請開啟紀錄核對" }
+        suspend fun currentMatches() = current()?.copy(annotationSubmitted=false) == row.copy(annotationSubmitted=false)
+        require(currentMatches()) { "已存紀錄與本次送件版本不同，請重新開啟紀錄核對；未建立待傳工作" }
+        require(permitted() == Permission.ALLOW) { "目前登入或同意狀態未通過送件核對；請確認登入與紀錄來源後重試" }
         suspend fun assetsMatch(): Boolean {
             val actual=savedAssets() ?: return false
             return actual.first.contentEquals(imageBytes) && actual.second.contentEquals(rasterBytes)
         }
-        require(assetsMatch())
-        require(AnnotationProvenance.decode(row.annotationProvenance) != null)
-        require(parsePolygons(row.gtPolygon).isNotEmpty())
+        require(assetsMatch()) { "已存影像或遮罩與送件版本不一致，未建立待傳工作" }
+        require(AnnotationProvenance.decode(row.annotationProvenance) != null) { "缺少標註來源資訊，請保留紀錄供核對" }
+        require(parsePolygons(row.gtPolygon).isNotEmpty()) { "沒有可送出的傷口輪廓" }
         val image = android.graphics.BitmapFactory.decodeByteArray(imageBytes,0,imageBytes.size)
             ?: error("Saved image unavailable")
         val raster = try {
-            require(image.width == row.imageW && image.height == row.imageH)
+            require(image.width == row.imageW && image.height == row.imageH) { "已存影像尺寸與標註不一致" }
             requireNotNull(EditRasterCodec.decode(rasterBytes,row.rasterMeta,image.width,image.height))
         } finally { image.recycle() }
-        require(raster.tissueEditCountKnown)
+        require(raster.tissueEditCountKnown) { "缺少原始組織分類基準，請保留紀錄供核對" }
         val wound = requireNotNull(WoundMaskCodec.encode(raster.mask,raster.mw,raster.mh))
         val tissue = requireNotNull(TissueMaskCodec.encode(raster.tissue,raster.mask,raster.mw,raster.mh))
         val rowJson = gson.toJson(row.copy(annotationSubmitted = false))
@@ -72,15 +75,43 @@ internal class ClinicalAnnotationOutbox(context: Context, private val scope: Med
         val key = sha(gson.toJson(listOf(scope.name,binding.origin,binding.configuredUser,binding.actor,rowJson,imageSHA,rasterSHA)).toByteArray(Charsets.UTF_8))
         val previous = jobs.firstOrNull { it.key == key && it.state != State.CANCELLED }
         if (previous != null) return@withLock previous
+        require(!row.annotationSubmitted && current()?.annotationSubmitted == false) { "此修訂已保存，無須重送" }
         val job = Job(id=UUID.randomUUID().toString(),scope=scope.name,key=key,binding=binding,rowJson=rowJson,
             rasterBase64=Base64.encodeToString(rasterBytes,Base64.NO_WRAP),imageSHA=imageSHA,rasterSHA=rasterSHA,
             woundSHA=sha(Base64.decode(wound,Base64.NO_WRAP)),tissueSHA=sha(Base64.decode(tissue,Base64.NO_WRAP)),createdAt=now())
-        require(current() == row && assetsMatch() && permitted() == Permission.ALLOW)
+        require(currentMatches() && assetsMatch() && permitted() == Permission.ALLOW) { "影像、標註或權限已變動，未建立新的待傳工作" }
         persist(job)
         job
     } }
 
     suspend fun jobs(): List<Job> = withContext(Dispatchers.IO) { mutex.withLock { loadAll() } }
+
+    /** Retire locally superseded snapshots before retry ordering can select an old job.
+     * No payload or receipt is deleted. This never grants permission to upload.
+     */
+    suspend fun retireSuperseded(origin:String,user:String,current:suspend (MeasurementEntity)->MeasurementEntity?) =
+        withContext(Dispatchers.IO) { processor.withLock { mutex.withLock {
+            loadAll().filter { it.binding.origin==origin && it.binding.configuredUser==user &&
+                it.state !in setOf(State.COMPLETE,State.CANCELLED) }.forEach { job ->
+                val row=job.measurement()
+                val latest=current(row)
+                if(latest!=null && latest.imagePath.isBlank() && row.imagePath.isNotBlank())
+                    persist(job.copy(state=State.CANCELLED,issue="media_unavailable"))
+                else if(latest!=null && latest.copy(annotationSubmitted=false)!=row.copy(annotationSubmitted=false))
+                    persist(job.copy(state=State.CANCELLED,issue="superseded_revision"))
+            }
+        } } }
+
+    /** Authentication/service waits are durable too, without changing the frozen payload. */
+    suspend fun deferAttempts(origin:String,user:String,until:Long,capacity:Boolean) = withContext(Dispatchers.IO) { mutex.withLock {
+        loadAll().filter { it.binding.origin==origin && it.binding.configuredUser==user &&
+            it.state !in setOf(State.COMPLETE,State.CANCELLED) }.forEach { job ->
+            persist(job.copy(nextAttemptAt=maxOf(job.nextAttemptAt,until),
+                capacityNotBefore=if(capacity) maxOf(job.capacityNotBefore,until) else job.capacityNotBefore,
+                state=if(capacity) State.RETRY else job.state,
+                issue=if(capacity) "capacity_wait" else job.issue))
+        }
+    } }
 
     /** Serialized across instances. Receipt is durable before local acknowledgement.
      * WAIT/REVOKED never sends; a different account/server cannot inherit a queued doctor's work.
@@ -92,12 +123,26 @@ internal class ClinicalAnnotationOutbox(context: Context, private val scope: Med
         var job = mutex.withLock { loadAll().first { it.id == id } }
         if (job.state in setOf(State.COMPLETE,State.CANCELLED)) return@process job
         if (job.binding != binding) return@process job // Do not overwrite another account's status.
+        // Superseded jobs are retired even while their old retry deadline is in
+        // the future. Keep the immutable payload/receipt for audit, never send it.
+        val initialPermission=permitted(job)
+        if(initialPermission in setOf(Permission.SUPERSEDED,Permission.MEDIA_UNAVAILABLE)) {
+            val retired=job.copy(state=State.CANCELLED,issue=if(initialPermission==Permission.MEDIA_UNAVAILABLE) "media_unavailable" else "superseded_revision")
+            mutex.withLock {persist(retired)}
+            return@process retired
+        }
+        val capacityBlocked = mutex.withLock { loadAll().any { it.binding == binding &&
+            it.state != State.COMPLETE && (it.state != State.CANCELLED || it.issue in setOf("superseded_revision","media_unavailable")) &&
+            it.capacityNotBefore > now() } }
+        if (capacityBlocked) return@process job
         if (job.nextAttemptAt > now() && !retryPaused) return@process job
         if (job.state == State.PAUSED && !retryPaused) return@process job
         suspend fun update(next: Job): Job { mutex.withLock { persist(next) };job=next;return next }
         when(permitted(job)) {
             Permission.WAIT -> return@process update(job.copy(state=State.PAUSED,issue="authorization_required"))
             Permission.REVOKED -> return@process update(job.copy(state=State.CANCELLED,issue="permission_revoked"))
+            Permission.SUPERSEDED -> return@process update(job.copy(state=State.CANCELLED,issue="superseded_revision"))
+            Permission.MEDIA_UNAVAILABLE -> return@process update(job.copy(state=State.CANCELLED,issue="media_unavailable"))
             Permission.ALLOW -> Unit
         }
         if (job.receiptID == null) {
@@ -110,8 +155,11 @@ internal class ClinicalAnnotationOutbox(context: Context, private val scope: Med
             val valid=AnnotationReceipt.validate(response.httpCode,response.body,requireNotNull(row.wdCode),requireNotNull(row.imageId),job.woundSHA,job.tissueSHA).first
             if (!valid) {
                 val retry=response.httpCode in setOf(408,429) || response.httpCode in 500..599
+                val capacity=if(response.httpCode in setOf(429,503)) ResearchCapacityWait.deadline(
+                    response.retryAfter,response.serverDate,response.body,now()) else 0L
                 return@process update(job.copy(state=if(retry) State.RETRY else State.PAUSED,
-                    issue=if(retry) "server_retry" else "receipt_unconfirmed"))
+                    capacityNotBefore=capacity,nextAttemptAt=maxOf(job.nextAttemptAt,capacity),
+                    issue=if(capacity>0) "capacity_wait" else if(retry) "server_retry" else "receipt_unconfirmed"))
             }
             // Store only the verified fields, never server error text or arbitrary returned data.
             val obj=JsonParser.parseString(response.body).asJsonObject
@@ -120,11 +168,13 @@ internal class ClinicalAnnotationOutbox(context: Context, private val scope: Med
                     .forEach { add(it,obj.get(it)) }
             }
             update(job.copy(state=State.RECEIPT_SAVED,receiptID=obj.get("annotation_receipt_id").asString,
-                receiptBody=receipt.toString(),nextAttemptAt=0,issue=null))
+                receiptBody=receipt.toString(),nextAttemptAt=0,capacityNotBefore=0,issue=null))
         }
         when(permitted(job)) {
             Permission.WAIT -> return@process update(job.copy(state=State.PAUSED,issue="authorization_required"))
             Permission.REVOKED -> return@process update(job.copy(state=State.CANCELLED,issue="permission_revoked"))
+            Permission.SUPERSEDED -> return@process update(job.copy(state=State.CANCELLED,issue="superseded_revision"))
+            Permission.MEDIA_UNAVAILABLE -> return@process update(job.copy(state=State.CANCELLED,issue="media_unavailable"))
             Permission.ALLOW -> Unit
         }
         val marked=try { acknowledge(job.measurement()) }
@@ -153,7 +203,10 @@ internal class ClinicalAnnotationOutbox(context: Context, private val scope: Med
                 require(JsonParser.parseString(job.receiptBody).asJsonObject.get("annotation_receipt_id").asString==job.receiptID)
             }
             require(job.state!=State.COMPLETE || job.receiptID!=null)
-            job
+            val limit=now().let {if(it>Long.MAX_VALUE-3_600_000L) Long.MAX_VALUE else it+3_600_000L}
+            val bounded=job.copy(nextAttemptAt=minOf(job.nextAttemptAt,limit),capacityNotBefore=minOf(job.capacityNotBefore,limit))
+            if(bounded!=job) persist(bounded)
+            bounded
         }.sortedBy { it.createdAt }
     }
     private fun persist(job: Job) {

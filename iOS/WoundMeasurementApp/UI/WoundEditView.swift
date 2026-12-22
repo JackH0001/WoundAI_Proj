@@ -21,7 +21,7 @@ import UIKit
 
 // MARK: - 工具與調色盤
 
-private enum EditTool { case bPaint, bErase, pan, tissue }
+enum EditTool { case bPaint, bErase, pan, tissue }
 
 /**
  組織圖層配色（RGBA，straight alpha）。索引＝修邊畫面碼。
@@ -250,7 +250,9 @@ private func seedAutoSync(_ st: RasterState, src: CGImage, wbGains: [Double]?) {
     if let auto = computeAutoGrid(rx0: st.rx0, ry0: st.ry0, mw: st.mw, mh: st.mh,
                                   mScale: st.mScale, mask: st.mask, src: src, wbGains: wbGains),
        auto.count == st.mw * st.mh {
-        st.auto = auto
+        // Preserve prior suggestions and human edits when the ROI expands.
+        for i in st.auto.indices where st.auto[i] == 0 { st.auto[i] = auto[i] }
+        st.recount()
     }
 }
 
@@ -260,7 +262,7 @@ private func seedAutoSync(_ st: RasterState, src: CGImage, wbGains: [Double]?) {
 final class EditCanvasModel: ObservableObject {
     /// 只用來觸發重繪。柵格內容都在 `st` 裡，逐像素塗抹不該經過 SwiftUI diff。
     @Published var version = 0
-    @Published fileprivate var tool: EditTool = .bPaint
+    @Published var tool: EditTool = .bPaint
     @Published var curTissue = 2
     /// 筆刷半徑（**點**，不是像素）。Android 的 36 是 px（≈420dpi 下約 12pt）；
     /// iOS 直接抄 36 會是三倍粗——實機回報「預設過粗」的根因。14pt ≈ Android 視覺同寬。
@@ -283,8 +285,10 @@ final class EditCanvasModel: ObservableObject {
     let defaultClass: Int
     let wbGains: [Double]?
     let originalArea: Double?
+    let planarCalibration: PlanarAreaCalibration?
     /// true＝全新編修（底稿算完要拿 auto 種 tissue）；false＝續編（tissue 已有人修過，auto 只供自動筆用）。
     private let freshSeed: Bool
+    private let baselineKnown: Bool
     /// 民眾版借用：只圈邊界，不算組織底稿（TissueSeg 對 Lite 無意義，白耗 2–5 秒）。
     let boundaryOnly: Bool
     private var viewInit = false
@@ -313,7 +317,7 @@ final class EditCanvasModel: ObservableObject {
 
     init(image: UIImage, initialPolygons: [[[Int]]], originalArea: Double?,
          tissueFrac: [String: Double], mmPerPx: Double?, resume: EditRaster?,
-         wbGains: [Double]?, boundaryOnly: Bool = false) {
+         wbGains: [Double]?, boundaryOnly: Bool = false, planarCalibration: PlanarAreaCalibration? = nil) {
         self.boundaryOnly = boundaryOnly
         let cgImg = image.cgImage
         self.cg = cgImg
@@ -321,6 +325,7 @@ final class EditCanvasModel: ObservableObject {
         self.bh = cgImg?.height ?? 1
         self.wbGains = wbGains
         self.originalArea = originalArea
+        self.planarCalibration = planarCalibration ?? resume?.planarCalibration
         // 比例最高且 >0 的那一類；全 0 退回肉芽。只有 auto 算不出來時才用它——降級，不是預設。
         let cand: [(String, Int)] = [("granulation", 1), ("slough", 2), ("necrosis", 3), ("epithelial", 4)]
         self.defaultClass = cand.max { (tissueFrac[$0.0] ?? 0) < (tissueFrac[$1.0] ?? 0) }
@@ -333,8 +338,8 @@ final class EditCanvasModel: ObservableObject {
             let s = RasterState(rx0: r.rx0, ry0: r.ry0, mw: r.mw, mh: r.mh,
                                 mScale: r.mScale, bw: bw, bh: bh)
             s.mask = r.mask; s.tissue = r.tissue; s.orig = r.origMask
-            // 續編時 auto 不隨 EditRaster 保存，開畫面後由 runSeed() 背景重算
-            //（原本在這裡同步算＝進畫面白凍的根因）。
+            if let baseline = r.autoBaseline, baseline.count == s.auto.count { s.auto = baseline }
+            self.baselineKnown = r.autoBaseline?.count == s.auto.count && r.tissueEditCountKnown
             s.cm2PerPx = mmPerPx.map { ($0 * $0 / 100.0) / (r.mScale * r.mScale) } ?? r.cm2PerPx
             s.recount(); s.syncAll()
             self.freshSeed = false
@@ -378,6 +383,7 @@ final class EditCanvasModel: ObservableObject {
                 ?? (originalArea != nil && c > 0 ? originalArea! / Double(c) : nil)
             s.recount(); s.syncAll()
             self.freshSeed = true
+            self.baselineKnown = true
             self.st = s
         }
         // 有影像才需要底稿；設了這個旗標，畫布觸控與「完成修邊」會鎖到 runSeed 完成。
@@ -403,15 +409,17 @@ final class EditCanvasModel: ObservableObject {
                             mask: mask, src: src, wbGains: gains)
         }.value
         defer { seeding = false; bump() }
-        guard let auto, auto.count == mw * mh else { return }
-        s.auto = auto
+        let safeAuto = (auto?.count == mw * mh) ? auto! : [UInt8](repeating: 0, count: mw * mh)
+        if freshSeed || !baselineKnown { s.auto = safeAuto }
         if freshSeed {
             for i in 0..<(mw * mh) where s.mask[i] != 0 {
-                let a = Int(auto[i])
-                s.tissue[i] = UInt8((a >= 1 && a <= TissueCode.maxCode) ? a : defaultClass)
+                let a = Int(s.auto[i])
+                s.auto[i] = UInt8((a >= 1 && a <= TissueCode.maxCode) ? a : defaultClass)
+                s.tissue[i] = s.auto[i]
             }
-            s.recount(); s.syncAll()
         }
+        // A saved baseline remains immutable across reopening and classifier changes.
+        s.recount(); s.syncAll()
     }
 
     func bump() {
@@ -569,6 +577,7 @@ final class EditCanvasModel: ObservableObject {
                         // GT 裡就多一塊「其實沒人判斷過」的組織。
                         let a = Int(st.auto[i])
                         let nc = (a >= 1 && a <= TissueCode.maxCode) ? a : defaultClass
+                        st.auto[i] = UInt8(nc) // Automatic fallback is not a human tissue edit.
                         st.tissue[i] = UInt8(nc); st.tCounts[nc] += 1
                         if st.tissue[i] != st.auto[i] { st.editedCount += 1 }
                     }
@@ -744,7 +753,7 @@ final class EditCanvasModel: ObservableObject {
     private var currentAreaRaster: EditRaster {
         EditRaster(mask: st.mask, tissue: [], origMask: [], rx0: st.rx0, ry0: st.ry0,
                    mw: st.mw, mh: st.mh, mScale: st.mScale, cm2PerPx: st.cm2PerPx,
-                   canvasW: bw, canvasH: bh)
+                   canvasW: bw, canvasH: bh, planarCalibration: planarCalibration)
     }
     var liveArea: Double? {
         EditAreaPolicy.area(original: originalArea, entry: entryAreaRaster, current: currentAreaRaster)
@@ -754,6 +763,9 @@ final class EditCanvasModel: ObservableObject {
 
     func finish() -> (poly: [[Int]], all: [[[Int]]], iou: Double, area: Double?,
                       frac: [String: Double], raster: EditRaster)? {
+        guard !seeding else { return nil }
+        // Persist counts derived from the final pixels, never a stale UI cache.
+        st.recount()
         // 追**所有**連通元件。同一肢體多處傷口是臨床常態，
         // 只取最大的那一個等於把第二個傷口標成背景。
         let boundaries = MaskTrace.traceAllBoundaries(st.mask, mw: st.mw, mh: st.mh)
@@ -779,7 +791,10 @@ final class EditCanvasModel: ObservableObject {
                                 canvasW: bw, canvasH: bh,
                                 // 白平衡增益跟著存：下次從時間軸回頭修邊沒有後端回應，
                                 // 底稿要靠它才能重建成與這次相同的分區。
-                                wbGains: wbGains)
+                                wbGains: wbGains,
+                                planarCalibration: planarCalibration,
+                                autoBaseline: baselineKnown ? st.auto : nil,
+                                tissueEditCountKnown: baselineKnown)
         // Preserve the entry value only when this session's boundary AND scale are unchanged.
         let areaOut = liveArea
         return (poly, polys, iou, areaOut, liveFrac(), raster)
@@ -835,6 +850,7 @@ struct WoundEditView: View {
     let image: UIImage
     let initialPolygons: [[[Int]]]
     let originalArea: Double?
+    let planarCalibration: PlanarAreaCalibration?
     let tissueFrac: [String: Double]
     let exudate: Int?
     let mmPerPx: Double?
@@ -844,6 +860,8 @@ struct WoundEditView: View {
     /// 醫療概念與文案，保留雙指縮放平移、筆刷、undo、亮青邊界線——兩個 App 的
     /// 畫布操作因此完全一致（2026-08-18 使用者要求）。
     let boundaryOnly: Bool
+    let displayText: (String) -> String
+    private func text(_ source: String) -> String { boundaryOnly ? displayText(source) : source }
     let onCancel: () -> Void
     let onDone: (_ edited: [[Int]], _ all: [[[Int]]], _ correctionIou: Double?,
                  _ newArea: Double?, _ tissue: [String: Double], _ raster: EditRaster) -> Void
@@ -854,6 +872,8 @@ struct WoundEditView: View {
          tissueFrac: [String: Double], exudate: Int?, mmPerPx: Double?,
          resume: EditRaster?, wbGains: [Double]?,
          boundaryOnly: Bool = false,
+         planarCalibration: PlanarAreaCalibration? = nil,
+         displayText: @escaping (String) -> String = { $0 },
          onCancel: @escaping () -> Void,
          onDone: @escaping (_ edited: [[Int]], _ all: [[[Int]]], _ correctionIou: Double?,
                             _ newArea: Double?, _ tissue: [String: Double],
@@ -861,18 +881,20 @@ struct WoundEditView: View {
         self.image = image
         self.initialPolygons = initialPolygons
         self.originalArea = originalArea
+        self.planarCalibration = planarCalibration ?? resume?.planarCalibration
         self.tissueFrac = tissueFrac
         self.exudate = exudate
         self.mmPerPx = mmPerPx
         self.resume = resume
         self.wbGains = wbGains
         self.boundaryOnly = boundaryOnly
+        self.displayText = displayText
         self.onCancel = onCancel
         self.onDone = onDone
         _m = StateObject(wrappedValue: EditCanvasModel(
             image: image, initialPolygons: initialPolygons, originalArea: originalArea,
             tissueFrac: tissueFrac, mmPerPx: mmPerPx, resume: resume, wbGains: wbGains,
-            boundaryOnly: boundaryOnly))
+            boundaryOnly: boundaryOnly, planarCalibration: planarCalibration))
     }
 
     var body: some View {
@@ -908,6 +930,7 @@ struct WoundEditView: View {
                 .onChange(of: geo.size) { _, s in m.boxSize = s; m.ensureInitialFit() }
             }
             .clipped()
+            .accessibilityIdentifier("editor.canvas")
             .background(Color.black.opacity(0.05))
             .frame(maxWidth: .infinity, maxHeight: .infinity)
 
@@ -926,10 +949,10 @@ struct WoundEditView: View {
     /// 民眾版標頭：白話操作說明，不出現面積/PUSH/GT/ArUco 等醫療與技術詞彙。
     @ViewBuilder
     private var liteHeader: some View {
-        Text("圈選傷口範圍").font(.subheadline).bold()
-        Text("單指塗抹・雙指縮放與移動・畫錯用「擦除」或「復原」。亮青色線＝目前圈選的邊界。")
+        Text(text("圈選傷口範圍")).font(.subheadline).bold()
+        Text(text("單指塗抹・雙指縮放與移動・畫錯用「擦除」或「復原」。亮青色線＝目前圈選的邊界。"))
             .font(.caption).foregroundStyle(.secondary)
-        Text("請把整個傷口塗滿（不必沿邊描線，整片塗滿即可）")
+        Text(text("請把整個傷口塗滿（不必沿邊描線，整片塗滿即可）"))
             .font(.caption).foregroundStyle(.red)
             .lineLimit(2, reservesSpace: true)
             .opacity(m.st.maskCount == 0 ? 1 : 0)
@@ -1036,8 +1059,8 @@ struct WoundEditView: View {
                 m.setOriginalPreview(!m.peeking)
             }
             .accessibilityIdentifier("editor.originalPreview")
-            .accessibilityValue(m.peeking ? "原圖，暫停塗抹" : "顯示圈選結果")
-            .accessibilityHint("點一下切換原圖與圈選結果")
+            .accessibilityValue(text(m.peeking ? "原圖，暫停塗抹" : "顯示圈選結果"))
+            .accessibilityHint(text("點一下切換原圖與圈選結果"))
         }
     }
 
@@ -1069,7 +1092,7 @@ struct WoundEditView: View {
 
     private var brushRow: some View {
         HStack(spacing: 6) {
-            Text("筆刷").font(.caption)
+            Text(text("筆刷")).font(.caption)
             Slider(value: $m.brushScreen, in: 6...48)
                 .disabled(m.peeking || m.tool == .pan)
             Text("\(Int(m.brushScreen))").font(.caption).frame(width: 26)
@@ -1089,15 +1112,17 @@ struct WoundEditView: View {
 
     private var bottomRow: some View {
         HStack(spacing: 10) {
-            Button("取消") { onCancel() }
+            Button(text("取消")) { onCancel() }
+                .accessibilityIdentifier("editor.cancel")
                 .buttonStyle(.bordered)
                 .frame(maxWidth: .infinity)
-            Button(boundaryOnly ? "完成圈選" : "完成修邊") {
+            Button(text(boundaryOnly ? "完成圈選" : "完成修邊")) {
                 if let r = m.finish() {
                     onDone(r.poly, r.all, r.iou, r.area, r.frac, r.raster)
                 }
             }
             .buttonStyle(.borderedProminent)
+            .accessibilityIdentifier("editor.done")
             .frame(maxWidth: .infinity)
             // seeding 中不可完成：此刻 tissue 還是預設類佔位，送出去就是假 GT。
             .disabled(m.st.maskCount == 0 || m.seeding)
@@ -1111,7 +1136,7 @@ struct WoundEditView: View {
         Button(action: action) {
             VStack(spacing: 3) {
                 Image(systemName: symbol).font(.system(size: 17, weight: .medium))
-                Text(title).font(.caption).lineLimit(1).minimumScaleFactor(0.8)
+                Text(text(title)).font(.caption).lineLimit(1).minimumScaleFactor(0.8)
             }
             .frame(maxWidth: .infinity, minHeight: 48)
             .contentShape(RoundedRectangle(cornerRadius: 10))
@@ -1122,7 +1147,7 @@ struct WoundEditView: View {
             .fill(selected ? Color.blue.opacity(0.20) : Color.secondary.opacity(0.12)))
         .overlay(RoundedRectangle(cornerRadius: 10)
             .stroke(selected ? Color.blue : Color.clear, lineWidth: 1))
-        .accessibilityLabel(title)
+        .accessibilityLabel(text(title))
         .disabled(!enabled)
     }
 }
