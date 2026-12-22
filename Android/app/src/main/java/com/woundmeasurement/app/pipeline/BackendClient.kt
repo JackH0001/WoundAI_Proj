@@ -1,5 +1,6 @@
 package com.woundmeasurement.app.pipeline
 
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
@@ -211,6 +212,8 @@ class BackendClient internal constructor(
             .toRequestBody("application/json".toMediaType())
         val req = Request.Builder().url("$baseUrl/api/auth/login").post(body).build()
         http.newCall(req).execute().use { resp ->
+            if (resp.code in setOf(429,503)) throw ResearchCapacityException(ResearchCapacityWait.deadline(
+                resp.header("Retry-After"),resp.header("Date"),resp.body?.string().orEmpty(),System.currentTimeMillis()))
             if (!resp.isSuccessful) { identity = null; return false }
             val j = JSONObject(resp.body!!.string())
             val tok = j.optString("access_token", "")
@@ -242,6 +245,8 @@ class BackendClient internal constructor(
         val req=Request.Builder().url("$baseUrl/api/v1/auth/session")
             .header("Authorization", "Bearer $jwt").get().build()
         http.newCall(req).execute().use { response ->
+            if (response.code in setOf(429,503)) throw ResearchCapacityException(ResearchCapacityWait.deadline(
+                response.header("Retry-After"),response.header("Date"),response.body?.string().orEmpty(),System.currentTimeMillis()))
             if (response.code != 200) {
                 if (response.code in listOf(401,403)) jwt=""
                 throw java.io.IOException(if (response.code==404) "此後端尚未支援登入狀態驗證，請聯絡管理員更新"
@@ -459,11 +464,15 @@ class BackendClient internal constructor(
          * 飛輪的整個前提是 GT 來自人的判斷，這個欄位說謊會讓後續所有模型評估失去意義。
          */
         doctorVerified: Boolean,
-        onResponse: ((Int, String) -> Unit)? = null
+        onResponse: ((Int, String) -> Unit)? = null,
+        onRetryHeaders: ((String?, String?) -> Unit)? = null,
+        woundProfileJson: String? = null
     ): Pair<Boolean, String> {
         // 沒有 image_id/尺寸就送出 = 產生孤兒 GT(後端會 400)。提早在端上擋下並給明確訊息。
         if (tissueRaster?.tissueEditCountKnown == false)
             return Pair(false, "缺少原始組織分類基準，無法確認修改量；未送出標註")
+        if (tissueRaster?.hasValidTissueEditStatistics == false)
+            return Pair(false, "組織修改比例需重新核對；請開啟原紀錄的修邊畫面確認完成，不必重拍")
         if (imageId.isNullOrEmpty() || imageW <= 0 || imageH <= 0) {
             return Pair(false, "缺影像綁定(image_id/尺寸);請重新以後端模式量測一次再送出")
         }
@@ -544,6 +553,11 @@ class BackendClient internal constructor(
             obj.put("tissue_edit_px", tissueRaster.tissueEditedPx)
             obj.put("tissue_edit_ratio", tissueRaster.tissueEditRatio)
         }
+        if (woundProfileJson != null) {
+            val profile = com.woundmeasurement.app.data.MedicalWoundProfile.decode(woundProfileJson)
+                ?: return false to "傷口部位／成因資料格式不符，尚未送出"
+            obj.put("wound_profile", JSONObject(profile.encoded()))
+        }
         val req = Request.Builder().url("$baseUrl/api/v1/annotation")
             .header("Authorization", "Bearer $jwt")
             .post(obj.toString().toRequestBody("application/json".toMediaType())).build()
@@ -551,8 +565,9 @@ class BackendClient internal constructor(
             val body = resp.body?.string() ?: ""
             // 直接把 raw JSON 丟給醫師看會變成一整串 \uXXXX 逃脫碼(實機截圖確認過,完全不可讀)
             // → 解析出 issues 逐條顯示中文
+            onRetryHeaders?.invoke(resp.header("Retry-After"), resp.header("Date"))
             onResponse?.invoke(resp.code, body)
-            return AnnotationReceipt.validate(resp.code, body, code, imageId, woundHash, tissueHash)
+            return AnnotationReceipt.validate(resp.code, body, code, imageId, woundHash, tissueHash, woundProfileJson)
         }
     }
 
@@ -584,19 +599,40 @@ class BackendClient internal constructor(
      *     /api/v1/consent/restore」
      * 那不是給臨床人員看的東西，而且他也沒有辦法自己呼叫它。
      */
-    fun restoreConsent(code: String): Boolean {
-        val body = JSONObject(mapOf("code" to code)).toString()
-            .toRequestBody("application/json".toMediaType())
-        val req = Request.Builder().url("$baseUrl/api/v1/consent/restore")
-            .header("Authorization", "Bearer $jwt").post(body).build()
-        http.newCall(req).execute().use { return it.isSuccessful }
+    fun consentRevision(code:String):String {
+        val url=("$baseUrl/api/v1/consent/state").toHttpUrl().newBuilder().addQueryParameter("code",code).build()
+        val req=Request.Builder().url(url).header("Authorization","Bearer $jwt").get().build()
+        http.newCall(req).execute().use {
+            val response=it.body?.string().orEmpty()
+            if(it.code in setOf(429,503)) throw ResearchCapacityException(ResearchCapacityWait.deadline(it.header("Retry-After"),it.header("Date"),response,System.currentTimeMillis()))
+            val obj=JSONObject(response);val revision=obj.optString("revision")
+            check(it.code==200 && obj.optString("protocol")=="medical-consent/2" && obj.optString("code")==code && revision.matches(Regex("[0-9a-f]{64}"))) {"同意版次尚未核對，請重新確認同意"}
+            return revision
+        }
+    }
+    fun restoreConsent(code:String,intentID:String?=null,revision:String?=null):Boolean {
+        if(intentID==null || revision==null) return false
+        return consentCall(code,"restore",intentID,revision)
+    }
+    fun withdrawConsent(code:String,intentID:String?=null):Boolean = consentCall(code,"withdraw",intentID,null)
+    private fun consentCall(code:String,action:String,intentID:String?,revision:String?):Boolean {
+        val obj=JSONObject().put("code",code).put("protocol","medical-consent/2")
+        if(intentID!=null)obj.put("intent_id",intentID)
+        if(revision!=null)obj.put("consent_revision",revision)
+        val url = when(action) {
+            "withdraw" -> "$baseUrl/api/v1/consent/withdraw"
+            "restore" -> "$baseUrl/api/v1/consent/restore"
+            else -> return false
+        }
+        val req=Request.Builder().url(url).header("Authorization","Bearer $jwt")
+            .post(obj.toString().toRequestBody("application/json".toMediaType())).build()
+        http.newCall(req).execute().use {
+            val response=it.body?.string().orEmpty()
+            if(it.code in setOf(429,503))throw ResearchCapacityException(ResearchCapacityWait.deadline(it.header("Retry-After"),it.header("Date"),response,System.currentTimeMillis()))
+            val receipt=runCatching{JSONObject(response)}.getOrNull() ?: return false
+            if(intentID!=null && (receipt.optString("protocol")!="medical-consent/2" || receipt.optString("intent_id")!=intentID || !receipt.optString("revision").matches(Regex("[0-9a-f]{64}"))))return false
+            return it.code==200 && receipt.optString("status")==(if(action=="withdraw") "withdrawn" else "restored") && receipt.optString("code")==code
+        }
     }
 
-    fun withdrawConsent(code: String): Boolean {
-        val body = JSONObject(mapOf("code" to code)).toString()
-            .toRequestBody("application/json".toMediaType())
-        val req = Request.Builder().url("$baseUrl/api/v1/consent/withdraw")
-            .header("Authorization", "Bearer $jwt").post(body).build()
-        http.newCall(req).execute().use { return it.isSuccessful }
-    }
 }

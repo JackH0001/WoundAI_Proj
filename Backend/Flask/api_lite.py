@@ -50,6 +50,7 @@ from lite_attest_state import StateUnavailable
 from lite_fenced_objects import ObjectSealed, GenerationConflict
 from lite_privacy_state import OwnerWithdrawn
 
+from lite_raster_tools import _polygons_from_mask, _has_face
 import api_flywheel as _fw
 
 # ⚠ 這一行不是樣板。最外層的 catch-all 會呼叫 `logger.exception()`，
@@ -61,10 +62,17 @@ logger = logging.getLogger(__name__)
 lite_bp = Blueprint("lite", __name__)
 
 
+@lite_bp.record_once
+def _install_reviewer_authorization(state):
+    # Only the legacy research blueprint supplies its JWT/audit permission
+    # checker. The independent native service never imports this module.
+    state.app.extensions['lite_reviewer_auth'] = _lite_reviewer_ok
+
+
 def _fenced_privacy():
     if not has_request_context(): return None
     from lite_fenced_store import FencedPrivacy
-    privacy = current_app.extensions.get('lite_attest_http', {}).get('privacy')
+    privacy = getattr(g, 'lite_privacy', current_app.extensions.get('lite_attest_http', {}).get('privacy'))
     return privacy if isinstance(privacy, FencedPrivacy) else None
 
 
@@ -169,6 +177,25 @@ def rate_record(anon_id, ip, operation="segment"):
                       "ip_hash": _ip_hash(ip), "operation": operation})
 
 
+def _confirm_revision_usage(row, ip):
+    # Older revisions used anonymous append-only rate entries. They cannot be
+    # matched reliably to a particular submission and must never be backcharged.
+    if "rate_accounting" not in row:
+        return
+    if row["rate_accounting"] != "revision-receipt/1":
+        raise ValueError("unknown revision accounting")
+    timestamp = row["received_at"]
+    day = time.strftime("%Y%m%d", time.strptime(timestamp, "%Y-%m-%dT%H:%M:%SZ"))
+    privacy = getattr(g, "lite_privacy", None)
+    epoch = getattr(getattr(privacy, "manifest", None), "epoch", "legacy")
+    identity = json.dumps(["lite.annotation-usage/1", epoch, row["annotation_receipt_id"]], separators=(",", ":"))
+    slot = hashlib.sha256(identity.encode()).hexdigest()[:16]
+    event = {"ts": timestamp, "anon_id": row["anon_id"], "ip_hash": _ip_hash(ip),
+             "operation": "annotation", "annotation_receipt_id": slot}
+    key = _fw._key(_rate_path(day, "annotation"))
+    _fw._store().append_record_once(key, slot, event)
+
+
 def segment_response(body, anon_id, ip, status=200):
     # A post-success read failure must not turn a completed inference into an
     # apparent failed request that the client retries. Omit unknown usage instead.
@@ -181,42 +208,6 @@ def segment_response(body, anon_id, ip, status=200):
     return response, status
 
 
-def _has_face(bgr):
-    """粗略的人臉偵測；回傳 True / False / None（檢查無法完成）。
-
-    只能降低部分正面人臉風險，無法保證偵測到每一張臉。
-
-    刻意寫得保守（`minNeighbors` 偏高、最小尺寸偏大），因為誤判的代價是
-    把一張合法的傷口照片退掉——民眾版的使用者不會知道為什麼，只會覺得壞了。
-
-    它抓不到：側臉、部分遮擋的臉、以及所有**非人臉的可識別物**
-    （證件、名牌、刺青、病房門牌、背景中的人）。
-
-    ⚠ 這是縱深防禦，不是保證。仍須搭配取景指引與「只拍傷口」的流程約束；
-    後端這一層是補網。**不可以拿它當作放寬前面那一層的理由。**
-    """
-    try:
-        import cv2
-        path = os.path.join(os.path.dirname(__file__), "privacy", "haarcascade_frontalface_default.xml")
-        if not os.path.isfile(path):
-            return None, "cascade_missing"
-        with open(path, "rb") as source:
-            if hashlib.sha256(source.read()).hexdigest() != "0f7d4527844eb514d4a4948e822da90fbb16a34a0bbbbc6adc6498747a5aafb0":
-                return None, "cascade_digest_mismatch"
-        clf = cv2.CascadeClassifier(path)
-        if clf.empty():
-            return None, "cascade_empty"
-        gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
-        h, w = gray.shape[:2]
-        # 臉要占畫面一定比例才算——傷口特寫裡遠處背景的小人臉區塊多半是誤判，
-        # 而真正的隱私風險是「臉清楚可辨識」的那種。
-        minsz = max(60, int(min(h, w) * 0.12))
-        faces = clf.detectMultiScale(gray, scaleFactor=1.15, minNeighbors=8,
-                                     minSize=(minsz, minsz))
-        return (len(faces) > 0), ("%d" % len(faces))
-    except Exception:
-        # Unknown is not evidence of a clean image; do not expose detector details.
-        return None, "detector_error"
 
 
 # 分割函式由 app.py 在註冊時注入。**不在模組層 import app**——
@@ -229,19 +220,6 @@ def init_lite(segment_fn):
     _SEGMENT = segment_fn
 
 
-def _polygons_from_mask(mask, min_px=64):
-    import cv2
-    import numpy as np
-    cnts, _ = cv2.findContours(np.asarray(mask, np.uint8),
-                               cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    out = []
-    for c in sorted(cnts, key=cv2.contourArea, reverse=True):
-        if cv2.contourArea(c) < min_px:
-            continue
-        ap = cv2.approxPolyDP(c, 0.003 * cv2.arcLength(c, True), True).reshape(-1, 2)
-        if len(ap) >= 3:
-            out.append([[int(x), int(y)] for x, y in ap.tolist()])
-    return out
 
 
 @lite_bp.route("/api/v1/lite/segment", methods=["POST"])
@@ -318,6 +296,13 @@ def _lite_segment_impl():
     raw = request.files["image"].read()
     if len(raw) > MAX_IMAGE_BYTES:
         return jsonify({"error": "影像超過 %d MB" % (MAX_IMAGE_BYTES // 1024 // 1024)}), 413
+    if consent:
+        from lite_research_image_privacy import ResearchPhotoMetadata, check_research_image
+        try:
+            check_research_image(raw)
+        except ResearchPhotoMetadata:
+            return jsonify(error="research_photo_metadata", keep_local=True,
+                           message="照片附帶研究服務無法接受的資訊。請保留手機紀錄。"), 400
     raw_capture = None
     raw_metadata = None
     raw_depth = None
@@ -329,7 +314,7 @@ def _lite_segment_impl():
             return jsonify(error="raw_capture_requires_consent"), 403
         try:
             from lite_raw_depth_contract import validate, MAX_PIXELS
-            allowed = {"anon_id", "client", "research_consent", "consent_version", "raw_depth_metadata"}
+            allowed = {"anon_id", "client", "research_consent", "consent_version", "consent_epoch", "raw_depth_metadata"}
             if (set(request.form) - allowed or set(request.files) != {"image", "raw_depth"}
                     or any(len(request.form.getlist(k)) != 1 for k in request.form)
                     or any(len(request.files.getlist(k)) != 1 for k in request.files)):
@@ -422,6 +407,7 @@ def _lite_segment_impl():
             # 第一版設在 put_blob 之後，於是落地的 JSON 少了它——
             # 回應裡有、檔案裡沒有，而只看回應完全察覺不到。
             "route": seg_info.get("route"),
+            "student_output_contract": seg_info.get("student_output_contract"),
             "escalated": bool(seg_info.get("escalated")),
             # AI 自己的輪廓也要落地。**沒有它，「民眾改了什麼」就永遠算不出來**——
             # lay 修正率（模型有輸出且人改了它）是比 empty 桶更早、更大量的
@@ -456,6 +442,7 @@ def _lite_segment_impl():
             # 記下 route 與輪廓數，日後才篩得出「哪些是集成救回來的」
             # 與「哪些連集成都空手」——後者是下一輪訓練的優先目標。
             "route": meta["route"], "escalated": meta["escalated"],
+            "student_output_contract": meta.get("student_output_contract"),
             "consent_version": consent_version or None,
         })
 
@@ -473,6 +460,7 @@ def _lite_segment_impl():
         "storage_receipt": storage_receipt,
         # `route` 讓「醫療版看得到、民眾版看不到」這種問題可以在一次回應裡歸因。
         "route": seg_info.get("route") or "student",
+        "student_output_contract": seg_info.get("student_output_contract"),
         "escalated": bool(seg_info.get("escalated")),
     }, anon_id, ip)
 
@@ -599,6 +587,12 @@ def lite_annotation():
     st = _media_store()
     if not st.exists(_fw._key(os.path.join(_dir(), "lite/%s/%s.jpg" % (anon_id, image_id)))):
         return jsonify({"error": "查無對應影像；請先以 research_consent=true 呼叫 lite/segment"}), 400
+    if callable(getattr(st, 'capture_intent', None)):
+        intent = st.capture_intent(image_id)
+        if intent is not None:
+            index = st.capture_index(image_id)
+            if index is None or index.get('capture_receipt', {}).get('capture_intent_sha256') != intent.get('capture_intent_sha256'):
+                return jsonify(error="research_capture_unconfirmed"), 503
 
     # ── lay 修正率：人改了 AI 多少（Mac review 建議的指標）──────────
     #
@@ -664,7 +658,7 @@ def _lite_privacy_coordinator():
         return None  # Standalone local test harness; app.py always installs the gate.
     from lite_privacy_state import PrivacyState
     from lite_fenced_store import FencedPrivacy
-    coordinator = configuration.get('privacy')
+    coordinator = getattr(g, 'lite_privacy', configuration.get('privacy'))
     if not isinstance(coordinator, (PrivacyState, FencedPrivacy)):
         raise RuntimeError('Lite privacy state unavailable')
     return coordinator
@@ -756,7 +750,7 @@ def lite_annotation_revision():
             raise ValueError()
         # Retain the exact previously supported version for durable pending
         # retries; accept the current disclosure without accepting arbitrary text.
-        if p["source"] not in ("manual", "ai") or p["consent_version"] not in ("2026-10-03.1", "2026-10-04.1"):
+        if p["source"] not in ("manual", "ai") or p["consent_version"] not in ("2026-10-03.1", "2026-10-04.1", "2026-10-16.1"):
             raise ValueError()
         w, h = p["image_w"], p["image_h"]
         if any(type(v) is not int or not 1 <= v <= 4096 for v in (w, h)):
@@ -807,9 +801,16 @@ def lite_annotation_revision():
         meta = st.get_json(image_key + ".json")
         if not meta or (meta.get("image_w"), meta.get("image_h")) != (w, h):
             return jsonify(error="image_dimensions_mismatch"), 409
+        if 'capture_receipt' in meta:
+            # A partial capture write is not an accepted research image yet.
+            # Never let a known ID bypass the final media/index readback.
+            index = st.capture_index(iid)
+            if index is None or index.get('capture_receipt') != meta['capture_receipt']:
+                return jsonify(error="research_capture_unconfirmed"), 503
         def receipt(row):
             if (row.get("anon_id"), row.get("image_id"), row.get("revision"), row.get("payload_sha256")) != (aid, iid, rev, digest):
                 return jsonify(error="revision_conflict"), 409
+            _confirm_revision_usage(row, _client_ip())
             return jsonify(status="stored", image_id=iid, revision=rev, payload_sha256=digest), 200
         old = next((e for e in rows if e.get("annotation_receipt_id") == slot), None)
         if old is not None:
@@ -817,10 +818,10 @@ def lite_annotation_revision():
         ok, retry, why = rate_check(aid, _client_ip(), "annotation")
         if not ok:
             return jsonify(error="rate_limited", reason=why, retry_after=retry), 429
-        row = dict(p, anon_id=aid, image_id=iid, revision=rev, payload_sha256=digest,
+        row = dict(p, anon_id=aid, image_id=iid, revision=rev, payload_sha256=digest, rate_accounting="revision-receipt/1",
                    annotation_receipt_id=slot, polygon_count=len(polys),
                    label_grade="lay" if p["source"] == "manual" else "ai_unverified", received_at=_fw.utc_now())
-        created = st.append_record_once(key, slot, row)
+        st.append_record_once(key, slot, row)
         denied = _lite_withdrawal_gate(aid)
         if denied is not None:
             return denied
@@ -830,9 +831,6 @@ def lite_annotation_revision():
         stored = next((e for e in readback if e.get("annotation_receipt_id") == slot), None)
         if stored is None:
             raise IOError("revision readback missing")
-        # Rate tracking failure may return 503, but retry still finds the durable receipt.
-        if created:
-            rate_record(aid, _client_ip(), "annotation")
         return receipt(stored)
     except Exception:
         logger.exception("Lite revision not confirmed")
@@ -840,7 +838,8 @@ def lite_annotation_revision():
 
 
 @lite_bp.route("/api/v1/lite/data/<anon_id>", methods=["DELETE"])
-def lite_delete(anon_id):
+@lite_bp.route("/api/v1/lite/data/<anon_id>/<consent_epoch>", methods=["DELETE"])
+def lite_delete(anon_id, consent_epoch=None):
     """撤回：刪掉這個裝置匿名代碼底下的全部資料。
 
     app.py 的前置閘門驗證裝置簽章、永久封鎖該owner的新寫入，

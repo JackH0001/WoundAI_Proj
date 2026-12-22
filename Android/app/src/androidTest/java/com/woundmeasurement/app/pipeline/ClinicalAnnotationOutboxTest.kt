@@ -56,6 +56,44 @@ class ClinicalAnnotationOutboxTest {
         .put("wound_mask_sha256",job.woundSHA).put("tissue_mask_sha256",job.tissueSHA).toString())
     private val allow:suspend(ClinicalAnnotationOutbox.Job)->ClinicalAnnotationOutbox.Permission={ClinicalAnnotationOutbox.Permission.ALLOW}
 
+    @Test fun capacityDeadlineSurvivesRestartAndManualRetryCannotBypass()=fixture {
+        val q=queue();val job=enqueue(q,binding)
+        val waiting=q.process(job.id,binding,allow,{ClinicalAnnotationOutbox.Response(429,"{\"retry_after\":300}","120")},{error("no receipt")})
+        assertTrue(waiting.capacityNotBefore>=clock+300_000)
+        val restored=queue().jobs().single();assertEquals(waiting,restored)
+        queue().process(job.id,binding,allow,{error("manual retry must respect server")},{error("no receipt")},retryPaused=true)
+        clock=restored.nextAttemptAt
+        val done=queue().process(job.id,binding,allow,{
+            assertEquals(job.rowJson,it.rowJson);assertArrayEquals(job.rasterBytes(),it.rasterBytes());receipt(it,"duplicate_skipped")
+        },{true})
+        assertEquals(ClinicalAnnotationOutbox.State.COMPLETE,done.state)
+    }
+    @Test fun authenticationCapacityWaitPersistsWithoutChangingPayload()=fixture {
+        val q=queue();val job=enqueue(q,binding)
+        q.deferAttempts(binding.origin,binding.configuredUser,clock+600_000,true)
+        val restored=queue().jobs().single()
+        assertEquals(job.rowJson,restored.rowJson);assertArrayEquals(job.rasterBytes(),restored.rasterBytes())
+        assertEquals(clock+600_000,restored.capacityNotBefore)
+        queue().process(job.id,binding,allow,{error("no early network")},{error("no ack")},retryPaused=true)
+    }
+    @Test fun legacyLongResearchWaitIsBoundedOnceAndPayloadRetained()=fixture {
+        val q=queue();val job=enqueue(q,binding)
+        q.deferAttempts(binding.origin,binding.configuredUser,Long.MAX_VALUE,true)
+        val loaded=queue().jobs().single()
+        assertEquals(clock+3_600_000,loaded.capacityNotBefore);assertEquals(clock+3_600_000,loaded.nextAttemptAt)
+        assertEquals(job.rowJson,loaded.rowJson);assertEquals(job.rasterBase64,loaded.rasterBase64)
+        clock+=300_000
+        assertEquals(loaded.capacityNotBefore,queue().jobs().single().capacityNotBefore)
+    }
+    @Test fun clearedImagePathRetiresWithMediaReasonNotNewRevision()=fixture {
+        val q=queue();val job=enqueue(q,binding)
+        runtime.database.measurementDao().clearImagePath(row.id)
+        q.retireSuperseded(binding.origin,binding.configuredUser){runtime.database.measurementDao().getById(it.id)}
+        val retired=q.jobs().single()
+        assertEquals("media_unavailable",retired.issue);assertEquals(job.rowJson,retired.rowJson)
+        assertEquals(job.rasterBase64,retired.rasterBase64)
+        q.process(job.id,binding,allow,{error("retired media cannot upload")},{error("no ack")})
+    }
     @Test fun encryptedRestartRetainsExactFrozenSnapshotAndTimestamp()=fixture {
         val q=queue();val job=enqueue(q,binding);val loaded=queue().jobs().single()
         assertEquals(job,loaded);assertEquals(row,loaded.measurement());assertArrayEquals(raster,loaded.rasterBytes())
@@ -68,6 +106,23 @@ class ClinicalAnnotationOutboxTest {
         val q=queue();assertEquals(enqueue(q,binding).id,enqueue(queue(),binding).id)
         assertNotEquals(enqueue(q,binding).id,enqueue(q,binding.copy(actor="another-actor")).id)
         assertEquals(2,q.jobs().size)
+    }
+    @Test fun repeatedConfirmationAfterReceiptReturnsSameJobWithoutFailure()=fixture {
+        val q=queue();val job=enqueue(q,binding)
+        q.process(job.id,binding,allow,{receipt(it)},{runtime.database.measurementDao().acknowledgeAnnotationIfUnchanged(it)})
+        val repeated=enqueue(q,binding) // UI snapshot predates asynchronous acknowledgement.
+        assertEquals(job.id,repeated.id);assertEquals(ClinicalAnnotationOutbox.State.COMPLETE,repeated.state)
+        assertEquals(1,q.jobs().size)
+        val submitted=requireNotNull(runtime.database.measurementDao().getById(row.id))
+        assertEquals(job.id,q.enqueue(submitted,binding,image,raster,current={submitted},savedAssets={image to raster},
+            permitted={ClinicalAnnotationOutbox.Permission.ALLOW}).id)
+    }
+    @Test fun queuedRevisionGateDoesNotBlockNewEditsOrConfuseOtherRecords()=fixture {
+        val status=ClinicalResearchController.Status(items=listOf(ClinicalResearchController.Item(row.id,
+            ClinicalAnnotationOutbox.State.PENDING,"待傳",row)))
+        assertTrue(status.tracks(row));assertTrue(status.tracks(row.copy(annotationSubmitted=true)))
+        assertFalse(status.tracks(row.copy(exudate=3)));assertFalse(status.tracks(row.copy(id=row.id+1)))
+        assertFalse(status.copy(items=status.items.map{it.copy(state=ClinicalAnnotationOutbox.State.CANCELLED)}).tracks(row))
     }
     @Test fun changedOriginUserOrActorNeverSendsOrAcknowledges()=fixture {
         val q=queue();val job=enqueue(q,binding)
@@ -129,7 +184,7 @@ class ClinicalAnnotationOutboxTest {
     @Test fun serverTransientFailureSchedulesRetryButValidationFailurePauses()=fixture {
         val q=queue();val job=enqueue(q,binding)
         val first=q.process(job.id,binding,allow,{ClinicalAnnotationOutbox.Response(503,"unavailable")},{error("no")})
-        assertEquals(ClinicalAnnotationOutbox.State.RETRY,first.state);clock+=60_000
+        assertEquals(ClinicalAnnotationOutbox.State.RETRY,first.state);clock=first.nextAttemptAt
         val second=q.process(job.id,binding,allow,{ClinicalAnnotationOutbox.Response(400,"invalid")},{error("no")})
         assertEquals(ClinicalAnnotationOutbox.State.PAUSED,second.state)
     }
@@ -149,9 +204,9 @@ class ClinicalAnnotationOutboxTest {
         assertEquals(newer,runtime.database.measurementDao().getById(row.id))
     }
     @Test fun permissionLostAfterNetworkKeepsReceiptButDoesNotMarkLocal()=fixture {
-        val q=queue();val job=enqueue(q,binding);var count=0
-        val result=q.process(job.id,binding,{if(count++==0) ClinicalAnnotationOutbox.Permission.ALLOW else ClinicalAnnotationOutbox.Permission.REVOKED},
-            {receipt(it)},{error("must not ack")})
+        val q=queue();val job=enqueue(q,binding);var revoked=false
+        val result=q.process(job.id,binding,{if(!revoked) ClinicalAnnotationOutbox.Permission.ALLOW else ClinicalAnnotationOutbox.Permission.REVOKED},
+            {revoked=true;receipt(it)},{error("must not ack")})
         assertNotNull(result.receiptID);assertEquals(ClinicalAnnotationOutbox.State.CANCELLED,result.state)
     }
     @Test fun cancellationLeavesDurableAttemptForRecovery()=fixture {

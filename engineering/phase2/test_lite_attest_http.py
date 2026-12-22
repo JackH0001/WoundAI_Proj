@@ -3,9 +3,8 @@
 Temporary SQLite security state/budget and LocalStore media; no external service.
 """
 import ast
-import base64
-from concurrent.futures import ThreadPoolExecutor
 import hashlib
+from concurrent.futures import ThreadPoolExecutor
 import io
 import json
 from pathlib import Path
@@ -14,26 +13,19 @@ import threading
 import unittest
 from unittest.mock import patch
 
-import cbor2
-from cryptography.hazmat.primitives import hashes
-from cryptography.hazmat.primitives.asymmetric import ec
 from flask import Flask
 from werkzeug.test import EnvironBuilder
 sys.path.insert(0,str(Path(__file__).resolve().parents[2]/'Backend/Flask'))
-from lite_attest_http import install_lite_attest, CHALLENGE_PATH, REGISTER_PATH
+from lite_attest_http import InternalOwner, install_lite_attest, CHALLENGE_PATH, REGISTER_PATH
 from lite_attest_budget import RequestBudget, BudgetExceeded
 from lite_privacy_state import PrivacyState
 from lite_attest_state import SQLiteStateStore, StateUnavailable
-from lite_attest_assertion import CATEGORY, VERSION
-from lite_attest_request import client_data
 import test_lite_attest_enrollment as enrollment_fixture
+from test_lite_signed_client import SignedHTTPClient, b64
 import test_lite_quota as media_fixture
 
 
-def b64(value):return base64.b64encode(value).decode('ascii')
-
-
-class HTTPTests(unittest.TestCase):
+class HTTPTests(SignedHTTPClient, unittest.TestCase):
     def setUp(self):
         self.e=enrollment_fixture.EnrollmentTests();self.e.setUp();self.addCleanup(self.e.doCleanups)
         self.f=media_fixture.LiteQuotaTests();self.f.setUp();self.addCleanup(self.f.doCleanups)
@@ -44,29 +36,6 @@ class HTTPTests(unittest.TestCase):
         install_lite_attest(self.app,service=self.e.service,budget=self.budget,privacy=self.privacy)
         self.key=b64(self.e.key_id);self.counter=0
 
-    def register(self):
-        challenge=self.client.post(CHALLENGE_PATH,json=dict(key_id=self.key,purpose='register'))
-        self.assertEqual(challenge.status_code,200,challenge.json)
-        self.assertEqual(challenge.json['challenge'],b64(self.e.challenge.nonce))
-        result=self.client.post(REGISTER_PATH,json=dict(key_id=self.key,challenge_id=challenge.json['challenge_id'],attestation=b64(self.e.encoded)))
-        self.assertEqual(result.status_code,200,result.json)
-        self.owner=result.json['installation'];return result
-
-    def headers(self,path,raw,content_type,method='POST',purpose='assert'):
-        response=self.client.post(CHALLENGE_PATH,json=dict(key_id=self.key,purpose=purpose))
-        self.assertEqual(response.status_code,200,response.json)
-        challenge=response.json;self.counter+=1
-        rid='11111111-1111-4111-8111-111111111111'
-        data=client_data(audience='lite-test',installation=self.owner,key_id=self.e.key_id,
-                        challenge=base64.b64decode(challenge['challenge']),request_id=rid,
-                        method=method,path=path,content_type=content_type,body=raw)
-        auth=hashlib.sha256(self.e.r.policy.app_id.encode()).digest()+b'\x80'+self.counter.to_bytes(4,'big')
-        auth+=cbor2.dumps({CATEGORY:2,VERSION:'33'})
-        signature=self.e.r.key.sign(hashlib.sha256(auth+hashlib.sha256(data).digest()).digest(),ec.ECDSA(hashes.SHA256()))
-        assertion=cbor2.dumps(dict(signature=signature,authenticatorData=auth))
-        return {'X-Lite-Key-ID':self.key,'X-Lite-Assertion':b64(assertion),
-                'X-Lite-Challenge-ID':challenge['challenge_id'],'X-Lite-Request-ID':rid}
-
     def segment_bytes(self,owner=None):
         builder=EnvironBuilder(method='POST',data=dict(anon_id=owner or self.owner,research_consent='true',
                                             image=(io.BytesIO(self.f.jpeg),'synthetic.jpg')))
@@ -74,9 +43,105 @@ class HTTPTests(unittest.TestCase):
             env=builder.get_environ();return env['wsgi.input'].read(),env['CONTENT_TYPE']
         finally:builder.close()
 
-    def post_signed(self,path,raw,content_type='application/json'):
-        headers=self.headers(path,raw,content_type)
-        return self.client.post(path,data=raw,content_type=content_type,headers=headers)
+    def test_zero_length_delete_with_gunicorn_stream_reaches_auth_guard(self):
+        response=self.client.delete('/api/v1/lite/data/'+'0'*32,
+            headers={'Content-Length':'0'},environ_overrides={'wsgi.input_terminated':True})
+        self.assertEqual(response.status_code,401,response.json)
+        self.assertEqual(response.json['error'],'lite_attestation_required')
+
+    def test_internal_research_gate_denies_new_work_before_writes_but_preserves_withdrawal(self):
+        self.register()
+        for allowed in (True, False):
+            pin=hashlib.sha256((self.owner if allowed else 'other').encode()).hexdigest()
+            app=Flask('restricted-research')
+            app.register_blueprint(media_fixture.lite.lite_bp)
+            install_lite_attest(app,service=self.e.service,budget=self.budget,privacy=self.privacy,
+                                internal_owner=InternalOwner('research',pin))
+            self.client=app.test_client()
+            raw,ctype=self.segment_bytes()
+            with patch.object(self.privacy,'begin_write',wraps=self.privacy.begin_write) as writer:
+                response=self.post_signed('/api/v1/lite/segment',raw,ctype)
+            self.assertEqual(response.status_code,200 if allowed else 403,response.json)
+            self.assertEqual(writer.call_count,1 if allowed else 0)
+        path='/api/v1/lite/data/'+self.owner
+        response=self.client.delete(path,headers=self.headers(path,b'','',method='DELETE',purpose='withdraw'))
+        self.assertEqual(response.status_code,200,response.json)
+        self.assertTrue(self.privacy.is_withdrawn(self.owner))
+
+    def test_partial_or_mismatched_internal_settings_refuse_startup(self):
+        self.assertIsNone(InternalOwner.configured({},'research'))
+        fields={'LITE_INTERNAL_OWNER_MODE':'owner-only','LITE_INTERNAL_INSTALLATION_SHA256':'a'*64}
+        self.assertEqual(InternalOwner.configured(fields,'research').role,'research')
+        for role,env in [('native',fields),('research',{**fields,'LITE_INTERNAL_ACCOUNT_SHA256':'b'*64}),
+                         ('research',{'LITE_INTERNAL_OWNER_MODE':'owner-only'}),
+                         ('research',{'LITE_INTERNAL_INSTALLATION_SHA256':'a'*64}),
+                         ('research',{**fields,'LITE_INTERNAL_OWNER_MODE':'off'})]:
+            with self.subTest(role=role,env=env),self.assertRaises(ValueError):
+                InternalOwner.configured(env,role)
+
+    def test_signed_empty_delete_with_gunicorn_stream_succeeds(self):
+        self.register()
+        path='/api/v1/lite/data/'+self.owner
+        headers=self.headers(path,b'','',method='DELETE',purpose='withdraw')
+        headers['Content-Length']='0'
+        response=self.client.delete(path,headers=headers,
+            environ_overrides={'wsgi.input_terminated':True})
+        self.assertEqual(response.status_code,200,response.json)
+
+    def test_capacity_wait_preserves_server_retry_delay(self):
+        with patch.object(self.budget,'reserve',side_effect=BudgetExceeded(73)):
+            response=self.client.post('/api/v1/lite/segment',data=b'')
+        self.assertEqual(response.status_code,429)
+        self.assertEqual(response.headers['Retry-After'],'73')
+        self.assertEqual(response.json['retry_after'],73)
+        self.assertTrue(response.json['retryable'])
+        self.assertNotIn('stored',response.json)
+
+    def test_challenge_backpressure_uses_first_expiry_of_its_own_lane(self):
+        from lite_attest_state import MAX_CHALLENGES, MAX_WITHDRAWAL_CHALLENGES, CHALLENGE_TTL
+        self.register()
+        start = self.e.now
+        def ask(lane):
+            return self.client.post(CHALLENGE_PATH, json={'key_id': self.key, 'purpose': lane})
+        # An older privacy challenge must not shorten the wait for another lane.
+        for _ in range(MAX_WITHDRAWAL_CHALLENGES):
+            self.assertEqual(ask('withdraw').status_code, 200)
+        self.e.now = start + 10
+        self.assertEqual(ask('assert').status_code, 200)
+        self.e.now = start + 20
+        for _ in range(MAX_CHALLENGES - 1):
+            self.assertEqual(ask('assert').status_code, 200)
+        registered = self.e.store.load(self.e.key_id)
+        for lane, expected in [('withdraw', CHALLENGE_TTL - 20), ('assert', CHALLENGE_TTL - 10)]:
+            with self.subTest(lane=lane):
+                result = ask(lane)
+                self.assertEqual(result.status_code, 429)
+                self.assertEqual(result.headers['Retry-After'], str(expected))
+                self.assertEqual(result.json['retry_after'], expected)
+                self.assertTrue(result.json['retryable'])
+                self.assertEqual(result.json['error'], 'lite_challenge_limit')
+        self.assertEqual(self.e.store.load(self.e.key_id), registered)
+        self.e.now = start + CHALLENGE_TTL
+        self.assertEqual(ask('withdraw').status_code, 200)
+        self.e.now += 9
+        self.assertEqual(ask('assert').headers['Retry-After'], '1')
+        self.e.now += 1
+        self.assertEqual(ask('assert').status_code, 200)
+
+    def test_nonempty_delete_remains_rejected(self):
+        response=self.client.delete('/api/v1/lite/data/'+'0'*32,data=b'x',
+            environ_overrides={'wsgi.input_terminated':True})
+        self.assertEqual(response.status_code,413)
+
+    def test_security_unavailable_returns_wait_contract_without_saved_claim(self):
+        from lite_attest_state import StateUnavailable
+        with patch.object(self.budget,'reserve',side_effect=StateUnavailable('unavailable')):
+            response=self.client.post('/api/v1/lite/segment',data=b'')
+        self.assertEqual(response.status_code,503,response.json)
+        self.assertEqual(response.headers['Retry-After'],'5')
+        self.assertEqual(response.json['retry_after'],5)
+        self.assertTrue(response.json['retryable'])
+        self.assertNotIn('stored',response.json)
 
     def test_full_registration_segment_revision_and_delete(self):
         self.register();path='/api/v1/lite/segment';raw,ctype=self.segment_bytes()
@@ -234,6 +299,10 @@ class HTTPTests(unittest.TestCase):
         gate=[n.lineno for n in calls if isinstance(n.func,ast.Name) and n.func.id=='install_lite_attest']
         business=[n.lineno for n in calls if isinstance(n.func,ast.Attribute) and n.func.attr=='register_blueprint']
         self.assertEqual(len(gate),1);self.assertTrue(business);self.assertLess(gate[0],min(business))
+
+    def test_missing_reviewer_callback_fails_closed(self):
+        self.app.extensions.pop('lite_reviewer_auth')
+        self.assertEqual(self.client.get('/api/v1/lite/records').status_code,503)
 
 
 class BudgetTests(unittest.TestCase):

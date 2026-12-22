@@ -15,15 +15,17 @@ import tempfile
 
 FLASK_FILES = (
     'Dockerfile', '.dockerignore', '.gcloudignore', 'requirements.txt', 'requirements.lock',
-    'app.py', 'model_preprocessing.py', 'runtime_golden.py', 'image_canonical.py', 'runtime_secrets.py',
+    'app.py', 'lite_raster_tools.py', 'model_preprocessing.py', 'runtime_golden.py', 'image_canonical.py', 'runtime_secrets.py',
     'api_lite.py', 'api_flywheel.py', 'api_users.py', 'api_console.py', 'auth_users.py', 'institution_context.py', 'account_versions.py',
-    'store.py', 'audit_chain_contract.py', 'consent_staging.py',
-    'annotation_masks.py', 'tissue_mask_contract.py', 'medical_depth_geometry.py', 'review_service_profile.py',
+    'store.py', 'store_errors.py', 'audit_chain_contract.py', 'consent_staging.py', 'medical_consent_order.py', 'medical_media_cleanup.py', 'medical_consent_maintenance.py', 'medical_consent_migration.py',
+    'annotation_masks.py', 'medical_wound_profile.py', 'medical_wound_catalog.py', 'tissue_mask_contract.py', 'medical_depth_geometry.py', 'review_service_profile.py',
     'lite_attest_assertion.py', 'lite_attest_budget.py', 'lite_attest_config.py',
     'lite_attest_enrollment.py', 'lite_attest_http.py', 'lite_attest_receipt.py',
     'lite_attest_registration.py', 'lite_attest_request.py', 'lite_attest_state.py',
     'lite_bucket_policy.py', 'lite_ledger_purge.py', 'lite_privacy_state.py',
     'lite_fenced_objects.py', 'lite_fenced_manifest.py', 'lite_fenced_store.py',
+    'lite_reconsent.py', 'lite_research_association.py', 'lite_research_issuer.py',
+    'lite_research_source.py', 'lite_research_capture.py', 'lite_research_image_privacy.py', 'lite_result_contract.py',
     'lite_raw_depth_contract.py', 'lite_raw_depth_store.py', 'lite_service_profile.py',
     'privacy/haarcascade_frontalface_default.xml', 'privacy/README.md',
     'certificates/Apple_App_Attestation_Root_CA.pem', 'certificates/AppleRootCA-G3.pem',
@@ -59,14 +61,48 @@ def checked_source(base, relative):
     return path
 
 
+def optional_commerce_imports(name, tree):
+    """Only exact reviewed modules behind explicit, default-off injections.
+
+    Not a generic conditional-import exemption: ordinary handler imports,
+    unrelated branches and every other missing dependency still fail packaging.
+    The staged-subprocess test separately exercises the actual absent modules.
+    """
+    if name != 'lite_attest_http.py':
+        return set()
+    result = set()
+    gates = {'commerce': {'lite_service_operations', 'lite_service_http'},
+             'purchases': {'lite_native_purchase'},
+             'identity': {'lite_account_identity', 'lite_apple_account_events'},
+             'deletion': {'lite_account_deletion'},
+             'research_source': {'lite_research_source_issuer'}}
+    for function in tree.body:
+        if not isinstance(function, ast.FunctionDef) or function.name != 'install_lite_attest':
+            continue
+        defaults = dict(zip((arg.arg for arg in function.args.kwonlyargs), function.args.kw_defaults))
+        for option, modules in gates.items():
+            default = defaults.get(option)
+            if not isinstance(default, ast.Constant) or default.value is not None:
+                continue
+            guard = ast.dump(ast.parse(option + ' is not None', mode='eval').body)
+            for branch in function.body:
+                if not isinstance(branch, ast.If) or ast.dump(branch.test) != guard:
+                    continue
+                for node in branch.body:
+                    if (isinstance(node, ast.ImportFrom) and node.level == 0 and node.module in modules):
+                        result.add(node)
+    return result
+
+
 def validate_runtime_imports(root):
     """Reject local Python dependencies missing from the explicit allowlist.
 
     Never auto-discover/copy files: expanding the manifest still needs review.
     This covers ordinary imports, including imports inside request handlers;
+    The explicit default-off commerce/purchase imports are explicitly checked separately;
     dynamic imports and runtime model behavior need separate image acceptance.
     """
-    flask = Path(root) / 'Backend/Flask'
+    flask = Path(root).resolve() / 'Backend/Flask'
     allowed = set(FLASK_FILES)
     for name in FLASK_FILES:
         if not name.endswith('.py'):
@@ -76,12 +112,13 @@ def validate_runtime_imports(root):
             tree = ast.parse(source.read_text(encoding='utf-8-sig'), filename=name)
         except (SyntaxError, UnicodeError) as exc:
             raise ValueError('invalid Python build source: ' + name) from exc
+        optional = optional_commerce_imports(name, tree)
         for node in ast.walk(tree):
             modules = ([alias.name.split('.')[0] for alias in node.names] if isinstance(node, ast.Import)
                        else [node.module.split('.')[0]] if isinstance(node, ast.ImportFrom) and node.module else [])
             for module in modules:
                 dependency = module + '.py'
-                if (flask / dependency).is_file() and dependency not in allowed:
+                if (flask / dependency).is_file() and dependency not in allowed and node not in optional:
                     raise ValueError('runtime import missing from build allowlist: ' + name + ' -> ' + dependency)
 
 

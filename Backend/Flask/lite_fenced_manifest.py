@@ -24,21 +24,25 @@ class PendingWritePlans(StateUnavailable): pass
 class FenceTicket:
     owner: str
     identifier: str
+    epoch: str = 'legacy'
 
 
 class FencedManifest:
     MAX_WRITERS = 8
     MAX_PLANS = 10
 
-    def __init__(self, store, *, bucket):
+    def __init__(self, store, *, bucket, epoch='legacy'):
         if type(bucket) is not str or re.fullmatch(r'[a-z0-9][a-z0-9-]{1,61}[a-z0-9]', bucket) is None:
             raise ValueError('explicit bucket binding required')
-        self.store, self.bucket = store, bucket
+        if epoch != 'legacy' and (type(epoch) is not str or re.fullmatch(r'[0-9a-f]{32}', epoch) is None):
+            raise ValueError('invalid research epoch')
+        self.store, self.bucket, self.epoch = store, bucket, epoch
 
     def _key(self, owner):
         if type(owner) is not str or re.fullmatch(r'[0-9a-f]{32}', owner) is None:
             raise StateUnavailable('invalid owner')
-        return hashlib.sha256(b'woundlite/write-plans/1\0' + self.bucket.encode() + b'\0' + owner.encode()).digest()
+        original = b'woundlite/write-plans/1\0' + self.bucket.encode() + b'\0' + owner.encode()
+        return hashlib.sha256(original if self.epoch == 'legacy' else original + b'\0epoch\0' + self.epoch.encode()).digest()
 
     def _load(self, owner):
         row = self.store.load(self._key(owner))
@@ -70,7 +74,7 @@ class FencedManifest:
             raise StateUnavailable('invalid durable write plans') from None
 
     def _ticket(self, ticket):
-        if not isinstance(ticket, FenceTicket) or re.fullmatch(r'[0-9a-f]{32}', ticket.identifier) is None:
+        if not isinstance(ticket, FenceTicket) or ticket.epoch != self.epoch or re.fullmatch(r'[0-9a-f]{32}', ticket.identifier) is None:
             raise StateUnavailable('invalid fence ticket')
         self._key(ticket.owner)
 
@@ -82,12 +86,12 @@ class FencedManifest:
             if len(state['writers']) >= self.MAX_WRITERS: raise WriterLimit('writers busy')
             if token in state['writers']: raise StateUnavailable('ticket collision')
             state['writers'][token] = {}
-            if self.store.compare_exchange(self._key(owner), revision, state): return FenceTicket(owner, token)
+            if self.store.compare_exchange(self._key(owner), revision, state): return FenceTicket(owner, token, self.epoch)
         raise StateUnavailable('write-plan admission contention')
 
     def plan(self, ticket, pin):
         self._ticket(ticket)
-        if (not isinstance(pin, PinnedWrite) or pin.bucket != self.bucket or pin.ref.owner != ticket.owner or
+        if (not isinstance(pin, PinnedWrite) or pin.bucket != self.bucket or pin.epoch != self.epoch or pin.ref.owner != ticket.owner or
                 type(pin.generation) is not int or pin.generation < 0):
             raise StateUnavailable('write plan scope mismatch')
         pin.ref.name
@@ -107,7 +111,7 @@ class FencedManifest:
 
     def acknowledge(self, ticket, pin):
         self._ticket(ticket)
-        if (not isinstance(pin, PinnedWrite) or pin.bucket != self.bucket or pin.ref.owner != ticket.owner or
+        if (not isinstance(pin, PinnedWrite) or pin.bucket != self.bucket or pin.epoch != self.epoch or pin.ref.owner != ticket.owner or
                 type(pin.generation) is not int or pin.generation < 0):
             raise StateUnavailable('acknowledgement scope mismatch')
         name = pin.ref.kind + ':' + pin.ref.identifier
@@ -146,7 +150,7 @@ class FencedManifest:
     def write_registered(self, ticket, objects, ref, data):
         """Single integration entry point: no payload write before durable intent."""
         self._ticket(ticket)
-        if (not isinstance(objects, FencedObjects) or objects.bucket.name != self.bucket or
+        if (not isinstance(objects, FencedObjects) or objects.bucket.name != self.bucket or objects.epoch != self.epoch or
                 not isinstance(ref, ObjectRef) or ref.owner != ticket.owner):
             raise StateUnavailable('registered write scope mismatch')
         pin = objects.pin(ref)
@@ -162,7 +166,7 @@ class FencedManifest:
         return generation
 
     def seal_pending(self, owner, objects):
-        if not isinstance(objects, FencedObjects) or objects.bucket.name != self.bucket:
+        if not isinstance(objects, FencedObjects) or objects.bucket.name != self.bucket or objects.epoch != self.epoch:
             raise StateUnavailable('recovery bucket mismatch')
         for _ in range(CAS_ATTEMPTS):
             revision, state = self._load(owner)
@@ -179,3 +183,34 @@ class FencedManifest:
             # Acknowledge/finish races only remove work or change acknowledgement
             # flags; a fresh pass still verifies each remaining object's seal.
         raise StateUnavailable('sealed plan confirmation contention')
+
+    def seal_pending_batch(self, owner, objects, *, limit=20):
+        """Seal at most limit distinct planned names; retain remaining plans.
+
+        The withdrawal CAS freezes admission. Acknowledgements/finish may still
+        race, but no new plan can appear. Never drop a plan before seal readback.
+        """
+        if (not isinstance(objects,FencedObjects) or objects.bucket.name!=self.bucket or objects.epoch!=self.epoch
+                or type(limit) is not int or not 1<=limit<=20):
+            raise ValueError('matching objects and bounded plan batch required')
+        _,state=self._load(owner)
+        if not state['withdrawn']:raise StateUnavailable('close admission before pending-plan cleanup')
+        if not state['writers']:return dict(sealed_this_attempt=0,remaining_planned_objects=0,remaining_writers=0)
+        names=sorted({name for plans in state['writers'].values() for name in plans})[:limit]
+        for name in names:
+            kind,identifier=name.split(':');objects.seal(ObjectRef(owner,kind,identifier))
+        for _ in range(CAS_ATTEMPTS):
+            revision,current=self._load(owner)
+            if not current['withdrawn']:raise StateUnavailable('withdrawal fence changed')
+            writers={ticket:{n:v for n,v in plans.items() if n not in names}
+                for ticket,plans in current['writers'].items()}
+            current['writers']={ticket:plans for ticket,plans in writers.items() if plans}
+            try:
+                if self.store.compare_exchange(self._key(owner),revision,current):break
+            except StateUnavailable:pass
+        else:raise StateUnavailable('pending-plan checkpoint unconfirmed')
+        _,saved=self._load(owner)
+        if not saved['withdrawn']:raise StateUnavailable('saved withdrawal changed')
+        remaining=len({n for plans in saved['writers'].values() for n in plans})
+        return dict(sealed_this_attempt=len(names),remaining_planned_objects=remaining,
+                    remaining_writers=len(saved['writers']))
