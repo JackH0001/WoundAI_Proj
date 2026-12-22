@@ -35,8 +35,9 @@
 `withdrawn_keys()` 依賴的「依檔案順序重播 withdraw/restore」語意。
 
 ⚠ **誠實邊界**：跨實例的時間戳來自各自的系統時鐘（NTP 同步，偏差通常在毫秒級）。
-同一奈秒的兩筆會由隨機碼決定順序。對「撤回同意後又重新簽署」這種相隔數分鐘以上的操作
-綽綽有餘；若日後出現亞毫秒級的順序相依，要改用資料庫的序號而不是時間戳。
+同一奈秒的兩筆會由隨機碼決定順序。此排序不能仲裁晚到或跨裝置的同意請求。醫療同意新寫入使用
+`medical_consent_order.py` 的 immutable CAS 序列；時間戳 JSONL 僅保留作舊資料基準，
+新服務不再以收到請求的時刻決定恢復同意。
 
 ## 設定
 
@@ -63,6 +64,7 @@ import threading
 import time
 import uuid
 from dataclasses import dataclass
+from store_errors import ImmutableConflict
 
 from audit_chain_contract import AUDIT_CHAIN_FIELDS, CHAIN_FIELD_VERSIONS, CHAIN_V, \
     UNVERSIONED_CHAIN_VERSIONS, audit_hash, loads_json_object_strict, validate_current_record
@@ -235,10 +237,6 @@ class Store:
 def _record_name() -> str:
     """時間戳前綴的物件名。20 位零填充，確保字典序＝時間序（不補零的話 '9' > '10'）。"""
     return "%020d_%s.jsonl" % (time.time_ns(), uuid.uuid4().hex[:8])
-
-
-class ImmutableConflict(ValueError):
-    """The key exists with different content; callers must not overwrite it."""
 
 
 class ChainConflict(ValueError):

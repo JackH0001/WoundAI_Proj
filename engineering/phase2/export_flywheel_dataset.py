@@ -171,6 +171,10 @@ def main():
 
     manifest, skipped = [], []
     for r in recs:
+        if 'wound_profile' in r:
+            from medical_wound_profile import validate_profile
+            if not validate_profile(r['wound_profile']):
+                skipped.append({'code': r.get('code'), 'reason': 'invalid_wound_profile'}); continue
         code, iid = str(r["code"]), str(r["image_id"])
         stem = f"{code}__{iid}"          # code 對得回同意書、image_id 保證唯一(見檔頭說明)
         try:
@@ -202,6 +206,7 @@ def main():
 
         mm = r.get("mm_per_px")
         manifest.append({
+            **({'wound_profile': r['wound_profile']} if 'wound_profile' in r else {}),
             "code": code, "image_id": iid, "image": f"images/{stem}.jpg", "mask": f"masks/{stem}.png",
             "width": w_rec, "height": h_rec, "mask_px": px,
             "area_cm2": (round(px * (float(mm) / 10.0) ** 2, 3) if mm else None),
@@ -247,7 +252,7 @@ def main():
 - 有 ArUco 尺度（mm/px）：{n_scaled} / {len(manifest)}
 - 醫師有實際修邊（correction_iou < 0.99）：{n_edited} / {len(manifest)}
 - 代碼為去識別 `WD-*`；不含姓名／病歷號／院所等 PII
-- 已撤回同意者（含同影像的其他標註）一律不在此資料集，影像已移入 `quarantine/`
+- 已撤回同意者（含同影像的其他標註）一律不在此資料集；媒體清理狀態以處置回執為準，不表示已實體銷毀
 
 ## 排除統計（未進入本資料集）
 | 原因 | 筆數 |
