@@ -12,12 +12,14 @@ import android.content.ContextWrapper
 import android.content.SharedPreferences
 import android.graphics.Bitmap
 import androidx.test.core.app.ApplicationProvider
+import com.woundmeasurement.app.BuildConfig
 import com.woundmeasurement.app.data.entity.MeasurementEntity
 import com.woundmeasurement.app.data.store.*
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.flow.first
 import org.json.JSONObject
 import org.junit.Assert.*
+import org.junit.Assume.assumeTrue
 import org.junit.Test
 import java.io.File
 import java.util.Date
@@ -39,6 +41,28 @@ class SavedMeasurementExportTest {
         val exports=PrivateExports(ctx,MedicalDataScope.MMH);exports.enabled=true
         try{block(runtime,exports)}finally{runtime.deactivate();runtime.database.close();ctx.clear()}
     }
+    // The general app cannot create administrative copies. Timeline, callback and
+    // raster tests still use fixture() in both builds.
+    private fun enabledExport(block: suspend (MedicalRuntime, PrivateExports) -> Unit) {
+        assumeTrue("Administrative copies require mmhValidation", BuildConfig.MMH_VALIDATION)
+        fixture { runtime, exports ->
+            assertTrue(exports.enabled)
+            block(runtime, exports)
+        }
+    }
+
+    @Test fun disabledExportLeavesCommittedRowIntactAndCreatesNoCopy() = fixture { runtime, exports ->
+        // fixture() attempted to enable copies, even on a build without this capability.
+        assertEquals(BuildConfig.MMH_VALIDATION, exports.available)
+        assertEquals(BuildConfig.MMH_VALIDATION, exports.enabled)
+        if (BuildConfig.MMH_VALIDATION) exports.enabled = false
+        val saved = row(runtime)
+        assertNull(SavedMeasurementExport(runtime, exports).save(saved))
+        assertNull(runtime.exportSavedRecord(saved))
+        assertTrue(exports.list().isEmpty())
+        assertEquals(saved, runtime.database.measurementDao().getById(saved.id))
+    }
+
     private suspend fun row(runtime:MedicalRuntime):MeasurementEntity {
         val bitmap=Bitmap.createBitmap(64,96,Bitmap.Config.ARGB_8888).apply{eraseColor(0xff996644.toInt())}
         val image=try{requireNotNull(runtime.images.save(bitmap))}finally{bitmap.recycle()}
@@ -54,7 +78,7 @@ class SavedMeasurementExportTest {
             rasterPath=requireNotNull(runtime.images.save(bytes)),rasterMeta=meta)
         return value.copy(id=runtime.database.measurementDao().insertMeasurement(value))
     }
-    @Test fun sameSavedRevisionIsDeduplicatedAndUsesExactImageBytes()=fixture{runtime,exports->
+    @Test fun sameSavedRevisionIsDeduplicatedAndUsesExactImageBytes()=enabledExport{runtime,exports->
         val row=row(runtime);val writer=SavedMeasurementExport(runtime,exports)
         val first=requireNotNull(writer.save(row));assertEquals(first,writer.save(row));assertEquals(1,exports.list().size)
         val files=exports.read(first)
@@ -64,7 +88,7 @@ class SavedMeasurementExportTest {
         assertEquals(row.id,json.getLong("local_record_id"));assertEquals(row.timestamp.time,json.getLong("record_created_at_ms"))
         assertTrue(json.isNull("captured_at"));assertEquals(6.3,json.getDouble("area_cm2"),0.0)
     }
-    @Test fun revisionKeepsPreviousAssetsAndChangesResult()=fixture{runtime,exports->
+    @Test fun revisionKeepsPreviousAssetsAndChangesResult()=enabledExport{runtime,exports->
         val old=row(runtime);val writer=SavedMeasurementExport(runtime,exports)
         val name=requireNotNull(writer.save(old));val original=exports.read(name)
         val new=old.copy(exudate=2,estimatedArea=7.0)
@@ -73,14 +97,14 @@ class SavedMeasurementExportTest {
         original.forEach{(key,bytes)->assertArrayEquals(bytes,exports.read(name)[key])}
         assertEquals(7.0,JSONObject(String(exports.read(next).getValue("result.json"))).getDouble("area_cm2"),0.0)
     }
-    @Test fun uncommittedOrStaleRowCannotProduceCopy()=fixture{runtime,exports->
+    @Test fun uncommittedOrStaleRowCannotProduceCopy()=enabledExport{runtime,exports->
         val saved=row(runtime);val writer=SavedMeasurementExport(runtime,exports)
         try{writer.save(saved.copy(id=9999));fail("Uncommitted exported")}catch(_:IllegalStateException){}
         val changed=saved.copy(exudate=3);assertTrue(runtime.database.measurementDao().updateIfUnchanged(saved,changed))
         try{writer.save(saved);fail("Stale exported")}catch(_:IllegalStateException){}
         assertTrue(exports.list().isEmpty())
     }
-    @Test fun clinicalWithoutCareConsentProducesNoCopy()=fixture{runtime,exports->
+    @Test fun clinicalWithoutCareConsentProducesNoCopy()=enabledExport{runtime,exports->
         val saved=row(runtime);val clinical=saved.copy(source="clinical")
         assertTrue(runtime.database.measurementDao().updateIfUnchanged(saved,clinical))
         try{SavedMeasurementExport(runtime,exports).save(clinical);fail("Missing consent accepted")}catch(_:IllegalStateException){}
@@ -92,12 +116,12 @@ class SavedMeasurementExportTest {
         assertThrows(Exception::class.java){SavedMeasurementExport.build(saved.copy(imageW=96),image,runtime.images.rawBytes(saved.rasterPath))}
         assertTrue(exports.list().isEmpty())
     }
-    @Test fun closedContextCannotGenerateCopy()=fixture{runtime,exports->
+    @Test fun closedContextCannotGenerateCopy()=enabledExport{runtime,exports->
         val saved=row(runtime);runtime.deactivate()
         try{SavedMeasurementExport(runtime,exports).save(saved);fail("Closed exported")}catch(_:IllegalStateException){}
         assertTrue(exports.list().isEmpty())
     }
-    @Test fun confirmedRowWithMissingRasterDoesNotSilentlyExport()=fixture{runtime,exports->
+    @Test fun confirmedRowWithMissingRasterDoesNotSilentlyExport()=enabledExport{runtime,exports->
         val saved=row(runtime);val missing=saved.copy(rasterPath=null,rasterMeta=null)
         assertTrue(runtime.database.measurementDao().updateIfUnchanged(saved,missing))
         try{SavedMeasurementExport(runtime,exports).save(missing);fail("Missing confirmed mask exported")}catch(_:IllegalArgumentException){}
@@ -157,7 +181,7 @@ class SavedMeasurementExportTest {
         kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main){vm.reconcileSavedAcknowledgement(dao)}
         assertFalse(vm.state.value.annotationSaved)
     }
-    @Test fun acknowledgementFlagDoesNotCreateExtraAdministrativeRevision()=fixture{runtime,exports->
+    @Test fun acknowledgementFlagDoesNotCreateExtraAdministrativeRevision()=enabledExport{runtime,exports->
         val saved=row(runtime);val writer=SavedMeasurementExport(runtime,exports);val name=writer.save(saved)
         val acknowledged=saved.copy(annotationSubmitted=true)
         assertTrue(runtime.database.measurementDao().updateIfUnchanged(saved,acknowledged))

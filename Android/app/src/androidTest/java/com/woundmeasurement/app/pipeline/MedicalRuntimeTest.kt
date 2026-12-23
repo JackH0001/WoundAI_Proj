@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.ContextWrapper
 import android.content.SharedPreferences
 import androidx.test.core.app.ApplicationProvider
+import com.woundmeasurement.app.BuildConfig
 import com.woundmeasurement.app.data.store.MedicalDataScope
 import com.woundmeasurement.app.data.store.MedicalAccountPreferences.ConsentQueue
 import kotlinx.coroutines.*
@@ -91,8 +92,17 @@ class MedicalRuntimeTest {
             mmh.setCredentials("dr01",UUID.randomUUID().toString())
             assertFalse(review.hasCredentials())
             review.setCredentials("dr01",UUID.randomUUID().toString())
+            // The default namespace is shared by name, but only the MMH build binds Google.
+            assertEquals(BuildConfig.MMH_VALIDATION, mmh.needsGoogle)
+            assertFalse(review.needsGoogle)
             val a=mmh.acquire();val b=review.acquire();MedicalSessionEpoch.invalidate()
-            try {a.validateMedicalSession();fail("MMH old Google epoch accepted")}catch(_:IOException){}
+            if (BuildConfig.MMH_VALIDATION) {
+                try {a.validateMedicalSession();fail("MMH old Google epoch accepted")}catch(_:IOException){}
+            } else {
+                assertEquals("mmhps20261007", a.validateMedicalSession().org)
+                assertTrue(mmh.setCredentials("dr02", UUID.randomUUID().toString()))
+                try {a.validateMedicalSession();fail("Old local account accepted")}catch(_:IOException){}
+            }
             assertEquals("mmh-review-demo",b.validateMedicalSession().org)
             review.clearCredentials(); assertTrue(mmh.hasCredentials())
             assertNotEquals(mmh.backendUrl(),review.backendUrl())

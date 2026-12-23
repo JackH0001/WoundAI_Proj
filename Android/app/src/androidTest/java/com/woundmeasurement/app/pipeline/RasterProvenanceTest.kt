@@ -57,7 +57,8 @@ class RasterProvenanceTest {
         compose.setContent { MaterialTheme {
             WoundEditScreen(bitmap = bitmap, initialPolygon = polygon, originalArea = 16.2,
                 tissueFrac = mapOf("granulation" to 1.0), exudate = 0,
-                mmPerPx = 123.0, resume = original, onCancel = {},
+                // No fresh calibration. Supplying a new scale is an edit even without a stroke.
+                mmPerPx = null, resume = original, onCancel = {},
                 onDone = { _, _, _, a, _, r -> result = r; area = a })
         } }
         val before = compose.onNodeWithText("完成修邊").fetchSemanticsNode().boundsInRoot
@@ -75,6 +76,31 @@ class RasterProvenanceTest {
             assertEquals(7, result!!.tissueEditedPx)
             assertEquals(16.2, area!!, 0.0)
             assertEquals(.123, result!!.cm2PerPx!!, 0.0)
+        }
+    }
+
+    @Test fun editorRecalibrationUpdatesAreaEvenWithoutDrawing() {
+        val mask = ByteArray(16 * 16) { if (it % 16 in 3..12 && it / 16 in 3..12) 1 else 0 }
+        val original = EditRaster(mask, mask.copyOf(), mask.copyOf(), 0f, 0f, 16, 16,
+            1f, .01, maskPx = 100, canvasW = 16, canvasH = 16)
+        val bitmap = Bitmap.createBitmap(16, 16, Bitmap.Config.ARGB_8888).apply { eraseColor(0xff885544.toInt()) }
+        val polygon = listOf(listOf(3, 3), listOf(12, 3), listOf(12, 12), listOf(3, 12))
+        var result: EditRaster? = null
+        var area: Double? = null
+        compose.setContent { MaterialTheme {
+            WoundEditScreen(bitmap = bitmap, initialPolygon = polygon, originalArea = 1.0,
+                tissueFrac = mapOf("granulation" to 1.0), exudate = 0,
+                mmPerPx = 2.0, resume = original, onCancel = {},
+                onDone = { _, _, _, a, _, r -> result = r; area = a })
+        } }
+        compose.onNodeWithText("完成修邊").performClick()
+        compose.runOnIdle {
+            val updated = requireNotNull(result)
+            assertNotSame(original, updated)
+            assertArrayEquals(original.mask, updated.mask)
+            assertEquals(.01, original.cm2PerPx!!, 0.0)
+            assertEquals(.04, updated.cm2PerPx!!, 1e-12)
+            assertEquals(4.0, area!!, 1e-12)
         }
     }
 }

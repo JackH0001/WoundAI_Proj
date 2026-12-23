@@ -5,6 +5,7 @@ import android.content.ContextWrapper
 import android.content.SharedPreferences
 import android.graphics.Bitmap
 import androidx.test.core.app.ApplicationProvider
+import com.woundmeasurement.app.BuildConfig
 import com.woundmeasurement.app.data.entity.MeasurementEntity
 import com.woundmeasurement.app.data.store.*
 import kotlinx.coroutines.runBlocking
@@ -56,7 +57,17 @@ class ClinicalResearchControllerTest {
                 }.build()
                 BackendClient(origin,"",http,current,false,org)
             })
+            // Debug defaults to HTTP loopback. Exercise the real HTTPS binding check
+            // with a reserved origin and the in-memory interceptor above.
+            if (dataScope == MedicalDataScope.MMH && !BuildConfig.MMH_VALIDATION) {
+                r.setBackendUrl("https://clinical-fixture.invalid")
+            }
             runtimes.add(r);return r
+        }
+        fun requestExports(r: MedicalRuntime) = PrivateExports(ctx, r.scope).apply {
+            enabled = true
+            assertEquals(BuildConfig.MMH_VALIDATION, available)
+            assertEquals(BuildConfig.MMH_VALIDATION, enabled)
         }
         private fun sha(bytes:ByteArray)=java.security.MessageDigest.getInstance("SHA-256").digest(bytes).joinToString(""){"%02x".format(it)}
         suspend fun saved(r:MedicalRuntime):MeasurementEntity {
@@ -80,47 +91,62 @@ class ClinicalResearchControllerTest {
         finally {f.runtimes.forEach{it.deactivate()};r.database.close();ctx.clear()}
     }
     @Test fun onlyExplicitSubmitExportsConfirmedSnapshotAndRetryDoesNotRepeat()=fixture{r,row->
-        val exports=PrivateExports(ctx,r.scope);exports.enabled=true
+        val exports=requestExports(r)
         assertTrue(exports.list().isEmpty()) // A saved timeline row alone does not export.
-        val status=r.research.enqueue(row);assertTrue(status.contains("行政影像"))
-        val first=exports.list().single();val files=exports.read(first)
-        assertArrayEquals(r.images.rawBytes(row.imagePath),files["measurement.jpg"])
+        val status=r.research.enqueue(row)
+        assertEquals(BuildConfig.MMH_VALIDATION, status.contains("行政影像"))
+        val first=exports.list()
+        assertEquals(if (BuildConfig.MMH_VALIDATION) 1 else 0, first.size)
+        val files=first.singleOrNull()?.let { exports.read(it) }
         r.research.drainOnce()
-        assertArrayEquals(android.util.Base64.decode(sent.single().getString("wound_mask_png"),android.util.Base64.NO_WRAP),files["wound.png"])
-        assertArrayEquals(android.util.Base64.decode(sent.single().getString("tissue_mask_png"),android.util.Base64.NO_WRAP),files["tissue.png"])
-        val meta=JSONObject(String(files.getValue("result.json")))
-        assertEquals(sent.single().getDouble("area_cm2"),meta.getDouble("area_cm2"),0.0)
-        r.research.drainOnce();assertEquals(listOf(first),exports.list())
+        assertEquals(row.estimatedArea!!,sent.single().getDouble("area_cm2"),0.0)
+        if (BuildConfig.MMH_VALIDATION) {
+            requireNotNull(files)
+            assertArrayEquals(r.images.rawBytes(row.imagePath),files["measurement.jpg"])
+            assertArrayEquals(android.util.Base64.decode(sent.single().getString("wound_mask_png"),android.util.Base64.NO_WRAP),files["wound.png"])
+            assertArrayEquals(android.util.Base64.decode(sent.single().getString("tissue_mask_png"),android.util.Base64.NO_WRAP),files["tissue.png"])
+            val meta=JSONObject(String(files.getValue("result.json")))
+            assertEquals(sent.single().getDouble("area_cm2"),meta.getDouble("area_cm2"),0.0)
+        }
+        r.research.drainOnce();assertEquals(first,exports.list());assertEquals(1,sent.size)
         val current=r.database.measurementDao().getById(row.id)!!
         val revised=current.copy(exudate=2,annotationSubmitted=false)
         assertTrue(r.database.measurementDao().updateIfUnchanged(current,revised))
         r.research.enqueue(revised);r.research.drainOnce()
-        assertEquals(2,exports.list().size)
+        assertEquals(if (BuildConfig.MMH_VALIDATION) 2 else 0,exports.list().size)
+        assertEquals(2,sent.size)
         assertEquals(2,sent.last().getInt("exudate"))
-        assertArrayEquals(files.getValue("result.json"),exports.read(first).getValue("result.json"))
+        if (BuildConfig.MMH_VALIDATION) {
+            assertArrayEquals(requireNotNull(files).getValue("result.json"),exports.read(first.single()).getValue("result.json"))
+        }
     }
     @Test fun unlinkedSampleUploadsAndExportsSameConfirmedRevision()=fixture{r,original->
         val row=original.copy(source="sample")
         assertTrue(r.database.measurementDao().updateIfUnchanged(original,row))
-        val exports=PrivateExports(ctx,r.scope);exports.enabled=true
+        val exports=requestExports(r)
         r.research.enqueue(row);r.research.drainOnce()
         assertTrue(r.database.measurementDao().getById(row.id)!!.annotationSubmitted)
-        val files=exports.read(exports.list().single())
-        assertEquals(setOf("image.jpg","overlay.jpg"),PrivateExports.deliveryImages(files).keys)
-        assertArrayEquals(r.images.rawBytes(row.imagePath),PrivateExports.deliveryImages(files)["image.jpg"])
         assertEquals("sample",sent.single().getString("source"))
-        assertEquals(sent.single().getDouble("area_cm2"),JSONObject(String(files.getValue("result.json"))).getDouble("area_cm2"),0.0)
+        assertEquals(row.estimatedArea!!,sent.single().getDouble("area_cm2"),0.0)
+        if (BuildConfig.MMH_VALIDATION) {
+            val files=exports.read(exports.list().single())
+            assertEquals(setOf("image.jpg","overlay.jpg"),PrivateExports.deliveryImages(files).keys)
+            assertArrayEquals(r.images.rawBytes(row.imagePath),PrivateExports.deliveryImages(files)["image.jpg"])
+            assertEquals(sent.single().getDouble("area_cm2"),JSONObject(String(files.getValue("result.json"))).getDouble("area_cm2"),0.0)
+        } else assertTrue(exports.list().isEmpty())
     }
     @Test fun mmhPhantomRoundTripKeepsMasksAreaAndTwoImages()=fixture(MedicalDataScope.MMH){r,row->
-        val exports=PrivateExports(ctx,r.scope);exports.enabled=true
+        val exports=requestExports(r)
         r.research.enqueue(row);r.research.enqueue(row) // Same snapshot cannot create another upload job.
         r.research.drainOnce()
         assertEquals(1,sent.size);assertEquals("phantom",sent.single().getString("source"))
         assertTrue(r.database.measurementDao().getById(row.id)!!.annotationSubmitted)
-        val files=exports.read(exports.list().single())
-        assertEquals(setOf("image.jpg","overlay.jpg"),PrivateExports.deliveryImages(files).keys)
-        assertArrayEquals(android.util.Base64.decode(sent.single().getString("wound_mask_png"),android.util.Base64.NO_WRAP),files["wound.png"])
-        assertArrayEquals(android.util.Base64.decode(sent.single().getString("tissue_mask_png"),android.util.Base64.NO_WRAP),files["tissue.png"])
+        if (BuildConfig.MMH_VALIDATION) {
+            val files=exports.read(exports.list().single())
+            assertEquals(setOf("image.jpg","overlay.jpg"),PrivateExports.deliveryImages(files).keys)
+            assertArrayEquals(android.util.Base64.decode(sent.single().getString("wound_mask_png"),android.util.Base64.NO_WRAP),files["wound.png"])
+            assertArrayEquals(android.util.Base64.decode(sent.single().getString("tissue_mask_png"),android.util.Base64.NO_WRAP),files["tissue.png"])
+        } else assertTrue(exports.list().isEmpty())
         assertEquals(row.estimatedArea!!,sent.single().getDouble("area_cm2"),0.0)
     }
     @Test fun mmhSampleRoundTripDoesNotNeedInventedPatient()=fixture(MedicalDataScope.MMH){r,original->
@@ -131,7 +157,7 @@ class ClinicalResearchControllerTest {
         assertTrue(r.database.measurementDao().getById(row.id)!!.annotationSubmitted)
     }
     @Test fun changedSavedRevisionCannotQueueOrExport()=fixture{r,row->
-        val exports=PrivateExports(ctx,r.scope);exports.enabled=true
+        val exports=requestExports(r)
         assertTrue(r.database.measurementDao().updateIfUnchanged(row,row.copy(estimatedArea=7.0)))
         try {r.research.enqueue(row);fail("stale revision queued")}
         catch(e:IllegalArgumentException){assertTrue(e.message!!.contains("版本不同"))}
@@ -140,17 +166,18 @@ class ClinicalResearchControllerTest {
     @Test fun externalWithoutPatientCannotQueueOrExport()=fixture{r,original->
         val row=original.copy(source="external")
         assertTrue(r.database.measurementDao().updateIfUnchanged(original,row))
-        val exports=PrivateExports(ctx,r.scope);exports.enabled=true
+        val exports=requestExports(r)
         try {r.research.enqueue(row);fail("unknown consent queued")}
         catch(e:IllegalArgumentException){assertTrue(e.message!!.contains("同意狀態"))}
         assertTrue(exports.list().isEmpty());assertTrue(ClinicalAnnotationOutbox(ctx,r.scope).jobs().isEmpty())
     }
     @Test fun inaccessibleCustomFolderDoesNotLoseQueuedUploadOrPrivateCopy()=fixture{r,row->
-        val exports=PrivateExports(ctx,r.scope);exports.enabled=true
+        val exports=requestExports(r)
         ctx.getSharedPreferences(r.scope.settingsName,Context.MODE_PRIVATE).edit()
             .putString("administrative_exports.folder","content://unavailable.test/tree/folder").commit()
         val text=r.research.enqueue(row)
-        assertTrue(text.contains("自訂資料夾輸出失敗"));assertEquals(1,exports.list().size)
+        assertEquals(BuildConfig.MMH_VALIDATION, text.contains("自訂資料夾輸出失敗"))
+        assertEquals(if (BuildConfig.MMH_VALIDATION) 1 else 0, exports.list().size)
         r.research.drainOnce();assertTrue(r.database.measurementDao().getById(row.id)!!.annotationSubmitted)
         exports.usePrivateFolder();assertNull(exports.outputFolder)
     }

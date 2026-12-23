@@ -14,11 +14,13 @@ import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.platform.app.InstrumentationRegistry
+import com.woundmeasurement.app.BuildConfig
 import com.woundmeasurement.app.pipeline.MedicalRuntime
 import com.woundmeasurement.app.pipeline.PrivateExportSettings
 import com.woundmeasurement.app.pipeline.ClinicalAnnotationOutbox
 import org.json.JSONObject
 import org.junit.Assert.*
+import org.junit.Assume.assumeTrue
 import org.junit.FixMethodOrder
 import org.junit.Rule
 import org.junit.Test
@@ -32,6 +34,18 @@ import java.io.File
  */
 @FixMethodOrder(MethodSorters.NAME_ASCENDING)
 class PrivateExportFolderSystemTest {
+    // Select exactly one method with -e class <fully-qualified-class>#<method>
+    // on a clean English MMH emulator. A normal suite cannot restart its process.
+    private companion object {
+        val processMarker = java.util.UUID.randomUUID().toString()
+    }
+    private fun requireSeparateRun(method: String) {
+        val selected = InstrumentationRegistry.getArguments().getString("class")
+        assumeTrue("Run one DocumentsUI phase per instrumentation process",
+            selected == "${PrivateExportFolderSystemTest::class.java.name}#$method")
+        assertTrue("Run with the mmhValidation app and test APKs", BuildConfig.MMH_VALIDATION)
+    }
+
     @get:Rule val compose=createComposeRule()
     private val context get()=ApplicationProvider.getApplicationContext<Context>()
     private val state get()=File(context.noBackupFilesDir,"folder-system-test.json")
@@ -76,17 +90,18 @@ class PrivateExportFolderSystemTest {
         }
     }
     @Test fun a_selectFolderAndDeliverVerifiedBytes() {
+        requireSeparateRun("a_selectFolderAndDeliverVerifiedBytes")
         assertFalse("Finish/clean the previous synthetic folder test before starting",state.exists())
         val originalFolder=store.outputFolder;val originalEnabled=store.enabled
         assertNull("Reference emulator must start with no custom folder", originalFolder)
         store.usePrivateFolder();store.enabled=true
         compose.setContent{MaterialTheme{Column{PrivateExportSettings(MedicalRuntime(context,MedicalDataScope.SYNTHETIC_REVIEW))}}}
         compose.onNodeWithText("選擇輸出資料夾…").performClick()
-        awaitNode{it.packageName?.toString()=="com.google.android.documentsui"}
-        if(find{it.text?.toString()=="USE THIS FOLDER" && it.isEnabled} == null) {
+        awaitNode{it.packageName?.toString() in setOf("com.google.android.documentsui", "com.android.documentsui")}
+        if(find{it.text?.toString().equals("Use this folder", ignoreCase=true) && it.isEnabled} == null) {
             click{it.text?.toString()=="Documents"}
         }
-        click{it.text?.toString()=="USE THIS FOLDER" && it.isEnabled}
+        click{it.text?.toString().equals("Use this folder", ignoreCase=true) && it.isEnabled}
         click{it.text?.toString().equals("Allow",ignoreCase=true) && it.isEnabled}
         compose.waitUntil(8000){store.outputFolder!=null}
         val tree=requireNotNull(store.outputFolder)
@@ -98,11 +113,13 @@ class PrivateExportFolderSystemTest {
         val written=children(tree).filter{it !in before};assertEquals(1,written.size)
         val restored=readChildren(written.single());files.forEach{(k,v)->assertArrayEquals(v,restored[k])}
         assertEquals(setOf("image.jpg","overlay.jpg"),restored.keys)
-        state.writeText(JSONObject().put("tree",tree.toString()).put("name",name).put("destination",written.single().toString())
+        state.writeText(JSONObject().put("process",processMarker).put("tree",tree.toString()).put("name",name).put("destination",written.single().toString())
             .put("oldFolder",originalFolder?.toString() ?: JSONObject.NULL).put("oldEnabled",originalEnabled).toString())
     }
     @Test fun b_afterProcessRestartReadbackThenRevoke() {
+        requireSeparateRun("b_afterProcessRestartReadbackThenRevoke")
         val saved=JSONObject(state.readText());val tree=Uri.parse(saved.getString("tree"));val name=saved.getString("name")
+        assertNotEquals("Restart the app process between phases",saved.getString("process"),processMarker)
         assertEquals(tree,store.outputFolder)
         assertTrue(context.contentResolver.persistedUriPermissions.any{it.uri==tree && it.isReadPermission && it.isWritePermission})
         val destination=Uri.parse(saved.getString("destination"))
