@@ -26,9 +26,20 @@ enum LiteGrouping {
         records.compactMap { record in LiteRecord.captureDate(record.dateISO).map { (record, $0) } }
     }
 
+    /// Local rows may not have a tracking account yet. An existing recognition
+    /// account can restrict grouping, but never authorizes access to a service.
+    static func recognitionAccountsAgree(_ rows: [LiteRecord], account: String?,
+                                         including row: LiteRecord? = nil) -> Bool {
+        var identities = Set(rows.compactMap(\.savedRecognitionAccount))
+        if let account { identities.insert(account) }
+        if let owner = row?.savedRecognitionAccount { identities.insert(owner) }
+        return identities.count <= 1
+    }
+
     /// Historical rows can still be opened individually when their group binding is inconsistent.
     static func canCombine(_ rows: [LiteRecord], account: String?) -> Bool {
         rows.allSatisfy { $0.woundAccount == account } && Set(rows.map(\.id)).count == rows.count
+            && recognitionAccountsAgree(rows, account: account)
     }
 
     /// Use the latest recorded measurement, not the order in which groups were created.

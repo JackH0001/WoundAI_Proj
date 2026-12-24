@@ -168,11 +168,11 @@ final class LiteStore: ObservableObject {
         }
     }
 
+    static let mixedRecognitionMessage = "這些辨識紀錄來自不同帳號。請分開記錄，原照片已保留。"
+
     private func trackingMatches(_ id: String, account: String?, including row: LiteRecord? = nil) -> Bool {
-        guard let account else { return true }
-        if let pin = row?.savedRecognitionAccount, pin != account { return false }
-        return !records.contains { $0.woundID == id && $0.savedRecognitionAccount != nil
-            && $0.savedRecognitionAccount != account }
+        LiteGrouping.recognitionAccountsAgree(records.filter { $0.woundID == id },
+                                               account: account, including: row)
     }
 
     private func trackable(_ wound: LiteWoundGroup, permit: LiteWoundPermit?) -> Bool {
@@ -190,7 +190,9 @@ final class LiteStore: ObservableObject {
     func finishWound(_ id: String, account: String?) -> Bool {
         let owners = Set(records.filter { $0.woundID == id }.compactMap(\.woundAccount))
         guard let group = wounds.first(where:{ $0.id == id }), owners.count <= 1,
-              trackingMatches(id, account: account), group.account == nil || group.account == account else { return false }
+              group.account == nil || group.account == account else { return false }
+        // Ending a local group must remain possible so legacy mixed rows can be split.
+        if let account, !trackingMatches(id, account: account) { return false }
         var next = records
         for i in next.indices where next[i].woundID == id {
             next[i].woundEnded = true
@@ -230,8 +232,11 @@ final class LiteStore: ObservableObject {
         var next = records
         let current = wounds.first(where:{ $0.id == wound.id }) ?? wound
         let storedAccount = records[index].woundAccount
+        guard trackingMatches(wound.id, account: permit?.account, including: records[index]) else {
+            storageError = Self.mixedRecognitionMessage
+            return false
+        }
         guard !current.ended, trackable(current,permit:permit),
-              trackingMatches(wound.id, account: permit?.account, including: records[index]),
               storedAccount == nil || storedAccount == permit?.account else {
             storageError = "請先核對這個帳戶的追蹤名額；原紀錄已保留。"
             return false
@@ -283,8 +288,11 @@ final class LiteStore: ObservableObject {
             return nil
         }
         let location = wound.location ?? enteredLocation
-        guard !wound.ended, trackable(wound,permit:permit),
-              trackingMatches(wound.id, account: permit?.account, including: record) else {
+        guard trackingMatches(wound.id, account: permit?.account, including: record) else {
+            storageError = Self.mixedRecognitionMessage
+            return nil
+        }
+        guard !wound.ended, trackable(wound,permit:permit) else {
             storageError = "這個傷口目前無可用追蹤名額。請選擇正在追蹤的傷口，或先結束一處追蹤。照片已保留。"
             return nil
         }

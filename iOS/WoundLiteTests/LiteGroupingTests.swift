@@ -217,3 +217,80 @@ final class LiteGroupingTests: XCTestCase {
     }
 
 }
+
+extension LiteGroupingTests {
+    private func recognized(_ id: String, owner: String, day: Int, wound: String? = nil) -> LiteRecord {
+        var row = record(id, day: day, area: Double(day), wound: wound)
+        row.savedRecognitionAccount = String(repeating: owner, count: 64)
+        return row
+    }
+
+    @MainActor func testOfflineSaveRefusesDifferentRecognitionOwnersAfterRestart() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let file = folder.appendingPathComponent("records.json")
+        let location = LiteWoundLocation(side: "right", site: "heel")
+        let a = recognized("first", owner: "a", day: 1)
+        let saved = LiteStore(fileURL: file).saveMeasurement(a, selectedWoundID: "", enteredLocation: location)
+        let id = try XCTUnwrap(saved?.woundID)
+        let store = LiteStore(fileURL: file)
+        let prior = try Data(contentsOf: file)
+        let other = recognized("other", owner: "b", day: 2)
+        XCTAssertNil(store.saveMeasurement(other, selectedWoundID: id, enteredLocation: location))
+        XCTAssertEqual(store.storageError, LiteStore.mixedRecognitionMessage)
+        let copy = LiteCaptureCopy(locale: Locale(identifier: "en"))
+        XCTAssertTrue(copy.text(LiteStore.mixedRecognitionMessage).contains("different accounts"))
+        XCTAssertEqual(try Data(contentsOf: file), prior)
+        let same = recognized("same", owner: "a", day: 3)
+        XCTAssertNotNil(store.saveMeasurement(same, selectedWoundID: id, enteredLocation: location))
+        XCTAssertNotNil(store.saveMeasurement(record("local", day: 4, area: 2),
+                                              selectedWoundID: id, enteredLocation: location))
+        XCTAssertEqual(Set(LiteStore(fileURL: file).records.map(\.id)), ["first", "same", "local"])
+    }
+
+    @MainActor func testOfflineRegroupUsesStoredAccountAndAllowsRepairBySplitting() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let file = folder.appendingPathComponent("records.json")
+        let store = LiteStore(fileURL: file)
+        let location = LiteWoundLocation(side: "right", site: "heel")
+        var first = recognized("first", owner: "a", day: 1, wound: "old")
+        first.woundLocation = location
+        let second = recognized("second", owner: "b", day: 2)
+        XCTAssertTrue(store.add(first))
+        XCTAssertTrue(store.add(second))
+        let group = try XCTUnwrap(store.wounds.first)
+        let prior = try Data(contentsOf: file)
+        var stale = second
+        stale.savedRecognitionAccount = nil
+        XCTAssertFalse(store.assign(stale, to: group))
+        XCTAssertEqual(try Data(contentsOf: file), prior)
+        // Older imported mixed groups can still be ended and separated offline.
+        var legacy = recognized("legacy", owner: "b", day: 3, wound: "old")
+        legacy.woundLocation = location
+        XCTAssertTrue(store.add(legacy))
+        XCTAssertTrue(store.finishWound(group.id, account: nil))
+        var separate = store.newWound(id: "separate")
+        separate.location = location
+        XCTAssertTrue(store.assign(legacy, to: separate))
+        XCTAssertEqual(LiteStore(fileURL: file).records.first(where: { $0.id == legacy.id })?.woundID, separate.id)
+    }
+
+    func testConflictingRecognitionAccountsPreventCombinedOutputButPreserveIndividualRows() throws {
+        var first = recognized("first", owner: "a", day: 1, wound: "w")
+        var second = recognized("second", owner: "b", day: 2, wound: "w")
+        let group = LiteWoundGroup(id: "w", name: "測試")
+        let rows = [first, second]
+        XCTAssertThrowsError(try LiteTimelineSelection(group: group, records: rows))
+        XCTAssertTrue(LiteWoundTrend.points(woundID: group.id, records: rows).isEmpty)
+        XCTAssertNil(LiteGrouping.changePercent(second, in: rows))
+        if case .pair = LitePhotoComparison(group: group, records: rows) { XCTFail("Mixed accounts") }
+        XCTAssertEqual(LiteGrouping.records(for: group.id, in: rows).map(\.id), ["second", "first"])
+        second.savedRecognitionAccount = first.savedRecognitionAccount
+        XCTAssertEqual(try LiteTimelineSelection(group: group, records: [first, second]).rows.count, 2)
+        first.woundAccount = String(repeating: "b", count: 64)
+        XCTAssertFalse(LiteGrouping.canCombine([first], account: first.woundAccount))
+    }
+}

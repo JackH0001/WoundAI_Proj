@@ -411,6 +411,10 @@ final class LiteMeasureVM: ObservableObject {
                     showEmptyAnalysisResult()
                 } else if !userEdited {
                     do { try await useNativeResult() }
+                    catch is LiteRecognitionAccountMismatch {
+                        resultApplicationPending = true
+                        note = LiteRecognitionAccountMismatch.message
+                    }
                     catch { resultApplicationPending = true; note = Self.applySavedHint }
                 }
             }
@@ -576,7 +580,12 @@ final class LiteMeasureVM: ObservableObject {
                 statusOnly = false
             }
             do { try await useNativeResult() }
-            catch { if sameCapture() { resultApplicationPending = true; note = Self.applySavedHint } }
+            catch {
+                if sameCapture() {
+                    resultApplicationPending = true
+                    note = error is LiteRecognitionAccountMismatch ? LiteRecognitionAccountMismatch.message : Self.applySavedHint
+                }
+            }
         }
     }
 
@@ -665,6 +674,23 @@ final class LiteMeasureVM: ObservableObject {
         next.polygons = chosen; next.source = "cloud"; next.manuallyEdited = false
         next.origin = .cloud(route: answer.route, contract: answer.student_output_contract)
         if next != draft {
+            // An explicit apply can arrive after an account switch. Verify the
+            // local identity without renewing, uploading, or changing the draft.
+            if let expected = r.expectedAccount {
+                let identity = native.identity
+                let generation = identity.generation
+                guard try await identity.service.installation() == r.installation else {
+                    throw LiteRecognitionAccountMismatch()
+                }
+                if try await identity.hasTrackingAccount(owner: r.installation) {
+                    let context = try await identity.localServiceContext()
+                    guard context.account == expected, context.installation == r.installation,
+                          context.origin == r.origin else { throw LiteRecognitionAccountMismatch() }
+                }
+                guard !Task.isCancelled, generation == identity.generation, !identity.busy,
+                      self.draft == draft, serviceResult == r,
+                      recordStore?.captureCanResume(draft.id) != false else { throw LiteServiceFailure.conflict }
+            }
             do { self.draft = try await native.captures.update(next, previous: draft) }
             catch {
                 guard index != nil else { throw error }
@@ -693,6 +719,7 @@ final class LiteMeasureVM: ObservableObject {
             try await useNativeResult()
             if let targets = availableTargets { presentedTargets = targets }
         }
+        catch is LiteRecognitionAccountMismatch { note = LiteRecognitionAccountMismatch.message }
         catch { note = "辨識結果與原拍攝無法核對，未取代圈選。" }
     }
 
@@ -704,7 +731,8 @@ final class LiteMeasureVM: ObservableObject {
             presentedTargets = nil
         } catch {
             presentedTargets = nil
-            note = "輪廓尚未套用。請重新讀取這次拍攝後再選擇。"
+            note = error is LiteRecognitionAccountMismatch ? LiteRecognitionAccountMismatch.message
+                : "輪廓尚未套用。請重新讀取這次拍攝後再選擇。"
         }
     }
 

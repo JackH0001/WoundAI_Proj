@@ -6452,3 +6452,71 @@ extension LiteNativeSessionTests {
         XCTAssertNil(store.records.first?.woundAccount)
     }
 }
+
+extension LiteNativeSessionTests {
+    func testOtherLoginCannotReplaceManualDraftWithOriginalAccountsResult() async throws {
+        let (wire, journal, files, draft, store) = try await interruptedPhoto()
+        let first = try runtime(wire, journal, time: sessionTime + 6, captures: files)
+        let vm = LiteMeasureVM(native: first, captureParticipation: { nil })
+        await vm.restoreDraft(draft.id, in: store)
+        let drawing = [[[5,5],[5,55],[55,55],[55,5]]]
+        await vm.applyManual(drawing, correctionIoU: 0.7)
+        await vm.resumePendingRecognition()
+        XCTAssertEqual(vm.serviceResult?.note, "confirmed")
+        let manual = try await files.load(draft.id)
+        await first.identity.signOut()
+        let other = try runtime(wire, journal, time: sessionTime + 10, captures: files)
+        await wire.setLoginAccount(String(repeating: "b", count: 64))
+        await other.identity.signIn()
+        let reopened = LiteMeasureVM(native: other, captureParticipation: { nil })
+        await reopened.restoreDraft(draft.id, in: store)
+        XCTAssertTrue(reopened.canOfferSavedOutline)
+        let before = await wire.counts()
+        await reopened.replaceWithNativeResult()
+        XCTAssertEqual(reopened.note, LiteRecognitionAccountMismatch.message)
+        XCTAssertTrue(reopened.hasManualContour)
+        XCTAssertEqual(reopened.polys, drawing)
+        let retained = try await files.load(draft.id)
+        XCTAssertEqual(retained.revision, manual.revision)
+        XCTAssertEqual(retained.polygons, drawing)
+        let after = await wire.counts()
+        XCTAssertEqual(before, after)
+        await other.identity.signOut()
+        await wire.setLoginAccount(sessionHash)
+        let original = try runtime(wire, journal, time: sessionTime + 20, captures: files)
+        await original.identity.signIn()
+        let returned = LiteMeasureVM(native: original, captureParticipation: { nil })
+        await returned.restoreDraft(draft.id, in: store)
+        await returned.replaceWithNativeResult()
+        XCTAssertFalse(returned.hasManualContour)
+        XCTAssertNotEqual(returned.polys, drawing)
+        let calls = await wire.counts()
+        XCTAssertEqual(calls["service/run"], 1)
+    }
+}
+
+extension LiteNativeSessionTests {
+    func testSignedOutOfflineApplyUsesSavedResultWithoutStartingRecognitionAgain() async throws {
+        let (wire, journal, files, draft, store) = try await interruptedPhoto()
+        let first = try runtime(wire, journal, time: sessionTime + 6, captures: files)
+        let vm = LiteMeasureVM(native: first, captureParticipation: { nil })
+        await vm.restoreDraft(draft.id, in: store)
+        let drawing = [[[5,5],[5,55],[55,55],[55,5]]]
+        await vm.applyManual(drawing, correctionIoU: 0.7)
+        await vm.resumePendingRecognition()
+        XCTAssertEqual(vm.serviceResult?.note, "confirmed")
+        await first.identity.signOut()
+        let before = await wire.counts()
+        let offline = try runtime(wire, journal, time: sessionTime + 10, captures: files)
+        let reopened = LiteMeasureVM(native: offline, captureParticipation: { nil })
+        await reopened.restoreDraft(draft.id, in: store)
+        XCTAssertTrue(reopened.hasManualContour)
+        await reopened.replaceWithNativeResult()
+        XCTAssertNotEqual(reopened.polys, drawing)
+        XCTAssertFalse(reopened.hasManualContour)
+        XCTAssertEqual(reopened.recognitionOwnerForSave, sessionHash)
+        let after = await wire.counts()
+        XCTAssertEqual(after, before)
+        XCTAssertEqual(after["service/run"], 1)
+    }
+}
