@@ -45,7 +45,10 @@ import SwiftUI
         XCTAssertEqual(a["關閉清單"], "Close list")
         XCTAssertEqual(en.format("照片 %@", "2"), "Photo 2")
         XCTAssertEqual(zh.format("照片 %@", "2"), "照片 2")
-        XCTAssertEqual(a.count, 204); XCTAssertEqual(Set(a.keys), Set(b.keys))
+        let savedRequest = "手機已保存本人申請。請到設定的「服務登入、訂閱與刪帳」查看下一步。收到核對完成通知後再登入。"
+        XCTAssertEqual(b[savedRequest], savedRequest)
+        XCTAssertEqual(a[savedRequest], "Your request is saved on this phone. Open Settings → Sign-in, subscriptions and account deletion for next steps. Sign in again after you receive confirmation.")
+        XCTAssertEqual(a.count, 205); XCTAssertEqual(Set(a.keys), Set(b.keys))
         for (key, value) in a {
             XCTAssertEqual(b[key],key); XCTAssertFalse(value.isEmpty)
             XCTAssertEqual(key.components(separatedBy: "%@").count,value.components(separatedBy: "%@").count)
