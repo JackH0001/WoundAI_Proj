@@ -36,6 +36,7 @@ enum LiteHistoryRecognition {
             }
             guard let context = try? await identity.localServiceContext(),
                   context.account == value.expectedAccount,
+                  record.savedRecognitionAccount == nil || record.savedRecognitionAccount == context.account,
                   context.installation == value.installation, context.origin == value.origin,
                   record.woundAccount == nil || record.woundAccount == context.account
             else { throw LiteRecognitionAccountMismatch() }
@@ -45,7 +46,8 @@ enum LiteHistoryRecognition {
                   !store.retiredCaptureIDs.contains(record.id),
                   let current = store.records.first(where: { $0.id == record.id }),
                   current.source == record.source, current.imageName == record.imageName,
-                  current.woundAccount == record.woundAccount, current.savedRecognitionOperation == pin
+                  current.woundAccount == record.woundAccount, current.savedRecognitionOperation == pin,
+                  current.savedRecognitionAccount == record.savedRecognitionAccount
             else { throw LiteServiceFailure.conflict }
         }
         try await verify(row)

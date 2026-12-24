@@ -3663,6 +3663,27 @@ extension LiteNativeSessionTests {
         XCTAssertNotNil(vm.estimate); XCTAssertTrue(vm.hasManualContour)
         let after = await wire.counts(); XCTAssertEqual(before, after)
         let readBack = try await files.load(draft.id); XCTAssertEqual(readBack.polygons, vm.polys)
+        let id = try LiteWoundRoster.newID(for: draft.id)
+        let location = LiteWoundLocation(side: "right", site: "heel")
+        XCTAssertTrue(vm.saveLocallyOnly)
+        let permit = try await r.woundPermit(id: id, owner: nil,
+            recognitionOwner: vm.recognitionOwnerForSave, localOnly: vm.saveLocallyOnly, store: store)
+        XCTAssertNil(permit)
+        do {
+            _ = try await r.woundPermit(id: id, owner: sessionHash, localOnly: vm.saveLocallyOnly, store: store)
+            XCTFail("Do not change a linked group")
+        } catch LiteWoundTrackingError.unavailable {}
+        XCTAssertNil(vm.saveCapture(in: store, selectedWoundID: "", location: location,
+            permit: LiteWoundPermit(id: id, account: sessionHash)))
+        let local = try XCTUnwrap(vm.saveCapture(in: store, selectedWoundID: "", location: location, permit: permit))
+        defer {
+            store.images.delete(local.imageName)
+            if let sidecar = local.depthName { store.images.delete(sidecar) }
+        }
+        XCTAssertNil(local.woundAccount)
+        XCTAssertEqual(store.images.rawBytes(local.imageName), draft.jpeg)
+        let saved = await wire.counts()
+        XCTAssertEqual(saved, before)
     }
 
     func testUnreadableMeasurementIndexPreventsDraftRecovery() async throws {
@@ -6148,6 +6169,7 @@ extension LiteNativeSessionTests {
         let (wire, journal, store, row, pending) = try await saveWhileWaiting()
         var legacy = row
         legacy.savedRecognitionOperation = nil
+        legacy.savedRecognitionAccount = nil
         let bytes = try JSONEncoder().encode(legacy)
         XCTAssertFalse(String(decoding: bytes, as: UTF8.self).contains("savedRecognitionOperation"))
         let decoded = try JSONDecoder().decode(LiteRecord.self, from: bytes)
@@ -6224,10 +6246,10 @@ extension LiteNativeSessionTests {
         let vm = LiteMeasureVM(native: other, captureParticipation: { nil })
         await vm.restoreDraft(draft.id, in: store)
         await vm.applyManual([[[5,5],[5,55],[55,55],[55,5]]], correctionIoU: 0.7)
-        XCTAssertEqual(vm.pendingRecognitionOwner, sessionHash)
+        XCTAssertEqual(vm.recognitionOwnerForSave, sessionHash)
         let wound = try LiteWoundRoster.newID(for: draft.id)
         do {
-            _ = try await other.woundPermit(id: wound, owner: nil, recognitionOwner: vm.pendingRecognitionOwner)
+            _ = try await other.woundPermit(id: wound, owner: nil, recognitionOwner: vm.recognitionOwnerForSave)
             XCTFail("A different account must not open a wound for the pending job")
         } catch LiteWoundTrackingError.otherAccount {}
         XCTAssertNil(vm.saveCapture(in: store, selectedWoundID: "",
@@ -6242,5 +6264,191 @@ extension LiteNativeSessionTests {
         XCTAssertNil(counts["service/wounds"])
         XCTAssertNil(counts["service/status"])
         XCTAssertEqual(counts["service/run"], 1)
+    }
+}
+
+// The trace remains linked to the original job even after the service answers.
+extension LiteNativeSessionTests {
+    func testCompletedManualDraftRejectsDifferentAccountBeforeClaimAndSave() async throws {
+        let (wire, journal, files, draft, store) = try await interruptedPhoto()
+        let a = try runtime(wire, journal, time: sessionTime + 6, captures: files)
+        let drawing = [[[5,5],[5,55],[55,55],[55,5]]]
+        let original = LiteMeasureVM(native: a, captureParticipation: { nil })
+        await original.restoreDraft(draft.id, in: store)
+        await original.applyManual(drawing, correctionIoU: 0.7)
+        await original.resumePendingRecognition()
+        let confirmed = try XCTUnwrap(original.serviceResult)
+        XCTAssertEqual(confirmed.note, "confirmed")
+        XCTAssertEqual(confirmed.expectedAccount, sessionHash)
+        XCTAssertNil(original.pendingSaveOperation)
+        XCTAssertEqual(original.recognitionOwnerForSave, sessionHash)
+        await a.identity.signOut()
+        let b = try runtime(wire, journal, time: sessionTime + 10, captures: files)
+        let secondAccount = String(repeating: "b", count: 64)
+        await wire.setLoginAccount(secondAccount)
+        await b.identity.signIn()
+        let reopened = LiteMeasureVM(native: b, captureParticipation: { nil })
+        await reopened.restoreDraft(draft.id, in: store)
+        XCTAssertEqual(reopened.polys, drawing)
+        XCTAssertNil(reopened.pendingSaveOperation)
+        XCTAssertEqual(reopened.recognitionOwnerForSave, sessionHash)
+        let wound = try LiteWoundRoster.newID(for: draft.id)
+        do {
+            _ = try await b.woundPermit(id: wound, owner: nil, recognitionOwner: reopened.recognitionOwnerForSave)
+            XCTFail("Do not use a different account's slot after confirmation")
+        } catch LiteWoundTrackingError.otherAccount {}
+        let otherSave = reopened.saveCapture(in: store, selectedWoundID: "",
+            location: .init(side: "right", site: "heel"), permit: LiteWoundPermit(id: wound, account: secondAccount))
+        defer {
+            for row in store.records {
+                store.images.delete(row.imageName)
+                if let name = row.depthName { store.images.delete(name) }
+            }
+        }
+        XCTAssertNil(otherSave?.id)
+        let before = await wire.counts()
+        XCTAssertNil(before["service/wounds"])
+        guard otherSave == nil else { return }
+        let preserved = try await files.load(draft.id)
+        XCTAssertEqual(preserved.polygons, drawing)
+        XCTAssertEqual(preserved.jpeg, draft.jpeg)
+        XCTAssertEqual(preserved.encodedDepth, draft.encodedDepth)
+        await b.identity.signOut()
+        await wire.setLoginAccount(sessionHash)
+        let back = try runtime(wire, journal, time: sessionTime + 20, captures: files)
+        await back.identity.signIn()
+        let vm = LiteMeasureVM(native: back, captureParticipation: { nil })
+        await vm.restoreDraft(draft.id, in: store)
+        let permit = try await back.woundPermit(id: wound, owner: nil, recognitionOwner: vm.recognitionOwnerForSave)
+        XCTAssertEqual(permit?.account, sessionHash)
+        let row = try XCTUnwrap(vm.saveCapture(in: store, selectedWoundID: "",
+            location: .init(side: "right", site: "heel"), permit: permit))
+        XCTAssertEqual(row.savedRecognitionOperation, confirmed.operation)
+        XCTAssertEqual(row.savedRecognitionAccount, sessionHash)
+        let recovered = try await LiteHistoryRecognition.read(row, store: store, identity: back.identity, service: back.service)
+        XCTAssertEqual(recovered, confirmed)
+        let calls = await wire.counts()
+        XCTAssertEqual(calls["service/prepare"], 1)
+        XCTAssertEqual(calls["service/run"], 1)
+        XCTAssertEqual(calls["service/status"], 1)
+    }
+}
+
+
+extension LiteNativeSessionTests {
+    func testOfflineSaveDoesNotLetAnotherAccountClaimOrRegroupOriginalRecognition() async throws {
+        let (wire, journal, store, row, _) = try await saveWhileWaiting()
+        XCTAssertNil(row.woundAccount)
+        XCTAssertEqual(row.savedRecognitionAccount, sessionHash)
+        let group = try XCTUnwrap(store.wounds.first)
+        let old = try runtime(wire, journal)
+        await old.identity.signOut()
+        let offline = try await old.woundPermit(id: group.id, owner: nil, store: store)
+        XCTAssertNil(offline)
+        XCTAssertTrue(store.finishWound(group.id, account: nil))
+        XCTAssertTrue(store.resumeWound(group, permit: nil))
+        let mismatch = String(repeating: "b", count: 64)
+        await wire.setLoginAccount(mismatch)
+        let other = try runtime(wire, journal, time: sessionTime + 10)
+        await other.identity.signIn()
+        let unrelated = UUID().uuidString
+        var destination = store.newWound(id: unrelated)
+        destination.location = group.location
+        let b = LiteWoundPermit(id: group.id, account: mismatch)
+        XCTAssertFalse(store.maySave(to: group.id, permit: b))
+        XCTAssertFalse(store.finishWound(group.id, account: mismatch))
+        XCTAssertFalse(store.resumeWound(group, permit: b))
+        XCTAssertFalse(store.assign(row, to: destination, permit: LiteWoundPermit(id: unrelated, account: mismatch)))
+        // Check the current schema, then the two earlier formats, with and without the operation pin.
+        for format in [2, 1, 0] {
+            var legacy = row
+            if format < 2 { legacy.savedRecognitionAccount = nil }
+            if format == 0 { legacy.savedRecognitionOperation = nil }
+            XCTAssertTrue(store.update(legacy))
+            do {
+                _ = try await other.woundPermit(id: group.id, owner: nil, resume: true, store: store)
+                XCTFail("Do not bind the local group to another account")
+            } catch LiteWoundTrackingError.otherAccount {}
+            do {
+                _ = try await other.finishTracking(group, store: store)
+                XCTFail("Do not finish another account's wound")
+            } catch LiteWoundTrackingError.otherAccount {}
+            do {
+                _ = try await other.woundPermit(id: unrelated, owner: nil, store: store, including: row.id)
+                XCTFail("Do not reassign the local row to another account")
+            } catch LiteWoundTrackingError.otherAccount {}
+        }
+        let before = await wire.counts()
+        XCTAssertNil(before["service/wounds"])
+        XCTAssertNil(before["service/status"])
+        XCTAssertNil(store.records.first?.woundAccount)
+        XCTAssertEqual(store.records.first?.woundID, group.id)
+        await other.identity.signOut()
+        await wire.setLoginAccount(sessionHash)
+        let back = try runtime(wire, journal, time: sessionTime + 20)
+        await back.identity.signIn()
+        let permit = try await back.woundPermit(id: group.id, owner: nil, resume: true, store: store)
+        XCTAssertEqual(permit?.account, sessionHash)
+        XCTAssertTrue(store.resumeWound(group, permit: permit))
+        XCTAssertEqual(store.records.first?.woundAccount, sessionHash)
+        let after = await wire.counts()
+        XCTAssertEqual(after["service/run"], 1)
+        XCTAssertNil(after["service/status"])
+    }
+
+    func testOfflineTrackingChecksIndexAgainBeforeOpeningASlot() async throws {
+        let (wire, journal, store, row, _) = try await saveWhileWaiting(outlineOnly: true)
+        let group = try XCTUnwrap(store.wounds.first)
+        let owner = try runtime(wire, journal, time: sessionTime + 10)
+        await wire.onWoundRead {
+            await MainActor.run { XCTAssertTrue(store.finishWound(group.id, account: nil)) }
+        }
+        do {
+            _ = try await owner.woundPermit(id: group.id, owner: nil, store: store)
+            XCTFail("Stale group")
+        } catch LiteWoundTrackingError.changed {}
+        let calls = await wire.counts()
+        XCTAssertEqual(calls["service/wounds"], 1)
+        XCTAssertEqual(store.records.first?.id, row.id)
+        XCTAssertEqual(store.records.first?.woundEnded, true)
+        XCTAssertNil(store.records.first?.woundAccount)
+    }
+
+    func testUnpinnedLegacyPhotoMismatchDoesNotOpenTrackingSlot() async throws {
+        let (wire, journal, store, row, _) = try await saveWhileWaiting()
+        let owner = try runtime(wire, journal, time: sessionTime + 10)
+        let changed = try XCTUnwrap(store.images.save(jpeg: otherHistoryJPEG()))
+        defer { store.images.delete(changed) }
+        var legacy = row
+        legacy.savedRecognitionOperation = nil
+        legacy.savedRecognitionAccount = nil
+        legacy.imageName = changed
+        XCTAssertTrue(store.update(legacy))
+        do {
+            _ = try await owner.woundPermit(id: try XCTUnwrap(row.woundID), owner: nil, store: store)
+            XCTFail("Mismatched capture")
+        } catch LiteWoundTrackingError.unavailable {}
+        let calls = await wire.counts()
+        XCTAssertNil(calls["service/wounds"])
+        XCTAssertNil(store.records.first?.woundAccount)
+    }
+
+    func testMissingPinnedJournalBlocksLegacyAdoptionWithoutChangingPhoto() async throws {
+        let (wire, _, store, row, _) = try await saveWhileWaiting()
+        var legacy = row
+        legacy.savedRecognitionAccount = nil
+        XCTAssertTrue(store.update(legacy))
+        let photo = store.images.rawBytes(row.imageName)
+        let differentJournal = SessionJournal()
+        let owner = try runtime(wire, differentJournal, time: sessionTime + 10)
+        await owner.identity.signIn()
+        do {
+            _ = try await owner.woundPermit(id: try XCTUnwrap(row.woundID), owner: nil, store: store)
+            XCTFail("Missing journal for operation pin")
+        } catch LiteWoundTrackingError.unavailable {}
+        let calls = await wire.counts()
+        XCTAssertNil(calls["service/wounds"])
+        XCTAssertEqual(photo, store.images.rawBytes(row.imageName))
+        XCTAssertNil(store.records.first?.woundAccount)
     }
 }

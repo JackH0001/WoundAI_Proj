@@ -90,7 +90,7 @@ struct LiteTrackingManager: View {
     defer { busy = false }
     do {
       if finish {
-        let owner = try await session?.finishTracking(group)
+        let owner = try await session?.finishTracking(group, store: store)
         guard accountGeneration == session?.identity.generation else { throw LiteWoundTrackingError.changed }
         if store.wounds.contains(where: { $0.id == group.id }),
           !store.finishWound(group.id, account: owner)
@@ -99,7 +99,7 @@ struct LiteTrackingManager: View {
         }
       } else {
         let permit = try await session?.woundPermit(
-          id: group.id, owner: group.account, resume: true)
+          id: group.id, owner: group.account, resume: true, store: store)
         guard accountGeneration == session?.identity.generation else { throw LiteWoundTrackingError.changed }
         guard store.resumeWound(group, permit: permit) else {
           if let error = store.storageError {

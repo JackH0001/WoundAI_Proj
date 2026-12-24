@@ -749,12 +749,19 @@ final class LiteMeasureVM: ObservableObject {
     }
     /// An alert or slot lookup cannot authorize a different photo or save mode.
     var saveGeneration: Int { gen }
+    // Confirmation ends the wait, not the association with this capture's account.
+    private var recognitionForSave: LiteServiceRecord? {
+        guard draft != nil, let result = serviceResult,
+              result.next == "status" || result.note == "confirmed" else { return nil }
+        return result
+    }
     var pendingSaveOperation: String? {
-        guard draft != nil, hasManualContour, let result = serviceResult, result.next == "status" else { return nil }
+        guard hasManualContour, let result = recognitionForSave, result.next == "status" else { return nil }
         return result.operation
     }
-    var pendingRecognitionOwner: String? {
-        pendingSaveOperation == nil ? nil : serviceResult?.expectedAccount
+    var recognitionOwnerForSave: String? { recognitionForSave?.expectedAccount }
+    var saveLocallyOnly: Bool {
+        serviceUnreadable || (recognitionForSave != nil && recognitionOwnerForSave == nil)
     }
 
     /// The UI and recovery tests use this same commit path. Photos/depth stay
@@ -775,7 +782,11 @@ final class LiteMeasureVM: ObservableObject {
             note = "這次拍攝已存入紀錄，請從紀錄頁繼續；未建立重複資料。"
             return nil
         }
-        if let permit, let expected = pendingRecognitionOwner, permit.account != expected {
+        if permit != nil, saveLocallyOnly {
+            note = "辨識回執無法核對，暫停雲端處理；仍可保存本機圈選。"
+            return nil
+        }
+        if let permit, let expected = recognitionOwnerForSave, permit.account != expected {
             note = LiteRecognitionAccountMismatch.message
             return nil
         }
@@ -794,7 +805,8 @@ final class LiteMeasureVM: ObservableObject {
             quality: outlineOnly ? LiteRecord.outlineOnlyQuality : (warnings.isEmpty ? "ok" : "注意"),
             imageName: name, source: source,
             polysJson: polysJSON, depthName: depthName)
-        record.savedRecognitionOperation = pendingSaveOperation
+        record.savedRecognitionOperation = hasManualContour ? recognitionForSave?.operation : nil
+        record.savedRecognitionAccount = recognitionOwnerForSave
         record.cloudSync = cloudBinding.map { LiteCloudSyncState(binding: $0) }
         record.measurementContext = measured.map { LiteMeasurementContext(depth: depth, result: $0, warnings: warnings) }
         record.contourOrigin = contourOrigin
@@ -1740,7 +1752,8 @@ struct LiteMeasureView: View {
         let generation = saveGeneration
         let outlineOnly = saveWithoutArea
         let operation = saveOperation
-        let recognitionOwner = vm.pendingRecognitionOwner
+        let recognitionOwner = vm.recognitionOwnerForSave
+        let localOnly = vm.saveLocallyOnly
         guard operation == vm.pendingSaveOperation else {
             saveNotice = "辨識狀態已更新，請重新確認後存入。"
             return
@@ -1770,9 +1783,10 @@ struct LiteMeasureView: View {
                 let id = target.woundID.isEmpty
                     ? try LiteWoundRoster.newID(for: draftID ?? UUID().uuidString) : target.woundID
                 let permit = try await nativeSession?.woundPermit(id: id, owner: owner,
-                    recognitionOwner: recognitionOwner) { fullRoster = $0 }
+                    recognitionOwner: recognitionOwner, localOnly: localOnly, store: store) { fullRoster = $0 }
                 guard nativeSession?.identity.generation == accountGeneration, vm.image === image,
                       vm.draft?.id == draftID, currentSaveTarget == target, vm.pendingSaveOperation == operation,
+                      vm.recognitionOwnerForSave == recognitionOwner, vm.saveLocallyOnly == localOnly,
                       vm.saveGeneration == generation, !store.needsReload, !vm.busy, vm.savedId == nil else { throw LiteWoundTrackingError.changed }
                 guard store.maySave(to: id, permit: permit) else {
                     if permit == nil {

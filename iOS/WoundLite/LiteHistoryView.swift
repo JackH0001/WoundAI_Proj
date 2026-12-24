@@ -468,7 +468,8 @@ struct LiteRecordDetailView: View {
                     throw LiteWoundTrackingError.otherAccount
                 }
                 let permit = try await nativeSession?.woundPermit(id: wound.id, owner: owner ?? original.woundAccount,
-                                                                  resume: owner == nil && !wound.ended)
+                                                                  resume: owner == nil && !wound.ended,
+                                                                  store: store, including: original.id)
                 guard nativeSession?.identity.generation == accountGeneration,
                       let latest = record, latest.woundID == original.woundID,
                       latest.woundAccount == original.woundAccount else { throw LiteWoundTrackingError.changed }
