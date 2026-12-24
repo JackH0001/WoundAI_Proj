@@ -211,6 +211,36 @@ extension LiteServiceRecord {
     }
 }
 
+/// Only controls the measurement screen's automatic balance read. A completed
+/// result still needs local account checks and a durable outline write before
+/// the next account-status request can take the identity store's busy slot.
+enum LiteAllowanceCaptureChange: Equatable {
+    case applying
+    case changed(operation: String?, revision: Int?)
+    indirect case running(LiteServiceRecord)
+
+    init(record: LiteServiceRecord?, busy: Bool) {
+        if busy, record?.note == "confirmed" {
+            self = .applying
+            return
+        }
+        guard var pending = record, pending.note == "pending", pending.next == "status",
+              pending.expectedAccount != nil, pending.reply?.state == "pending",
+              pending.reply?.receipt?.outcome == "running", !pending.pausesAutomaticReads,
+              pending.attemptLimitReached != true, pending.successQuotaState == nil,
+              pending.serviceBudget != true, pending.resubmitRequested != true else {
+            self = .changed(operation: record?.operation, revision: record?.revision)
+            return
+        }
+        // Same validated running receipt. A poll only moves its retry time and
+        // journal revision. Never mutate the persisted record or its deadline.
+        pending.revision = 0
+        pending.retryAt = 0
+        self = .running(pending)
+    }
+}
+
+
 /// The measurement tab reads the personal allowance only for its current signed-in session.
 struct LiteMeasureAllowanceView: View {
     @Environment(\.liteRearLiDARAvailable) private var canCapture
@@ -238,7 +268,7 @@ struct LiteMeasureAllowanceView: View {
 
     private struct Query: Equatable {
         let account: LiteNativeSession.PurchaseAccount?
-        let operation: String?, revision: Int?
+        let capture: LiteAllowanceCaptureChange
         let purchases: Int, refresh: Int
     }
     @State private var refresh = 0
@@ -258,7 +288,8 @@ struct LiteMeasureAllowanceView: View {
     @State private var accessDenial: LiteTestAccessDenial?
     private var query: Query {
         Query(account: phase == .active ? session.purchaseObservationAccount : nil,
-              operation: operation, revision: operationRevision, purchases: purchases.confirmedUpdates, refresh: refresh)
+              capture: LiteAllowanceCaptureChange(record: measure.serviceResult, busy: measure.busy),
+              purchases: purchases.confirmedUpdates, refresh: refresh)
     }
     private var copy: LiteResearchCopy { LiteResearchCopy(locale: locale) }
 
@@ -316,7 +347,8 @@ struct LiteMeasureAllowanceView: View {
             balance = nil
             checked = nil
             accessDenial = nil
-            guard request.account != nil, request.account?.generation == identity.generation else { return }
+            guard request.account != nil, request.account?.generation == identity.generation,
+                  request.capture != .applying else { return }
             if captureWait != nil {
                 checked = request
                 return
@@ -332,7 +364,7 @@ struct LiteMeasureAllowanceView: View {
             }
             let automatic = !explicitRefresh && !captureChanged
                 && !measure.serviceUnreadable && !measure.draftNeedsReload
-                && record?.operation == request.operation && record?.revision == request.revision
+                && record?.operation == operation && record?.revision == operationRevision
                 && (record?.permitsRecentAllowance(at: identity.now()) ?? true)
             let reply: (value: LitePersonalBalance, reused: Bool)
             do { reply = try await session.measurementBalance(automatic: automatic) }

@@ -6789,3 +6789,81 @@ extension LiteNativeSessionTests {
             "Your request is saved on this phone. Open Settings → Sign-in, subscriptions and account deletion for next steps. Sign in again after you receive confirmation.")
     }
 }
+
+private extension SessionWire {
+    func holdOriginalPhoto() throws {
+        var reply = try XCTUnwrap(golden["prepare"] as? [String: Any])
+        var receipt = try XCTUnwrap(reply["receipt"] as? [String: Any])
+        receipt["outcome"] = "running"
+        reply["state"] = "pending"
+        reply["retry_action"] = "status"
+        reply["receipt"] = receipt
+        replyToPhotoStatus(String(decoding: try JSONSerialization.data(withJSONObject: reply), as: UTF8.self), code: 202)
+    }
+}
+
+extension LiteNativeSessionTests {
+    func testAllowanceWaitsForConfirmedOutlineBeforeRefreshing() async throws {
+        let (wire, journal, files, draft, store) = try await interruptedPhoto()
+        let session = try runtime(wire, journal, time: sessionTime + 6, captures: files)
+        let vm = LiteMeasureVM(native: session, captureParticipation: { nil })
+        await vm.restoreDraft(draft.id, in: store)
+        var observedWhileBusy = false
+        let observation = vm.$serviceResult.sink { record in
+            guard record?.note == "confirmed" else { return }
+            observedWhileBusy = vm.busy
+            XCTAssertEqual(LiteAllowanceCaptureChange(record: record, busy: vm.busy), .applying)
+        }
+        defer { observation.cancel() }
+        await vm.resumePendingRecognition()
+        let record = try XCTUnwrap(vm.serviceResult)
+        XCTAssertTrue(observedWhileBusy)
+        XCTAssertFalse(vm.busy)
+        XCTAssertEqual(LiteAllowanceCaptureChange(record: record, busy: vm.busy),
+                       .changed(operation: record.operation, revision: record.revision))
+        let stored = try await files.load(draft.id)
+        XCTAssertFalse(stored.polygons.isEmpty)
+        XCTAssertEqual(stored.source, "cloud")
+        XCTAssertEqual(stored.jpeg, draft.jpeg)
+        XCTAssertEqual(stored.encodedDepth, draft.encodedDepth)
+        let calls = await wire.counts()
+        XCTAssertEqual(calls["service/run"], 1)
+        XCTAssertEqual(calls["service/status"], 1)
+    }
+
+    func testAllowanceCoalescesOnlyRepeatedRunningReceipt() async throws {
+        let (wire, journal, files, draft, store) = try await interruptedPhoto()
+        try await wire.holdOriginalPhoto()
+        func poll(_ offset: Int) async throws -> LiteServiceRecord {
+            let session = try runtime(wire, journal, time: sessionTime + offset, captures: files)
+            let vm = LiteMeasureVM(native: session)
+            await vm.restoreDraft(draft.id, in: store)
+            await vm.resumePendingRecognition()
+            return try XCTUnwrap(vm.serviceResult)
+        }
+        let first = try await poll(6)
+        let second = try await poll(12)
+        XCTAssertEqual(first.note, "pending")
+        XCTAssertGreaterThan(second.revision, first.revision)
+        XCTAssertGreaterThan(second.retryAt, first.retryAt)
+        let key = LiteAllowanceCaptureChange(record: first, busy: false)
+        XCTAssertEqual(key, LiteAllowanceCaptureChange(record: second, busy: true))
+        XCTAssertEqual(key, LiteAllowanceCaptureChange(record: second, busy: false))
+        var offline = second
+        offline.lastRequestWasOffline = true
+        XCTAssertNotEqual(key, LiteAllowanceCaptureChange(record: offline, busy: false))
+        var denied = second
+        denied.unverifiedStatusReply = true
+        XCTAssertNotEqual(key, LiteAllowanceCaptureChange(record: denied, busy: false))
+        var other = second
+        other.accountSHA256 = String(repeating: "b", count: 64)
+        XCTAssertNotEqual(key, LiteAllowanceCaptureChange(record: other, busy: false))
+        await wire.useSavedStatusAgain()
+        let settled = try await poll(18)
+        XCTAssertEqual(settled.note, "confirmed")
+        XCTAssertNotEqual(key, LiteAllowanceCaptureChange(record: settled, busy: false))
+        let calls = await wire.counts()
+        XCTAssertEqual(calls["service/run"], 1)
+        XCTAssertEqual(calls["service/status"], 3)
+    }
+}
