@@ -975,13 +975,87 @@ private actor SessionWire: LiteAuthenticatedTransport {
         XCTAssertEqual(kit.buys + kit.restores + kit.finishes, 0)
     }
 
+    func testOtherInstallationDoesNotInheritPendingOwnerNotice() async throws {
+        let wire = try SessionWire(owner: String(repeating: "b", count: 32))
+        let journal = SessionJournal(), apple = SessionApple()
+        let original = try runtime(wire, journal, apple: apple)
+        await original.checkExistingRegistration()
+        await wire.awaitOwnerReview(true)
+        _ = await original.signInFromSettings()
+        let requests = await wire.counts(), saved = await journal.snapshot()
+        XCTAssertEqual(requests["account/confirm"], 1)
+        let different = try SessionWire(owner: String(repeating: "c", count: 32))
+        let other = try runtime(different, journal, apple: apple)
+        await other.checkExistingRegistration()
+        XCTAssertEqual(other.message, "已讀取這部裝置的登記。")
+        let current = try await other.identity.ownerReviewReference()
+        XCTAssertNil(current.operation)
+        let after = await wire.counts(), same = await journal.snapshot()
+        let otherCalls = await different.counts()
+        XCTAssertEqual(otherCalls, ["registration": 0])
+        XCTAssertEqual(after, requests)
+        XCTAssertEqual(saved, same)
+        XCTAssertEqual(apple.calls, 1)
+    }
+
+    func testReopenedSettingsRetainOwnerRequestLocallyUntilExplicitSignIn() async throws {
+        let wire = try SessionWire(owner: String(repeating: "b", count: 32))
+        let apple = SessionApple(), kit = SessionStoreKit(), journal = SessionJournal()
+        let first = try runtime(wire, journal, apple: apple, storeKit: kit)
+        await first.checkExistingRegistration()
+        await wire.awaitOwnerReview(true)
+        let answer = await first.signInFromSettings()
+        let requests = await wire.counts(), saved = await journal.snapshot()
+        XCTAssertEqual(requests, ["registration": 0, "account/challenge": 1, "account/confirm": 1])
+        let reopened = try runtime(wire, journal, apple: apple, storeKit: kit)
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 430, height: 932))
+        window.rootViewController = UIHostingController(rootView: NavigationStack {
+            LiteNativeSessionView(session: reopened)
+        })
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true; window.rootViewController = nil }
+        for _ in 0..<150 where reopened.registration == .checking || reopened.registering {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertEqual(reopened.registration, .confirmed)
+        if LiteNativeBuild.showsOwnerReview {
+            XCTAssertTrue(answer?.contains("匯出本人核對資料") == true)
+            XCTAssertTrue(reopened.message.contains("服務帳號與刪除"))
+            XCTAssertTrue(reopened.message.contains("匯出本人核對資料"))
+            let english = reopened.presentationSignInStatus(reopened.message, locale: Locale(identifier: "en"))
+            XCTAssertTrue(english.contains("Service account and deletion"))
+            let original = try await first.identity.ownerReviewReference()
+            let current = try await reopened.identity.ownerReviewReference()
+            XCTAssertNotNil(original.operation)
+            XCTAssertEqual(current.operation, original.operation)
+        } else {
+            XCTAssertEqual(reopened.message, "已讀取這部裝置的登記。")
+            XCTAssertFalse(answer?.contains("匯出本人核對資料") == true)
+        }
+        let unchanged = await journal.snapshot(), quiet = await wire.counts()
+        XCTAssertEqual(unchanged, saved)
+        XCTAssertEqual(quiet, requests)
+        XCTAssertEqual(apple.calls, 1)
+        XCTAssertEqual(kit.buys + kit.restores + kit.unfinishedReads + kit.finishes, 0)
+        XCTAssertNil(reopened.purchaseObservationAccount)
+        await wire.awaitOwnerReview(false)
+        let request = await reopened.identity.pendingReviewForSignIn()
+        let reply = await reopened.signInFromSettings(replacing: request)
+        XCTAssertEqual(reply, "已登入個人服務。")
+        await reopened.checkExistingRegistration()
+        XCTAssertEqual(reopened.message, "已讀取這部裝置的登記。")
+        XCTAssertEqual(apple.calls, 2)
+        let final = await wire.counts()
+        XCTAssertEqual(final, ["registration": 0, "account/challenge": 2, "account/confirm": 2])
+    }
+
     func testRegisteredSettingsShowsOwnerWaitAndNeverReplaysApprovalToCheckQuota() async throws {
         let wire = try SessionWire(), apple = SessionApple(), kit = SessionStoreKit()
         let session = try runtime(wire, SessionJournal(), apple: apple, storeKit: kit)
         await session.checkExistingRegistration()
         await wire.awaitOwnerReview(true)
         let wait = await session.signInFromSettings()
-        XCTAssertEqual(wait, "本人帳號核對已送出，服務尚未開通。收到核對完成通知後再按登入；原紀錄保留，本次不會購買或使用辨識額度。")
+        XCTAssertEqual(wait, LiteNativeBuild.showsOwnerReview ? "本人申請已送出，服務尚未開通。請到「服務帳號與刪除」點「匯出本人核對資料」。收到核對完成通知後再登入。" : "本人帳號核對已送出，服務尚未開通。收到核對完成通知後再按登入；原紀錄保留，本次不會購買或使用辨識額度。")
         do { _ = try await session.personalBalance(); XCTFail("Owner review is pending") } catch {}
         let pending = await wire.counts()
         XCTAssertEqual(pending, ["registration": 0, "account/challenge": 1, "account/confirm": 1])

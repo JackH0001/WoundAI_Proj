@@ -426,8 +426,15 @@ struct LiteSandboxSignedTransport: LiteAuthenticatedTransport {
                 return
             }
             guard try await identity.service.installation() == owner else { throw LiteAccountFailure.conflict }
+            // Only report an exportable request from this installation. This is
+            // a local read, not a retry of the Apple sign-in or a live approval.
+            let request = LiteNativeBuild.showsOwnerReview ? try? await identity.ownerReviewReference() : nil
             registration = .confirmed
-            message = "已讀取這部裝置的登記。"
+            if request?.installation == owner, request?.operation != nil {
+                message = LiteAccountIdentityStore.savedOwnerRequest
+            } else {
+                message = "已讀取這部裝置的登記。"
+            }
         } catch {
             registration = .unreadable
             message = "暫時無法讀取原裝置登記。請解鎖後重新核對。"

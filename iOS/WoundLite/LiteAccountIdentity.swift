@@ -360,6 +360,7 @@ struct LiteOwnerReviewReference: Encodable, Equatable {
 @MainActor final class LiteAccountIdentityStore:ObservableObject,LiteDeletionIdentity {
     static let appVerificationHint = "服務無法驗證這部裝置上的 App。請檢查是否有可用更新，再試一次。"
     static let pendingSignInVerificationHint = "Apple 已回覆登入，服務仍無法驗證這部裝置上的 App。請檢查更新，再核對未完成登入。"
+    static let savedOwnerRequest = "手機已保存本人申請。若還沒匯出，請到「服務帳號與刪除」點「匯出本人核對資料」。收到核對完成通知後再登入。"
     @Published private(set) var message="服務帳號登入與研究同意分開處理。"
     private(set) var budgetNotice: LiteSignInBudgetNotice?
     private var challengeWait: (owner: String, until: Int)?
@@ -652,7 +653,7 @@ struct LiteOwnerReviewReference: Encodable, Equatable {
             var next=record;next.phase="owner_review";next.credential=nil;next.session=nil;next.confirmationWait=nil
             _=try await save(owner,old,next)
             guard generation==started else{throw LiteAccountFailure.conflict}
-            message="本人帳號核對已送出，服務尚未開通。收到核對完成通知後再按登入；原紀錄保留，本次不會購買或使用辨識額度。"
+            message = LiteNativeBuild.showsOwnerReview ? "本人申請已送出，服務尚未開通。請到「服務帳號與刪除」點「匯出本人核對資料」。收到核對完成通知後再登入。" : "本人帳號核對已送出，服務尚未開通。收到核對完成通知後再按登入；原紀錄保留，本次不會購買或使用辨識額度。"
             return
         }
         catch LiteAccountFailure.grantRecoveryRequired {
