@@ -1,4 +1,5 @@
 import XCTest
+import SwiftUI
 import StoreKit
 @testable import WoundLite
 
@@ -745,6 +746,102 @@ private actor PurchaseJournal:LiteServiceJournal {
     func testExpiredContextNeverStartsPurchase()async {
         let(s,p,_,m)=setup();s.expired=true;await m.purchaseDisplayedTestOffer();XCTAssertEqual(p.purchases,0)
     }
+    func testTaskCancelledBeforePaymentNeverStartsCheckout() async {
+        let (service, provider, _, store) = setup()
+        provider.beforePurchase = { withUnsafeCurrentTask { $0?.cancel() } }
+        let work = Task { @MainActor in await store.purchaseDisplayedTestOffer() }
+        await work.value
+        XCTAssertTrue(work.isCancelled)
+        XCTAssertEqual(provider.purchases, 0)
+        XCTAssertEqual(service.calls, 0)
+        XCTAssertEqual(provider.finishes, 0)
+        XCTAssertFalse(store.busy)
+    }
+
+    @MainActor private final class CheckoutPage: ObservableObject {
+        @Published var visible = true
+        @Published var phase = ScenePhase.active
+        @Published var tap: UUID?
+        var mounted = false
+    }
+
+    private struct OfferScreen: View {
+        @ObservedObject var page: CheckoutPage
+        var body: some View {
+            if page.visible {
+                Text("Plus")
+                    .modifier(LiteCheckoutLifetime(pending: $page.tap))
+                    .environment(\.scenePhase, page.phase)
+                    .onAppear { page.mounted = true }
+            }
+        }
+    }
+
+    @MainActor private func checkCheckoutExit(_ phase: ScenePhase?) async throws {
+        let page = CheckoutPage()
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+        window.rootViewController = UIHostingController(rootView: OfferScreen(page: page))
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true; window.rootViewController = nil }
+        for _ in 0..<100 where !page.mounted { try await Task.sleep(for: .milliseconds(20)) }
+        XCTAssertTrue(page.mounted)
+        let (service, provider, _, store) = setup()
+        await store.loadOffer()
+        let tap = UUID()
+        page.tap = tap
+        provider.beforePurchase = {
+            if let phase { page.phase = phase } else { page.visible = false }
+            for _ in 0..<100 where page.tap != nil { try await Task.sleep(for: .milliseconds(20)) }
+            XCTAssertNil(page.tap)
+            // Returning to the same offer must never re-authorize the old request.
+            page.phase = .active
+            page.visible = true
+        }
+        await store.purchase(accepting: nativeTestOffer) { page.tap == tap }
+        XCTAssertEqual(service.contexts, 1)
+        XCTAssertEqual(provider.purchases, 0)
+        XCTAssertEqual(service.calls, 0)
+        XCTAssertEqual(provider.finishes, 0)
+        XCTAssertFalse(store.busy)
+        XCTAssertFalse(store.message.contains("核對未完成購買"))
+        provider.beforePurchase = nil
+        let freshTap = UUID()
+        page.tap = freshTap
+        await store.purchase(accepting: nativeTestOffer) { page.tap == freshTap }
+        XCTAssertEqual(provider.purchases, 1)
+        XCTAssertEqual(service.calls, 1)
+        XCTAssertEqual(provider.finishes, 1)
+    }
+
+    func testLeavingOfferInvalidatesPendingTap() async throws { try await checkCheckoutExit(nil) }
+    func testInactiveSceneInvalidatesPendingTap() async throws { try await checkCheckoutExit(.inactive) }
+    func testBackgroundSceneInvalidatesPendingTap() async throws { try await checkCheckoutExit(.background) }
+
+    func testLeavingOfferDuringApplePaymentStillFinishesTransaction() async {
+        let (service, provider, _, store) = setup()
+        await store.loadOffer()
+        var visible = true
+        provider.afterPayment = { visible = false }
+        await store.purchase(accepting: nativeTestOffer) { visible }
+        XCTAssertFalse(visible)
+        XCTAssertEqual(provider.purchases, 1)
+        XCTAssertEqual(service.calls, 1)
+        XCTAssertEqual(provider.finishes, 1)
+    }
+
+    func testLeavingOfferDuringExistingPurchaseLookupStillReconcilesWithoutNewPayment() async {
+        let (service, provider, _, store) = setup()
+        await store.loadOffer()
+        var visible = true
+        provider.pending = [event()]
+        provider.beforeKnown = { visible = false }
+        await store.purchase(accepting: nativeTestOffer) { visible }
+        XCTAssertFalse(visible)
+        XCTAssertEqual(provider.purchases, 0)
+        XCTAssertEqual(service.calls, 1)
+        XCTAssertEqual(provider.finishes, 1)
+    }
+
     func testStorefrontDelayAtExpiryRequiresAnotherTapAndNewContext() async {
         let service = PurchaseService(), provider = PurchaseProvider(), journal = PurchaseJournal()
         var time = purchaseNow

@@ -677,8 +677,11 @@ extension LitePurchaseProvider {
         offer = try? await provider.monthlyOffer()
     }
 
-    func purchase(accepting displayed: LiteMonthlyOffer, for account: LiteNativeSession.PurchaseAccount? = nil) async {
-        guard !busy, !loadingOffer else { return }
+    private struct CheckoutDismissed: Error {}
+
+    func purchase(accepting displayed: LiteMonthlyOffer, for account: LiteNativeSession.PurchaseAccount? = nil,
+                  canPresentPayment: () -> Bool = { true }) async {
+        guard !busy, !loadingOffer, !Task.isCancelled, canPresentPayment() else { return }
         guard supportsNewSubscriptions else {
             offer = nil
             show(Self.restoreOnlyMessage, for: account)
@@ -690,9 +693,11 @@ extension LitePurchaseProvider {
         activity = .purchasing
         defer { activity = nil }
         if await waiting(for: account) { return }
+        guard !Task.isCancelled, canPresentPayment() else { return }
         do {
             try checkAccount(generation)
             let current = try await provider.monthlyOffer()
+            guard !Task.isCancelled, canPresentPayment() else { return }
             try checkAccount(generation)
             offer = current
             guard current == displayed else {
@@ -714,6 +719,8 @@ extension LitePurchaseProvider {
             show("無法核對 Apple 的既有訂閱，尚未發起新的購買。請稍後再試。", for: account)
             return
         }
+        // A prior transaction still needs reconciliation even after leaving the offer.
+        guard !known.isEmpty || (!Task.isCancelled && canPresentPayment()) else { return }
         let c: LitePurchaseContext
         do { c = try await context(for: account, generation: generation) }
         catch LitePurchaseFailure.accountChanged { failed(LitePurchaseFailure.accountChanged); return }
@@ -747,9 +754,12 @@ extension LitePurchaseProvider {
             await reconcileKnown(known, using: c, generation: generation, snapshotRevision: snapshotRevision)
             return
         }
+        guard !Task.isCancelled, canPresentPayment() else { return }
         let purchaser = LiteNativeSession.PurchaseAccount(generation: generation, token: c.app_account_token)
         do {
             let outcome = try await provider.purchase(offer: displayed, token: UUID(uuidString:c.app_account_token)!) {
+                // Storefront lookup suspends. Check this tap again just before StoreKit.
+                guard !Task.isCancelled, canPresentPayment() else { throw CheckoutDismissed() }
                 guard self.supportsNewSubscriptions else { throw LitePurchaseFailure.captureUnavailable }
                 try self.checkAccount(generation)
                 guard c.isCurrent(at: self.now()) else { throw LitePurchaseFailure.contextExpired }
@@ -762,6 +772,8 @@ extension LitePurchaseProvider {
             case .cancelled:
                 feedback = .account(purchaser, "已取消購買；原紀錄、額度與研究同意不變。")
             }
+        } catch is CheckoutDismissed {
+            return
         } catch LitePurchaseFailure.captureUnavailable {
             offer = nil
             show(Self.restoreOnlyMessage, for: purchaser)
