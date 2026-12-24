@@ -6727,3 +6727,65 @@ extension LiteNativeSessionTests {
         XCTAssertEqual(store.records.first?.polysJson, row.polysJson)
     }
 }
+
+extension LiteNativeSessionTests {
+    func testCaptureExplainsSavedOwnerRequestWithoutRepeatingLoginOrSendingTheDraft() async throws {
+        let path = captureFiles()
+        defer { try? FileManager.default.removeItem(at: path) }
+        let files = LiteCaptureDraftStore(directory: path), journal = SessionJournal()
+        let wire = try SessionWire(owner: String(repeating: "b", count: 32)), apple = SessionApple(), kit = SessionStoreKit()
+        let draft = try await captureFixture(wire, in: files)
+        let store = LiteStore(fileURL: path.appendingPathComponent("index.json"))
+        let first = try runtime(wire, journal, apple: apple, storeKit: kit, captures: files)
+        let vm = LiteMeasureVM(native: first)
+        await vm.restoreDraft(draft.id, in: store)
+        await vm.recognizeNative(fromButton: true)
+        XCTAssertTrue(vm.showRecognitionAccount)
+        await wire.awaitOwnerReview(true)
+        _ = await first.signInFromSettings(returnToCapture: { XCTFail("No approval yet") })
+        let original = try await first.identity.ownerReviewReference()
+        XCTAssertNotNil(original.operation)
+        let initial = await wire.counts()
+        vm.showRecognitionAccount = false
+        await vm.recognitionAccountDismissed()
+        let expected = LiteNativeBuild.showsOwnerReview
+            ? "手機已保存本人申請。請到設定的「服務登入、訂閱與刪帳」查看下一步。收到核對完成通知後再登入。"
+            : "個人服務暫時無法使用。可稍後再試，或在手機圈選。"
+        XCTAssertEqual(vm.note, expected)
+        let reopened = try runtime(wire, journal, apple: apple, storeKit: kit, captures: files)
+        let second = LiteMeasureVM(native: reopened)
+        await second.restoreDraft(draft.id, in: store)
+        await second.recognizeNative(fromButton: true)
+        XCTAssertEqual(second.note, expected)
+        XCTAssertFalse(second.showRecognitionAccount)
+        XCTAssertEqual(second.draft, draft)
+        XCTAssertNil(second.serviceResult)
+        let after = await wire.counts()
+        XCTAssertEqual(after, initial)
+        let kept = try await reopened.identity.ownerReviewReference()
+        XCTAssertEqual(kept.operation, original.operation)
+        XCTAssertEqual(apple.calls, 1)
+        XCTAssertEqual(kit.buys + kit.restores + kit.finishes, 0)
+        await wire.awaitOwnerReview(false)
+        let confirmation = await reopened.identity.pendingReviewForSignIn()
+        _ = await reopened.signInFromSettings(replacing: confirmation)
+        await second.resumePendingRecognition()
+        let confirmed = await wire.counts()
+        XCTAssertEqual(confirmed["account/confirm"], 2)
+        XCTAssertNil(confirmed["service/prepare"])
+        XCTAssertNil(confirmed["service/run"])
+        XCTAssertEqual(second.draft, draft)
+        await second.recognizeNative(fromButton: true)
+        let sent = await wire.counts()
+        XCTAssertEqual(sent["service/prepare"], 1)
+        XCTAssertEqual(sent["service/run"], 1)
+        XCTAssertEqual(second.serviceResult?.note, "confirmed")
+    }
+
+    func testCaptureOwnerRequestCopyMatchesTheSettingsDestinationInBothLanguages() {
+        let note = "手機已保存本人申請。請到設定的「服務登入、訂閱與刪帳」查看下一步。收到核對完成通知後再登入。"
+        XCTAssertEqual(LiteCaptureCopy(locale: Locale(identifier: "zh-Hant")).message(note), note)
+        XCTAssertEqual(LiteCaptureCopy(locale: Locale(identifier: "en")).message(note),
+            "Your request is saved on this phone. Open Settings → Sign-in, subscriptions and account deletion for next steps. Sign in again after you receive confirmation.")
+    }
+}

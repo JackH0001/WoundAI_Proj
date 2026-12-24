@@ -427,9 +427,10 @@ final class LiteMeasureVM: ObservableObject {
 
     private static let applySavedHint = "原拍攝已讀回；辨識圈選尚未完整保存，可再次套用已保存的結果，不需重新辨識。"
     private static let serviceUnavailableHint = "個人服務暫時無法使用。可稍後再試，或在手機圈選。"
+    private static let savedRequestHint = "手機已保存本人申請。請到設定的「服務登入、訂閱與刪帳」查看下一步。收到核對完成通知後再登入。"
     private enum CaptureAccess {
         case account(LiteAccountIdentityStore.RecognitionAccess)
-        case pendingRegistration, unreadableRegistration
+        case pendingRegistration, unreadableRegistration, savedOwnerRequest
     }
 
     private func recognitionAccess(_ session: LiteNativeSession) async -> CaptureAccess {
@@ -437,7 +438,16 @@ final class LiteMeasureVM: ObservableObject {
         await session.checkExistingRegistration()
         switch session.registration {
         case .required: return .account(.signedOut)
-        case .confirmed: return .account(await session.identity.readRecognitionAccess())
+        case .confirmed:
+            let access = await session.identity.readRecognitionAccess()
+            // Only an exportable request on this installation warrants the owner instructions.
+            // Never treat a pending request as permission to submit or to start another sign-in.
+            if case .unavailable = access, LiteNativeBuild.showsOwnerReview,
+               let request = try? await session.identity.ownerReviewReference(),
+               request.installation != nil, request.operation != nil {
+                return .savedOwnerRequest
+            }
+            return .account(access)
         case .checking: return .account(.checking)
         case .pending: return .pendingRegistration
         case .unreadable: return .unreadableRegistration
@@ -517,6 +527,7 @@ final class LiteMeasureVM: ObservableObject {
                 return
             case .unreadableRegistration: note = Self.unreadableRegistrationPrompt; return
             case .account(.checking): note = "正在確認個人服務帳號，請稍候再點一次辨識。"; return
+            case .savedOwnerRequest: note = Self.savedRequestHint; return
             case .account(.unavailable): note = Self.serviceUnavailableHint; return
             case .account(.available): recognitionAwaitingTap = nil
             }
@@ -616,6 +627,7 @@ final class LiteMeasureVM: ObservableObject {
         case .account(.signedOut): note = "照片已保存在手機。可自行圈選，或登入後使用雲端辨識。"
         case .pendingRegistration: note = "裝置登記仍待續接。照片已存在手機，可先圈選，或點辨識返回個人服務。"
         case .unreadableRegistration: note = Self.unreadableRegistrationPrompt
+        case .savedOwnerRequest: note = Self.savedRequestHint
         case .account(.unavailable): note = Self.serviceUnavailableHint
         case .account(.checking): note = "正在確認個人服務帳號，請稍候再點一次辨識。"
         }
