@@ -942,6 +942,7 @@ struct LiteOwnerReceiptCheck: View {
     let record: LiteServiceRecord
     let service: LiteServiceClient
     @ObservedObject var identity: LiteAccountIdentityStore
+    var compareSaved: (@MainActor () async throws -> Void)? = nil
     @Environment(\.locale) private var locale
     @State private var request: Task<Void,Never>?
     @State private var response: String?
@@ -965,7 +966,11 @@ struct LiteOwnerReceiptCheck: View {
                             case .checking, .unavailable: throw LiteReceiptCheckFailure.unavailable
                             }
                             guard start == identity.generation, !Task.isCancelled else { return }
-                            try await service.compareStoredReceipt(record)
+                            if let compareSaved {
+                                try await compareSaved()
+                            } else {
+                                try await service.compareStoredReceipt(record)
+                            }
                             message = "雲端收據與手機保存的原始辨識結果相符。手繪圈選不變。"
                         } catch LiteReceiptCheckFailure.expired {
                             message = "雲端結果已過期。手機上的圈選仍保留。"

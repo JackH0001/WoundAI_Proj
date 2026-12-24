@@ -833,7 +833,9 @@ final class LiteMeasureVM: ObservableObject {
             quality: outlineOnly ? LiteRecord.outlineOnlyQuality : (warnings.isEmpty ? "ok" : "注意"),
             imageName: name, source: source,
             polysJson: polysJSON, depthName: depthName)
-        record.savedRecognitionOperation = hasManualContour ? recognitionForSave?.operation : nil
+        // Keep the exact completed operation for the owner's read-only receipt check.
+        let ownerReceipt = LiteNativeBuild.showsOwnerReview && source == "cloud" && recognitionForSave?.note == "confirmed"
+        record.savedRecognitionOperation = hasManualContour || ownerReceipt ? recognitionForSave?.operation : nil
         record.savedRecognitionAccount = recognitionOwnerForSave
         record.cloudSync = cloudBinding.map { LiteCloudSyncState(binding: $0) }
         record.measurementContext = measured.map { LiteMeasurementContext(depth: depth, result: $0, warnings: warnings) }

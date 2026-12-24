@@ -12,14 +12,43 @@ extension ImageLoadQueue {
 /// journal is keyed by capture UUID, including on builds predating the operation pin.
 @MainActor
 enum LiteHistoryRecognition {
+    static func canInspect(_ record: LiteRecord) -> Bool {
+        if record.source == "manual" { return true }
+        return LiteNativeBuild.showsOwnerReview && record.source == "cloud"
+            && record.cloudSync == nil && record.savedRecognitionAccount != nil
+    }
+
+    /// Revalidate the saved photo and account on both sides of an explicit status check.
+    static func compare(_ displayed: LiteServiceRecord, for record: LiteRecord, store: LiteStore,
+                        identity: LiteAccountIdentityStore, service: LiteServiceClient) async throws {
+        let generation = identity.generation
+        func unchanged() async throws {
+            guard LiteNativeBuild.showsOwnerReview, !store.needsReload,
+                  try await read(record, store: store, identity: identity, service: service) == displayed,
+                  identity.generation == generation else { throw LiteServiceFailure.conflict }
+            try Task.checkCancellation()
+        }
+        try await unchanged()
+        try await service.compareStoredReceipt(displayed)
+        try await unchanged()
+    }
+
     static func read(_ record: LiteRecord, store: LiteStore, identity: LiteAccountIdentityStore,
                      service: LiteServiceClient, querying displayed: LiteServiceRecord? = nil) async throws -> LiteServiceRecord? {
         let start = identity.generation
         let pin = record.savedRecognitionOperation
-        guard record.source == "manual", let id = try? LiteNativeSession.captureID(recordID: record.id),
+        guard canInspect(record) else { return nil }
+        let cloud = record.source == "cloud"
+        guard !cloud || displayed == nil else { throw LiteServiceFailure.conflict }
+        guard let id = try? LiteNativeSession.captureID(recordID: record.id),
               let row = try await service.storedIfPresent(id) else {
             guard pin == nil, displayed == nil else { throw LiteServiceFailure.conflict }
             return nil
+        }
+        // An older cloud save can only match its original capture, never a later replacement job.
+        if cloud {
+            guard row.note == "confirmed", row.next == "none", row.reply?.state == "completed",
+                  row.reply?.receipt != nil, row.operation == (pin ?? id) else { return nil }
         }
         // Older manual saves did not store operation IDs. Never infer a match
         // from a photo alone or fall back to a fresh operation.
@@ -45,7 +74,7 @@ enum LiteHistoryRecognition {
                   value.imageSHA256 == row.imageSHA256, store.confirmCaptureIndex(),
                   !store.retiredCaptureIDs.contains(record.id),
                   let current = store.records.first(where: { $0.id == record.id }),
-                  current.source == record.source, current.imageName == record.imageName,
+                  canInspect(current), current.source == record.source, current.imageName == record.imageName,
                   current.woundAccount == record.woundAccount, current.savedRecognitionOperation == pin,
                   current.savedRecognitionAccount == record.savedRecognitionAccount
             else { throw LiteServiceFailure.conflict }
@@ -93,9 +122,17 @@ struct LiteHistoryRecognitionPanel: View {
                         .disabled(request != nil)
                         .accessibilityIdentifier("lite.record.queryRecognition")
                     } else if result.note == "confirmed", let answer = result.reply?.result {
-                        if answer.wound_polygons.isEmpty {
+                        if LiteNativeBuild.showsOwnerReview {
+                            LiteOwnerReceiptCheck(record: result, service: service, identity: identity,
+                                compareSaved: {
+                                    try await LiteHistoryRecognition.compare(result, for: record, store: store,
+                                        identity: identity, service: service)
+                                })
+                                .id(result.operation)
+                        }
+                        if record.source == "manual", answer.wound_polygons.isEmpty {
                             Text(copy.text("這次辨識沒有找到圈選，手繪紀錄不變。"))
-                        } else {
+                        } else if record.source == "manual" {
                             LiteSavedServicePreview(journal: result, answer: answer, images: store.images, name: record.imageName)
                                 .id(result.revision)
                         }

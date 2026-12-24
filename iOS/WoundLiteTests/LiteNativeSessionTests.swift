@@ -272,6 +272,7 @@ private actor SessionWire: LiteAuthenticatedTransport {
             if lostRun { lostRun = false; throw LiteServiceFailure.invalidResponse }
             result = golden["completed"] as! [String: Any]
         case "service/status":
+            XCTAssertEqual(Set(body.keys), ["anon_id", "operation"])
             let callback = beforeServiceStatus
             beforeServiceStatus = nil
             await callback?()
@@ -297,7 +298,7 @@ private actor SessionWire: LiteAuthenticatedTransport {
         default: XCTFail("Unexpected route " + path); throw LiteAccountFailure.invalid
         }
         return (try JSONSerialization.data(withJSONObject: result), HTTPURLResponse(url: request.url!, statusCode: code,
-            httpVersion: nil, headerFields: code == 422 ? ["Content-Type":"application/json"] : nil)!)
+            httpVersion: nil, headerFields: code == 422 || path == "service/status" ? ["Content-Type":"application/json"] : nil)!)
     }
     func image() -> Data { Data(base64Encoded: golden["jpeg"] as! String)! }
     func capture() -> String { golden["capture_id"] as! String }
@@ -6592,5 +6593,137 @@ extension LiteNativeSessionTests {
         let after = await wire.counts()
         XCTAssertEqual(after, before)
         XCTAssertEqual(after["service/run"], 1)
+    }
+}
+
+extension LiteNativeSessionTests {
+    private func savedCloudPair() async throws -> (SessionWire, SessionJournal, LiteStore, LiteRecord, LiteServiceRecord) {
+        let path = captureFiles(), wire = try SessionWire(), journal = SessionJournal()
+        let files = LiteCaptureDraftStore(directory: path)
+        let index = path.appendingPathComponent("index.json")
+        let service = try runtime(wire, journal, captures: files)
+        let store = LiteStore(fileURL: index)
+        let draft = try await captureFixture(wire, in: files)
+        await service.identity.signIn()
+        let original = try await service.recognizeSaved(recordID: draft.id, jpeg: draft.jpeg)
+        XCTAssertEqual(original.note, "confirmed")
+        let vm = LiteMeasureVM(native: service, captureParticipation: { nil })
+        await vm.restoreDraft(draft.id, in: store)
+        XCTAssertEqual(vm.source, "cloud")
+        let ready = try XCTUnwrap(vm.draft)
+        let saved = try XCTUnwrap(vm.saveCapture(in: store, selectedWoundID: "",
+            location: .init(side: "right", site: "heel")))
+        XCTAssertEqual(vm.finishSavedCapture(in: store), saved.id)
+        await vm.markDraftSaved(ready, in: store)
+        let image = saved.imageName, sidecar = try XCTUnwrap(saved.depthName)
+        addTeardownBlock {
+            await MainActor.run {
+                store.images.delete(image); store.images.delete(sidecar)
+                try? FileManager.default.removeItem(at: path)
+            }
+        }
+        let reopened = LiteStore(fileURL: index)
+        let row = try XCTUnwrap(reopened.records.first)
+        XCTAssertEqual(row.source, "cloud")
+        XCTAssertEqual(row.savedRecognitionAccount, sessionHash)
+        XCTAssertNil(row.researchCapture)
+        XCTAssertEqual(reopened.images.rawBytes(image), draft.jpeg)
+        XCTAssertEqual(reopened.images.rawBytes(sidecar), draft.encodedDepth)
+        return (wire, journal, reopened, row, original)
+    }
+
+    func testHistorySavedCloudReceiptOnlyOnOwnerBuildAndOnlyOnTap() async throws {
+        let (wire, journal, store, row, original) = try await savedCloudPair()
+        let identity = try runtime(wire, journal, time: sessionTime + 10)
+        let before = await wire.counts()
+        let local = try await LiteHistoryRecognition.read(row, store: store, identity: identity.identity, service: identity.service)
+        let opened = await wire.counts()
+        XCTAssertEqual(before, opened)
+        if LiteNativeBuild.showsOwnerReview {
+            XCTAssertEqual(row.savedRecognitionOperation, original.operation)
+            let loaded = try XCTUnwrap(local)
+            XCTAssertEqual(loaded, original)
+            try await LiteHistoryRecognition.compare(loaded, for: row, store: store, identity: identity.identity, service: identity.service)
+        } else {
+            XCTAssertNil(local)
+        }
+        let final = await wire.counts()
+        XCTAssertEqual(final["service/status", default: 0], LiteNativeBuild.showsOwnerReview ? 1 : 0)
+        XCTAssertEqual(final["service/prepare"], 1)
+        XCTAssertEqual(final["service/run"], 1)
+        XCTAssertTrue(store.reload())
+        XCTAssertEqual(store.records.first?.polysJson, row.polysJson)
+        XCTAssertEqual(store.records.first?.surfaceCm2, row.surfaceCm2)
+    }
+}
+
+extension LiteNativeSessionTests {
+    func testHistorySavedCloudReceiptLegacyPhotoIsMatchedByIdentityAndOperation() async throws {
+        let (wire, journal, store, row, original) = try await savedCloudPair()
+        let s = try runtime(wire, journal, time: sessionTime + 10)
+        XCTAssertEqual(LiteHistoryRecognition.canInspect(row), LiteNativeBuild.showsOwnerReview)
+        var legacy = row
+        legacy.savedRecognitionOperation = nil
+        XCTAssertTrue(store.update(legacy))
+        let loaded = try await LiteHistoryRecognition.read(legacy, store: store, identity: s.identity, service: s.service)
+        XCTAssertEqual(loaded, LiteNativeBuild.showsOwnerReview ? original : nil)
+        legacy.savedRecognitionAccount = nil
+        XCTAssertFalse(LiteHistoryRecognition.canInspect(legacy))
+        var other = row
+        other.savedRecognitionOperation = String(repeating: "f", count: 32)
+        XCTAssertTrue(store.update(other))
+        let missing = try await LiteHistoryRecognition.read(other, store: store, identity: s.identity, service: s.service)
+        XCTAssertNil(missing)
+        do {
+            try await LiteHistoryRecognition.compare(original, for: row, store: store, identity: s.identity, service: s.service)
+            XCTFail("Stale saved operation")
+        } catch LiteServiceFailure.conflict { }
+        let counts = await wire.counts()
+        XCTAssertNil(counts["service/status"])
+        XCTAssertEqual(counts["service/run"], 1)
+    }
+
+    func testHistorySavedCloudReceiptRefusesOtherAccountAndMissingMedia() async throws {
+        let (wire, journal, store, row, original) = try await savedCloudPair()
+        let s = try runtime(wire, journal, time: sessionTime + 10)
+        await s.identity.signOut()
+        await wire.setLoginAccount(String(repeating: "b", count: 64))
+        let other = try runtime(wire, journal, time: sessionTime + 12)
+        await other.identity.signIn()
+        do {
+            try await LiteHistoryRecognition.compare(original, for: row, store: store, identity: other.identity, service: other.service)
+            XCTFail("Changed account")
+        } catch is LiteRecognitionAccountMismatch { XCTAssertTrue(LiteNativeBuild.showsOwnerReview) }
+          catch LiteServiceFailure.conflict { XCTAssertFalse(LiteNativeBuild.showsOwnerReview) }
+        await other.identity.signOut()
+        await wire.setLoginAccount(sessionHash)
+        let back = try runtime(wire, journal, time: sessionTime + 14)
+        await back.identity.signIn()
+        store.images.delete(row.imageName)
+        do {
+            try await LiteHistoryRecognition.compare(original, for: row, store: store, identity: back.identity, service: back.service)
+            XCTFail("Missing original")
+        } catch LiteServiceFailure.conflict { }
+        let counts = await wire.counts()
+        XCTAssertNil(counts["service/status"])
+        XCTAssertEqual(counts["service/run"], 1)
+    }
+
+    func testHistorySavedCloudReceiptIgnoresLateAnswerAfterRecordChanges() async throws {
+        let (wire, journal, store, row, original) = try await savedCloudPair()
+        let s = try runtime(wire, journal, time: sessionTime + 10)
+        await wire.onServiceStatus {
+            var changed = row
+            changed.savedRecognitionOperation = String(repeating: "d", count: 32)
+            XCTAssertTrue(store.update(changed))
+        }
+        do {
+            try await LiteHistoryRecognition.compare(original, for: row, store: store, identity: s.identity, service: s.service)
+            XCTFail("Changed while checking")
+        } catch LiteServiceFailure.conflict { }
+        let counts = await wire.counts()
+        XCTAssertEqual(counts["service/status", default: 0], LiteNativeBuild.showsOwnerReview ? 1 : 0)
+        XCTAssertEqual(counts["service/run"], 1)
+        XCTAssertEqual(store.records.first?.polysJson, row.polysJson)
     }
 }

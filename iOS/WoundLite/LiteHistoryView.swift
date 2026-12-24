@@ -313,10 +313,11 @@ struct LiteRecordDetailView: View {
                                         imageH: img.cgImage?.height ?? 1)
                         }
                         detailCard(r)
-                        if r.source == "manual", let nativeSession, !store.needsReload {
+                        if LiteHistoryRecognition.canInspect(r), let nativeSession, !store.needsReload {
                             LiteHistoryRecognitionPanel(record: r, store: store, identity: nativeSession.identity,
                                                         service: nativeSession.service)
-                                .id([r.id, r.imageName, r.woundAccount ?? "", r.savedRecognitionOperation ?? ""])
+                                .id([r.id, r.source, r.imageName, r.woundAccount ?? "",
+                                     r.savedRecognitionOperation ?? "", r.savedRecognitionAccount ?? ""])
                                 .disabled(busy || pdfBusy)
                         }
                         if !r.isOutlineOnly, LiteNativeBuild.showsSavedRecordTest, let nativeSession {
