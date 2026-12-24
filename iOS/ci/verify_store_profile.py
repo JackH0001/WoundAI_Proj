@@ -1,4 +1,5 @@
 """Check the generated store profile without building, signing or changing the main project."""
+import hashlib
 import json
 import sys
 from pathlib import Path
@@ -80,9 +81,91 @@ def verify(ios, output):
 
     resources = [resource_path(objects[build_file]["fileRef"]) for phase in app["buildPhases"]
                  if objects[phase]["isa"] == "PBXResourcesBuildPhase" for build_file in objects[phase]["files"]]
-    for expected in (ios / "LiteNativeStore/PersonalService.plist", ios / "LiteNativeSandbox/PrivacyInfo.xcprivacy"):
+    for expected in (ios / "LiteNativeStore/PersonalService.plist", ios / "LiteNativeSandbox/PrivacyInfo.xcprivacy",
+                     ios.parent / "site/privacy/woundlite.html"):
         matches = [path for path in resources if path.name == expected.name]
         require(matches == [expected] and expected.is_file(), f"{expected.name} must come from {expected}")
+
+    require(not any(path.name == "PrivacyApproval.sha256" for path in resources),
+            "Privacy approval must remain a build input only")
+    verify_privacy_phase(ios, output, phases)
+
+
+def verify_privacy_phase(ios, output, phases):
+    checks = [phase for phase in phases if phase["isa"] == "PBXShellScriptBuildPhase"
+              and "check_store_privacy.py" in " ".join(phase.get("inputPaths", []))]
+    require(len(checks) == 1, "Missing or duplicated archive privacy check")
+    check = checks[0]
+    require(check["inputPaths"] == ["$(SRCROOT)/ci/check_store_privacy.py",
+                                    "$(SRCROOT)/../site/privacy/woundlite.html",
+                                    "$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/woundlite.html",
+                                    "$(SRCROOT)/LiteNativeStore/PrivacyApproval.sha256"]
+            and str(check.get("alwaysOutOfDate")) == "1"
+            and phases.index(check) > max(i for i, ph in enumerate(phases) if ph["isa"] == "PBXResourcesBuildPhase"),
+            "Check the bundled notice after copying resources on every store archive")
+    source, bundled, approval = (output / name for name in ("source.html", "woundlite.html", "approval"))
+    script = ios / "ci/check_store_privacy.py"
+    tracked = ios / "LiteNativeStore/PrivacyApproval.sha256"
+    require(script.is_file() and tracked.is_file() and not tracked.is_symlink(),
+            "Missing checked-in privacy guard or approval file")
+
+    def run(action, allow, label, page=source, pin=approval):
+        result = subprocess.run(["/bin/sh", "-c", check["shellScript"]], capture_output=True, text=True,
+                                env={"ACTION": action, "PATH": "/usr/bin:/bin", "SCRIPT_INPUT_FILE_0": str(script),
+                                     "SCRIPT_INPUT_FILE_1": str(page), "SCRIPT_INPUT_FILE_2": str(bundled),
+                                     "SCRIPT_INPUT_FILE_3": str(pin)})
+        require((result.returncode == 0) == allow and
+                (allow or "WoundLite store archive blocked" in result.stderr),
+                f"Unexpected privacy check for {action}, {label}. {result.stderr.strip()}")
+
+    # CI checks the tracked inputs with a stand-in for the copied resource.
+    # Only the explicit PENDING state permits CI to proceed with a blocked archive.
+    page = ios.parent / "site/privacy/woundlite.html"
+    require(not page.is_symlink() and 0 < page.stat().st_size <= 1024 * 1024,
+            "Expected a nonempty publication source up to 1 MiB")
+    bundled.write_bytes(page.read_bytes())
+    pending = tracked.read_bytes() in (b"PENDING", b"PENDING\n")
+    run("install", not pending, "checked-in privacy notice", page, tracked)
+    print("Store privacy approval pending. Archive blocked." if pending else "Approved store notice verified.")
+
+    # Only temporary fixtures receive synthetic approvals.
+    fixture = (b'<meta name="woundailite-audience" content="app-store">'
+               b'<input type="radio" name="policy-language" id="read-zh" checked>'
+               b'<input type="radio" name="policy-language" id="read-en">'
+               b'<section lang="zh-Hant">one</section><section lang="en">two</section>')
+    source.write_bytes(fixture)
+    bundled.write_bytes(fixture)
+    run("archive", False, "missing approval")
+    approval.write_text("PENDING\n")
+    run("build", True, "simulator")
+    run("install", False, "pending approval")
+    approval.write_text("0" * 64)
+    run("archive", False, "stale approval")
+    approval.write_text(hashlib.sha256(fixture).hexdigest() + "\n")
+    run("install", True, "approved fixture")
+    run("archive", True, "approved fixture")
+    bundled.write_bytes(fixture + b"changed")
+    run("install", False, "mismatched bundle")
+    bundled.unlink()
+    run("archive", False, "missing bundle")
+    bundled.symlink_to(source)
+    run("install", False, "linked bundle")
+    bundled.unlink()
+    largest = fixture.ljust(1024 * 1024)
+    source.write_bytes(largest)
+    bundled.write_bytes(largest)
+    approval.write_text(hashlib.sha256(largest).hexdigest())
+    run("install", True, "1 MiB fixture")
+    for invalid in (largest + b" ", fixture.replace(b"one", b"<!--empty-->"),
+                    fixture.replace(b"two", b"<p>&nbsp;</p>"), fixture.replace(b"zh-Hant", b"zh-hant"),
+                    fixture.replace(b"</section>", b"", 1), fixture.replace(b"read-zh", b"other"),
+                    fixture.replace(b'read-en">', b'read-en" checked>'),
+                    fixture + b"TestFlight", fixture.replace(b"app-store", b"beta"),
+                    fixture.replace(b"zh-Hant", b"en"), fixture.replace(b'"en"', b'"fr"')):
+        source.write_bytes(invalid)
+        bundled.write_bytes(invalid)
+        approval.write_text(hashlib.sha256(invalid).hexdigest())
+        run("install", False, "invalid fixture even with matching approval")
 
 
 if __name__ == "__main__":
