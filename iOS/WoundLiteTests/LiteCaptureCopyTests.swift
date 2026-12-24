@@ -70,8 +70,10 @@ import SwiftUI
     func testPersonalAnalysisNoticeMatchesInstalledResearchScopeInBothLanguages() {
         let en = LiteCaptureCopy(locale: Locale(identifier: "en_US"), presentation: .sandbox)
         let zh = LiteCaptureCopy(locale: Locale(identifier: "zh_Hant_TW"), presentation: .sandbox)
-        #if WOUND_LITE_STORE_DISTRIBUTION
-        if Bundle.main.object(forInfoDictionaryKey: "LiteResearchCaptureEnabled") as? String != "YES" {
+        if LiteNativeBuild.includesService,
+           Bundle.main.object(forInfoDictionaryKey: "LiteResearchCaptureEnabled") as? String != "YES" {
+            XCTAssertTrue(en.personalAnalysisNotice.contains("paper targets or artificial models"))
+            XCTAssertTrue(zh.personalAnalysisNotice.contains("紙上標靶或人造模型"))
             XCTAssertTrue(en.personalAnalysisNotice.contains("only this photo is sent"))
             XCTAssertTrue(en.personalAnalysisNotice.contains("The depth map stays on your device."))
             XCTAssertTrue(en.personalAnalysisNotice.contains("does not send new photos or depth maps to the research service"))
@@ -80,7 +82,6 @@ import SwiftUI
             XCTAssertTrue(zh.personalAnalysisNotice.contains("不會將新拍的照片或深度圖送往研究服務"))
             return
         }
-        #endif
         XCTAssertEqual(en.personalAnalysisNotice, "Send only photos of paper targets or artificial models. Personal cloud analysis sends this photo and checks your allowance. You can also trace the outline on your device. Research upload requires separate consent.")
         XCTAssertEqual(zh.personalAnalysisNotice, "請只送出紙上標靶或人造模型的照片。個人雲端辨識會傳送這張照片並核對您的額度。您也可以在手機上自行圈選。研究上傳須另行同意。")
     }

@@ -145,7 +145,17 @@ private actor DeletionJournal:LiteServiceJournal {
         XCTAssertEqual(m.record?.receipt?.research_withdrawal, "requested")
     }
     func testLegacyReceiptKeepsOriginalIDThroughLostScopeUpgradeResponse() async throws {
-        let (s, i, j, m) = fixture()
+        let (s, i, j, _) = fixture()
+        // Reopen against the same isolated research origin, independent of the simulator's HTTP default.
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let research = "https://study.example.invalid"
+        func openStore() -> LiteAccountDeletionStore {
+            let pause = LiteAccountResearchPause(directory: dir)
+            return LiteAccountDeletionStore(service: s, identity: i, journal: j,
+                pauseResearch: { try pause.pause(research) }, now: { Date(timeIntervalSince1970: 1000) })
+        }
+        let m = openStore()
         let op = String(repeating:"a", count:32)
         var oldReceipt = s.reply(op)
         oldReceipt.research_withdrawal = nil
@@ -161,9 +171,11 @@ private actor DeletionJournal:LiteServiceJournal {
         await m.requestConfirmed()
         XCTAssertEqual(m.record?.receipt?.research_withdrawal, nil)
         s.fail = false
-        let reopened = LiteAccountDeletionStore(service:s, identity:i, journal:j, now:{Date(timeIntervalSince1970:1000)})
+        XCTAssertTrue(LiteAccountResearchPause(directory: dir).blocks(research))
+        let reopened = openStore()
         await reopened.retry()
         await reopened.retry()
+        XCTAssertTrue(LiteAccountResearchPause(directory: dir).blocks(research))
         XCTAssertEqual(s.requests, [op, op])
         XCTAssertEqual(s.statuses, [op, op])
         XCTAssertEqual(reopened.record?.receipt?.research_withdrawal, "requested")
