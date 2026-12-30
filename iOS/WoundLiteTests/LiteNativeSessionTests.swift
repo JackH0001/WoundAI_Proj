@@ -3394,6 +3394,139 @@ extension LiteNativeSessionTests {
         XCTAssertEqual(counts["service/status"], 1)
     }
 
+    // The journal can advance between rendering the button and tapping it.
+    private func exerciseStalePhotoQuery(_ scenario: String) async throws {
+        let path = captureFiles(); defer { try? FileManager.default.removeItem(at: path) }
+        let wire = try SessionWire(), journal = SessionJournal(), files = LiteCaptureDraftStore(directory: path)
+        let draft = try await captureFixture(wire, in: files)
+        let first = try runtime(wire, journal, captures: files)
+        await first.identity.signIn()
+        if scenario == "ready" { await wire.losePrepareBeforeReady() } else { await wire.loseRun() }
+        let started = try await first.recognizeSaved(recordID: draft.id, jpeg: draft.jpeg)
+        XCTAssertEqual(started.next, "status")
+        let session = try runtime(wire, journal, time: sessionTime + 6, captures: files)
+        let store = LiteStore(fileURL: path.appendingPathComponent("index.json"))
+        let original = LiteMeasureVM(native: session)
+        await original.restoreDraft(draft.id, in: store)
+        XCTAssertEqual(original.recognitionButtonTitle, "查詢這次辨識結果")
+        let outline = [[[5,5],[5,55],[55,55],[55,5]]]
+        if scenario == "manual" { await original.applyManual(outline, correctionIoU: 0.7) }
+        let prior = try await files.load(draft.id)
+        if scenario == "expired" {
+            await wire.replyToPhotoStatus(#"{"error":"lite_operation_expired","retry_action":"none","keep_local":true}"#, code: 410)
+        }
+        let final = try await session.service.resume(started.captureID, statusOnly: true,
+                                                     expectedOperation: started.operation) { _ in
+            throw LiteServiceFailure.invalidState
+        }
+        XCTAssertEqual(final.note, scenario == "manual" ? "confirmed" : scenario)
+        XCTAssertTrue(original.serviceResult?.needsStatusCheck == true)
+        let before = await wire.counts()
+        await original.recognizeNative(fromButton: true, queryOperation: started.operation)
+        let after = await wire.counts()
+        XCTAssertEqual(after, before)
+        XCTAssertEqual(after["service/prepare"], 1)
+        XCTAssertEqual(after["service/status"], 1)
+        XCTAssertEqual(after["service/run"] ?? 0, scenario == "ready" ? 0 : 1)
+        XCTAssertEqual(original.serviceResult, final)
+        XCTAssertEqual(original.draft?.jpeg, draft.jpeg)
+        XCTAssertEqual(original.draft?.encodedDepth, draft.encodedDepth)
+        XCTAssertFalse(original.busy)
+        if scenario == "manual" {
+            let persisted = try await files.load(draft.id)
+            XCTAssertEqual(original.polys, outline)
+            XCTAssertTrue(original.hasManualContour)
+            XCTAssertTrue(original.canOfferSavedOutline)
+            XCTAssertEqual(persisted, prior)
+            XCTAssertEqual(original.note, final.message)
+        } else if scenario == "confirmed" {
+            XCTAssertEqual(original.draft?.source, "cloud")
+            XCTAssertFalse(original.draft?.polygons.isEmpty ?? true)
+        } else {
+            XCTAssertEqual(original.note, final.message)
+            XCTAssertEqual(original.draft, draft)
+        }
+    }
+
+    func testStalePhotoQueryKeepsManualEditsUntilExplicitReplacement() async throws {
+        try await exerciseStalePhotoQuery("manual")
+    }
+    func testStalePhotoQueryShowsVerifiedExpiryWithoutUpload() async throws {
+        try await exerciseStalePhotoQuery("expired")
+    }
+    func testStalePhotoQueryShowsReadyForExplicitSend() async throws {
+        try await exerciseStalePhotoQuery("ready")
+    }
+    func testStalePhotoQueryAppliesStoredMaskWithoutUploading() async throws {
+        try await exerciseStalePhotoQuery("confirmed")
+    }
+
+    func testStalePhotoQueryDoesNotOfferMultipleOutlinesToDifferentAccount() async throws {
+        let path = captureFiles(); defer { try? FileManager.default.removeItem(at: path) }
+        let contours = [[[4,4],[4,26],[26,26],[26,4]], [[30,30],[30,54],[54,54],[54,30]]]
+        let wire = try SessionWire(contours: contours), journal = SessionJournal(), files = LiteCaptureDraftStore(directory: path)
+        let draft = try await captureFixture(wire, in: files)
+        let first = try runtime(wire, journal, captures: files)
+        await first.identity.signIn()
+        await wire.loseRun()
+        let held = try await first.recognizeSaved(recordID: draft.id, jpeg: draft.jpeg)
+        let session = try runtime(wire, journal, time: sessionTime + 6, captures: files)
+        let other = try runtime(wire, journal, time: sessionTime + 10, captures: files)
+        let store = LiteStore(fileURL: path.appendingPathComponent("index.json"))
+        let oldView = LiteMeasureVM(native: other)
+        await oldView.restoreDraft(draft.id, in: store)
+        XCTAssertEqual(oldView.recognitionButtonTitle, "查詢這次辨識結果")
+        let result = try await session.service.resume(held.captureID, statusOnly: true,
+                                                      expectedOperation: held.operation) { _ in
+            throw LiteServiceFailure.invalidState
+        }
+        XCTAssertEqual(result.expectedAccount, sessionHash)
+        XCTAssertEqual(result.note, "confirmed")
+        let ownView = LiteMeasureVM(native: session)
+        await ownView.restoreDraft(draft.id, in: store)
+        XCTAssertEqual(ownView.availableTargets?.polygons, contours)
+        let offered = try XCTUnwrap(ownView.availableTargets)
+        ownView.presentedTargets = offered
+        await session.identity.signOut()
+        XCTAssertNil(ownView.availableTargets)
+        XCTAssertNil(ownView.presentedTargets)
+        await ownView.confirmNativeTarget(0, from: offered)
+        XCTAssertEqual(ownView.draft, draft)
+        let otherHash = String(repeating: "b", count: 64)
+        await wire.setLoginAccount(otherHash)
+        await other.identity.signIn()
+        let account = try await other.identity.localServiceContext()
+        XCTAssertEqual(account.account, otherHash)
+        let before = await wire.counts()
+        await oldView.recognizeNative(fromButton: true, queryOperation: held.operation)
+        XCTAssertNil(oldView.availableTargets)
+        XCTAssertNil(oldView.presentedTargets)
+        XCTAssertEqual(oldView.note, LiteRecognitionAccountMismatch.message)
+        await oldView.replaceWithNativeResult()
+        XCTAssertNil(oldView.availableTargets)
+        XCTAssertNil(oldView.presentedTargets)
+        XCTAssertEqual(oldView.note, LiteRecognitionAccountMismatch.message)
+        let reopened = LiteMeasureVM(native: other)
+        await reopened.restoreDraft(draft.id, in: store)
+        XCTAssertNil(reopened.availableTargets)
+        XCTAssertEqual(reopened.note, LiteRecognitionAccountMismatch.message)
+        let persisted = try await files.load(draft.id)
+        XCTAssertEqual(persisted, draft)
+        let after = await wire.counts()
+        XCTAssertEqual(after, before)
+        XCTAssertEqual(after["service/run"], 1)
+        XCTAssertEqual(after["service/status"], 1)
+        await other.identity.signOut()
+        let offline = try runtime(wire, journal, time: sessionTime + 12, captures: files)
+        let offlineView = LiteMeasureVM(native: offline)
+        let startOffline = await wire.counts()
+        await offlineView.restoreDraft(draft.id, in: store)
+        XCTAssertEqual(offlineView.availableTargets?.polygons, contours)
+        let endOffline = await wire.counts()
+        XCTAssertEqual(endOffline, startOffline)
+    }
+
+
     func testLostRunReplyResumesFromSameDraftWithStatusOnly() async throws {
         let path = captureFiles(); defer { try? FileManager.default.removeItem(at: path) }
         let wire = try SessionWire(), journal = SessionJournal(), files = LiteCaptureDraftStore(directory: path)
@@ -6194,6 +6327,11 @@ extension LiteNativeSessionTests {
         let ready = try await LiteHistoryRecognition.read(row, store: store, identity: service.identity,
             service: service.service, querying: pending)
         XCTAssertEqual(ready?.next, "run")
+        let explanation = LiteHistoryRecognition.unavailableMessage(for: try XCTUnwrap(ready))
+        XCTAssertEqual(LiteHistoryCopy(locale: Locale(identifier: "zh_Hant_TW")).text(explanation),
+                       "這筆工作仍需送圖才能辨識。紀錄頁只查詢結果，手繪圈選已保留。")
+        XCTAssertEqual(LiteHistoryCopy(locale: Locale(identifier: "en_US")).text(explanation),
+                       "This request still needs the photo. This page only checks for results. Your manual outline is saved.")
         do {
             _ = try await LiteHistoryRecognition.read(row, store: store, identity: service.identity,
                 service: service.service, querying: pending)

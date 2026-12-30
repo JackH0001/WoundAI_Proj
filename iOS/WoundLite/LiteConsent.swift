@@ -479,16 +479,6 @@ private struct LiteResearchManagementView: View {
                 }
                 withdrawalControl
                 Link(copy.text("聯絡資料處理支援"), destination: URL(string: "mailto:jack.hou@gmail.com")!)
-                .confirmationDialog(copy.text("撤回研究並要求清除雲端媒體？"), isPresented: $confirmWithdrawal,
-                                    titleVisibility: .visible) {
-                    Button(copy.text("確認撤回"), role: .destructive) {
-                        LitePrefs.researchConsent = false
-                        Task { await withdrawal.request(server: AppSettings.backendURL()) }
-                    }
-                    Button(copy.text("取消"), role: .cancel) {}
-                } message: {
-                    Text(copy.text("先停止未來上傳，再送出撤回請求。既有影像與深度的可見媒體清除後無法復原；本機紀錄仍保留。若網路中斷，請回來重試查核。"))
-                }
             }
             Section(copy.text("研究連線")) {
                 Text(copy.text("裝置登記用於核對這次安裝的防偽身分，協助上傳與撤回對應同一安裝。它不是研究同意、訂閱或深度校正；已有登記時可能只讀取手機保存的身分，不代表所有雲端功能目前可用。"))
@@ -517,6 +507,15 @@ private struct LiteResearchManagementView: View {
             }
         }
         .navigationTitle(copy.text("管理研究與撤回"))
+        .alert(copy.text("撤回研究並要求清除雲端媒體？"), isPresented: $confirmWithdrawal) {
+            Button(copy.text("確認撤回"), role: .destructive) {
+                LitePrefs.researchConsent = false
+                Task { await withdrawal.request(server: AppSettings.backendURL()) }
+            }
+            Button(copy.text("取消"), role: .cancel) {}
+        } message: {
+            Text(copy.text("先停止未來上傳，再送出撤回請求。既有影像與深度的可見媒體清除後無法復原；本機紀錄仍保留。若網路中斷，請回來重試查核。"))
+        }
         .navigationBarTitleDisplayMode(.inline)
         .sheet(isPresented: $reviewingResearchChoice) {
             LiteConsentView { agreed in

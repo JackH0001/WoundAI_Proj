@@ -178,6 +178,7 @@
 "原照片已保留。要繼續，請點「送出原照片繼續辨識」。" = "Your photo is saved. To continue, tap “Send the original photo for analysis”.";
 "已跨日。請點「送出原照片繼續辨識」，重新確認今天的額度。" = "It’s a new day. Tap “Send the original photo for analysis” to check today’s allowance and continue.";
 "已保留重送選擇。請點「送出原照片繼續辨識」，重新確認額度。" = "Your choice to resubmit is saved. Tap “Send the original photo for analysis” to check your allowance and continue.";
+"暫時無法確認辨識進度。請稍後再查詢，查詢不會重送照片。" = "We couldn't check the analysis status. Try again later. Checking won't resend your photo.";
 "請點「查詢這次辨識結果」查看進度。查詢不會重送照片。" = "Tap “Check the result for this photo” to see the latest status. This won’t resend the photo.";
 "深度不足以估算面積。可先保留照片與圈選，或重新拍攝。這筆不列入面積趨勢，存檔不會重送照片。" = "There is not enough depth information to estimate area. Save the photo and outline or retake the photo. Saving will not resend it or add an area to the trend.";
 "存入照片與圈選（無面積）" = "Save photo and outline without area";

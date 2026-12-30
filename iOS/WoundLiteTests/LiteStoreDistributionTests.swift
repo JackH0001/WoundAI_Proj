@@ -250,3 +250,27 @@ import XCTest
     #endif
 }
 #endif
+
+#if WOUND_LITE_STORE_DISTRIBUTION && DEBUG && targetEnvironment(simulator)
+extension LiteStoreDistributionTests {
+    func testDistributionProbeRejectsLocalStoreWithoutPickingAService() async throws {
+        XCTAssertEqual(Bundle.main.bundleIdentifier, "com.woundai.lite")
+        XCTAssertFalse(LiteNativeBuild.showsSavedRecordTest)
+        XCTAssertFalse(LiteNativeBuild.showsOwnerReview)
+        let url = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "WoundLiteCommerce", withExtension:"storekit"))
+        let session = try await freshCommerceTestSession(url: url)
+        defer { session.clearTransactions() }
+        let distribution = try await AppTransaction.shared.payloadValue
+        XCTAssertEqual(distribution.environment, .xcode)
+        XCTAssertEqual(distribution.bundleID, Bundle.main.bundleIdentifier)
+        do {
+            _ = try await LiteNativeCandidateBinding.installed()
+            XCTFail("Local transaction must never select the live or test cloud service")
+        } catch let reason as LitePurchaseFailure {
+            XCTAssertEqual(reason, .purchaseDistributionUnavailable)
+        } catch {
+            XCTFail("Expected signed distribution rejection rather than a local configuration error")
+        }
+    }
+}
+#endif

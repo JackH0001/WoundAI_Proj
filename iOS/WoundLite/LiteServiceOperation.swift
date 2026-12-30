@@ -356,7 +356,7 @@ struct LiteServiceRecord: Codable, Equatable, Sendable {
     // client is sending a photo while it is waiting for an explicit tap.
     var continuationPrompt: String? {
         if originalAccountUnconfirmed == true { return LiteRecognitionAccountMismatch.message }
-        if unverifiedStatusReply == true { return "請點「查詢這次辨識結果」查看進度。查詢不會重送照片。" }
+        if unverifiedStatusReply == true { return "暫時無法確認辨識進度。請稍後再查詢，查詢不會重送照片。" }
         if needsLegacyAccountCheck {
             if canResubmit { return "預留已逾時。請先查詢這次辨識結果，確認後才可重新送出。" }
             return "請點「查詢這次辨識結果」查看進度。查詢不會重送照片。"

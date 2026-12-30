@@ -12,6 +12,13 @@ extension ImageLoadQueue {
 /// journal is keyed by capture UUID, including on builds predating the operation pin.
 @MainActor
 enum LiteHistoryRecognition {
+    static func unavailableMessage(for result: LiteServiceRecord) -> String {
+        if result.note == "ready", result.next == "run", result.reply?.state == "ready" {
+            return "這筆工作仍需送圖才能辨識。紀錄頁只查詢結果，手繪圈選已保留。"
+        }
+        return result.note == "expired" ? "雲端結果已過查詢期限，手繪紀錄不變。" : "查無可用的辨識結果。手繪紀錄仍在，沒有重送照片。"
+    }
+
     static func canInspect(_ record: LiteRecord) -> Bool {
         if record.source == "manual" { return true }
         return LiteNativeBuild.showsOwnerReview && record.source == "cloud"
@@ -137,7 +144,7 @@ struct LiteHistoryRecognitionPanel: View {
                                 .id(result.revision)
                         }
                     } else {
-                        Text(copy.text(result.note == "expired" ? "雲端結果已過查詢期限，手繪紀錄不變。" : "查無可用的辨識結果。手繪紀錄仍在，沒有重送照片。"))
+                        Text(copy.text(LiteHistoryRecognition.unavailableMessage(for: result)))
                     }
                 }
             }

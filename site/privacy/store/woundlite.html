@@ -1,0 +1,130 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="woundailite-audience" content="app-store">
+<meta name="woundailite-status" content="draft">
+<meta name="robots" content="noindex">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>WoundAILite 隱私說明 · Privacy Notice</title>
+<style>
+:root{color-scheme:light dark;--paper:#fafcfc;--ink:#16323a;--muted:#445f68;--teal:#00665e;--edge:#cddfdf;--card:#fff;--mint:#e2f5ef;--alert:#804200;--sand:#fff2dc}
+@media(prefers-color-scheme:dark){:root{--paper:#0d191d;--ink:#eef7f5;--muted:#b0caca;--teal:#74e2cb;--edge:#365155;--card:#15272b;--mint:#163e38;--alert:#ffcf85;--sand:#3d2b17}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--paper);color:var(--ink);font:100%/1.7 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;overflow-wrap:anywhere}
+main{max-width:46rem;padding:1rem clamp(1rem,5vw,2.5rem) 3rem;margin:auto}
+input{position:absolute;opacity:0;width:1px;height:1px}
+label{border:1px solid var(--edge);display:inline-block;min-height:44px;padding:.5rem .95rem;border-radius:100px;cursor:pointer;background:var(--card);color:var(--muted);margin-right:.3rem;font-weight:600}
+input:checked+label{background:var(--teal);color:var(--paper);border-color:var(--teal)}
+input:focus-visible+label,summary:focus-visible,a:focus-visible{outline:3px solid var(--teal);outline-offset:3px}
+#read-en:checked~section[lang="zh-Hant"],#read-zh:checked~section[lang="en"]{display:none}
+h1,h2{line-height:1.28;letter-spacing:-.02em;text-wrap:balance}
+h1{font-size:clamp(1.5rem,5.9vw,2rem);margin:.9rem 0 .45rem}
+h2{font-size:1.18rem;margin:1.5rem 0 .65rem}
+p{margin:.65rem 0}
+.by{color:var(--muted);font-size:.92rem;margin-top:0}
+.flag{margin:1.25rem 0 .5rem;display:inline-block;background:var(--sand);color:var(--alert);padding:.3rem .65rem;border-radius:.4rem;font-size:.88rem;font-weight:600}
+.overview{background:var(--mint);border-radius:1rem;padding:.2rem 1rem;margin:1.25rem 0}
+.overview p{padding:.8rem 0;margin:0}
+.overview p+p{border-top:1px solid var(--edge)}
+strong,a{color:var(--teal)}
+summary{font-weight:650;min-height:48px;cursor:pointer;padding:.9rem 1rem;line-height:1.5}
+summary::marker{color:var(--teal)}
+details{margin:.65rem 0;border:1px solid var(--edge);background:var(--card);border-radius:.82rem}
+details[open] summary{color:var(--teal);border-bottom:1px solid var(--edge)}
+details p{margin:.85rem 1rem}
+a{text-underline-offset:.2em}
+aside{border-left:3px solid var(--teal);padding-left:1rem;margin-top:1.75rem}
+@media print{input,label{display:none}details>*{display:block!important}details{break-inside:avoid}summary{padding:.4rem 1rem}}
+</style>
+</head>
+<body>
+<main>
+<input type="radio" name="policy-language" id="read-zh" checked><label for="read-zh" lang="zh-Hant">繁體中文</label>
+<input type="radio" name="policy-language" id="read-en"><label for="read-en" lang="en">English</label>
+<section lang="zh-Hant">
+<p class="flag">商店版草案 · 尚未生效</p>
+<h1>WoundAILite 隱私說明</h1>
+<p class="by">Jack Studio · 2026 年 12 月 29 日擬稿</p>
+<p>您可以用 WoundAILite 記錄照片、圈選範圍及查看變化。量測估算僅供紀錄參考。您可以分別決定是否使用個人雲端服務、訂閱 Plus 或參與研究。</p>
+<div class="overview">
+<p><strong>在手機上保存紀錄</strong><br>拍照、手繪、查看紀錄和製作 PDF 不必登入個人服務。支援的裝置可用深度資料輔助估算面積。</p>
+<p><strong>選用個人雲端辨識</strong><br>確認送出後，個人辨識服務會收到所選照片。這筆辨識不傳送深度圖或手繪輪廓。登入或訂閱不會替您同意研究。</p>
+<p><strong>研究資料另行管理</strong><br>本版不會將新拍的照片或深度圖送往研究服務。先前已上傳的紀錄，在同意有效且研究上傳仍開啟時，仍可能自動同步修訂。</p>
+</div>
+<h2>選擇功能，查看資料如何使用</h2>
+<details><summary>手機紀錄、提醒與分享</summary>
+<p>照片和深度檔以 AES-GCM 加密，金鑰存於裝置鑰匙圈。日期、傷口分組、身體部位、圈選及量測值等存於 App 的本機檔案，未另以相同方式加密。App 對量測索引、照片與深度檔設定排除系統備份。這無法清除既有備份，也無法保證每份副本都被排除。移除 App、換機或遺失裝置可能使紀錄無法復原。</p>
+<p>您可選用每日提醒，由手機排程，通知不顯示傷口名稱、照片或量測值。操作指南在裝置上搜尋，選用裝置端輔助時只處理操作問題。App 不保存搜尋紀錄，也不把問題傳給客服伺服器。</p>
+<p>單筆及時間軸 PDF 在手機上製作，可能含照片、日期、輪廓和量測。請先看清楚選取的內容與收件人。App 會嘗試清除暫存的分享檔，您存到其他位置或分享出去的副本由您和接收者管理。</p></details>
+<details><summary>登入、裝置核對與 Plus 訂閱</summary>
+<p>App 可能在啟動或回到前景時向 Apple 核對發行環境及交易，並續查已提出的服務要求。使用個人服務時，App 與後端透過 Apple 的裝置驗證、安裝代碼及簽署請求，防止冒用與重複操作。這些代碼可與帳號關聯。</p>
+<p>使用 Apple 登入時，服務會收到登入驗證資料，必要時交換授權碼。服務保存由 Apple 識別資訊產生的帳號代碼，加密保存續期和撤銷所需的憑證。請只在 Apple 畫面輸入 Apple 帳號密碼。</p>
+<p>Apple 處理付款。為核對購買、續訂、到期及恢復，服務處理簽署交易、商品與交易編號、帳號關聯及訂閱狀態。同帳號共用追蹤名額，名額核對使用傷口代號、操作與版本，不需要照片或身體部位。跨裝置核對權益不會備份手機上的照片。</p></details>
+<details><summary>送出哪一張照片？結果可查多久？</summary>
+<p>您選擇個人辨識時，App 先提供影像摘要、安裝與工作識別資料，執行時才送出所選的 JPEG 照片。服務會檢查影像、產生輪廓並核對額度。辨識工作紀錄保留影像摘要、尺寸、模型資訊、辨識結果、時間和收據，不在這筆工作紀錄中存入原始照片。</p>
+<p>App 可續查同一筆工作。結果查詢期限為<strong>建立工作起 24 小時</strong>，工作完成不會重新起算。期限屆滿會停止提供查詢。伺服器清理另行處理，識別資料、摘要、額度與收據可能繼續保留，用來核對計次、避免重複扣額及處理爭議。手機已保存的紀錄不會隨查詢到期而消失。</p>
+<p>照片可能包含可辨識的臉部、姓名、刺青或背景。人臉檢查無法保證找出所有識別資料。請避開無關的人物與文件，未取得適當授權前請勿傳送他人資料。</p></details>
+<details><summary>既有研究紀錄、修訂與撤回</summary>
+<p>設定中的「管理研究與撤回」會顯示研究狀態。個人辨識、Plus 和研究各自獨立。您可以不參與研究，或單獨撤回研究並保留服務帳號。</p>
+<p>舊版曾依研究同意送出影像及深度等資料。原同意仍有效、研究上傳開啟且原服務能核對身分時，App 可自動續傳舊紀錄的修訂。內容可能包括原影像代號、安裝及修訂代碼、同意版本、影像尺寸、人工或模型輪廓、面積、估計深度或體積、傷口分組、側別與部位。修訂不重傳照片或整張深度圖。研究用途依原同意範圍，包括傷口辨識及量測研究與模型改進。</p>
+<p>關閉研究上傳會停止後續修訂傳送，無法召回已送出的請求。要處理已送資料，請另行提出撤回並查看進度。處理範圍依可核實的服務與安裝身分而定。確認目前可見媒體已清除，仍不表示歷史副本、其他服務、封存、匯出或既有模型都已移除。為避免延遲請求寫回，可能保留撤回狀態、必要代碼及處置紀錄。</p></details>
+<details><summary>刪除帳號、取消續訂與移除紀錄</summary>
+<p><strong>刪除服務帳號</strong>　請在設定的「服務帳號與刪除」提出。服務分步處理帳號停用、Apple 登入授權撤銷及資料清理，也會一併提出可確認連結的研究撤回要求。受理不代表資料已刪除，請查看各項處理進度。舊安裝、未連結的研究紀錄或其他服務可能需要另行核對。手機紀錄保留。</p>
+<p><strong>取消續訂</strong>　請另到 Apple 的訂閱管理取消 Plus。刪除 App 或提出刪帳都不會替您取消續訂。</p>
+<p><strong>移除手機紀錄</strong>　從紀錄頁刪除該筆資料。這不會自動刪除雲端資料或已分享的 PDF。若仍需查詢或撤回，請先保留 App 及原裝置，必要時聯絡支援。</p></details>
+<details><summary>服務提供者、處理地區與保存期限</summary>
+<p>若您透過 Apple 的測試管道安裝，Apple 可能與開發者分享裝置資訊、當機紀錄或您提交的回饋。請只用合成資料回報問題。參加測試不代表同意研究。</p>
+<p>Apple 提供登入、裝置核對與交易服務。後端採用 Google Cloud 處理、儲存資料與維護安全。連線會提供 IP 位址，請求日誌可能保留原始 IP。研究服務亦使用安裝代碼與加鹽的 IP 摘要來限制請求。現行設定未啟用廣告或跨 App 追蹤，健康、影像、深度及研究資料不用於廣告。</p>
+<p>雲端儲存規劃以台灣為主。部分供應商服務及日誌可能在境外處理。服務會依帳號存續、訂閱核對、防止重複扣額、撤回處置與必要稽核目的分別保存資料。紀錄摘要、交易關聯、稽核及備份的保留時間可能長於結果查詢期限。</p>
+<p class="flag">待核實 · 正式服務地區、各類保存期限、備份清理時程與受託方保障尚未定稿。</p></details>
+<aside><h2>聯絡與資料權利</h2>
+<p>Jack Studio 由個人開發者侯憲棋營運。依目前規劃，侯憲棋負責處理 WoundAILite 個人服務資料。若需查詢、閱覽、索取複本、更正、請求停止蒐集、處理或利用，或要求刪除，請來信說明需求。我們會核對身分與處理範圍。</p>
+<p><a href="mailto:jack.hou@gmail.com">jack.hou@gmail.com</a></p>
+<p>來信時會收到您的寄件地址與內容，用於處理詢問。請勿直接附上照片、病歷、密碼或驗證碼。涉及研究資料時，請參閱原研究同意書的聯絡方式。</p></aside>
+</section>
+<section lang="en">
+<p class="flag">Draft for review · Not in effect</p>
+<h1>WoundAILite Privacy Notice</h1>
+<p class="by">Jack Studio · Draft dated December 29, 2026</p>
+<p>WoundAILite lets you keep photographs, outline areas and review changes. Estimates are for personal reference. You can decide separately whether to use personal cloud services, subscribe to Plus or take part in research.</p>
+<div class="overview">
+<p><strong>Keep a record on your phone</strong><br>You can take photos, draw outlines, view records and make PDFs without signing in to a service account. Supported devices can use depth data to help estimate area.</p>
+<p><strong>Choose personal cloud analysis</strong><br>After you confirm, the personal analysis service receives the selected photo. This request excludes depth maps and hand-drawn outlines. Signing in or subscribing does not grant research consent.</p>
+<p><strong>Manage research separately</strong><br>This version does not send new photos or depth maps to the research service. Corrections to previously uploaded records may still sync automatically while consent is valid and research uploads are on.</p>
+</div>
+<h2>How each feature uses your data</h2>
+<details><summary>Phone records, reminders and sharing</summary>
+<p>Photos and depth files use AES-GCM encryption with a key in the device keychain. Dates, wound groups, body sites, outlines and measurements are stored in local app files without that additional layer of encryption. The app marks the measurement index, photos and depth files for exclusion from system backups. This does not remove previous backups or guarantee exclusion from every copy. Removing the app, switching devices or losing your phone can make local records unrecoverable.</p>
+<p>The phone schedules optional daily reminders. Notifications omit wound names, photos and measurements. The guide searches on your device. Optional on-device assistance processes only your question about using the app. WoundAILite does not save search history or send your question to a support server.</p>
+<p>Your phone creates single-record and timeline PDFs. A report may include photos, dates, outlines and measurements. Review the content and recipients before sharing. The app tries to remove temporary sharing files. You and your recipients control exported or shared copies.</p></details>
+<details><summary>Sign-in, device checks and Plus</summary>
+<p>When the app opens or returns to the foreground, it may check its distribution environment and transactions with Apple, and resume checks on existing requests. Personal services use Apple device verification, installation codes and signed requests to prevent misuse and duplicate actions. These codes can be linked to your account.</p>
+<p>When you sign in with Apple, the service receives sign-in proof and exchanges an authorization code when needed. It stores an account code derived from Apple identity information and encrypts the credentials needed to renew or revoke access. Enter your Apple password only in Apple’s own sign-in interface.</p>
+<p>Apple processes payment. To verify purchases, renewals, expiration and restoration, the service processes signed transactions, product and transaction identifiers, account links and subscription status. Devices on your account share tracking slots. Checking these slots uses wound codes, actions and versions, without photos or body sites. Checking your benefits across devices does not back up photos on your phone.</p></details>
+<details><summary>Which photo is sent, and how long can I retrieve the result?</summary>
+<p>When you choose personal analysis, the app first sends an image digest and installation and job identifiers. It sends the selected JPEG when analysis runs. The service checks the image, generates outlines and verifies usage. Job records contain the image digest, dimensions, model information, results, timestamps and a receipt. They do not contain the original photograph.</p>
+<p>The app can check the same job again. You can retrieve a result for <strong>24 hours from job creation</strong>. The clock does not restart on completion. Retrieval stops at expiry. Data cleanup is a separate process. Identifiers, digests, usage records and receipts may remain for reconciliation, duplicate prevention and disputes. Expiry does not remove records already saved on your phone.</p>
+<p>Faces, names, tattoos or surroundings can identify someone. Face checks cannot detect every identifier. Keep unrelated people and documents out of the frame. Obtain appropriate permission before sending anyone else’s data.</p></details>
+<details><summary>Previous research records and withdrawal</summary>
+<p>Use the research and withdrawal controls in Settings to see your status. Personal analysis, Plus and research are independent choices. You can decline or withdraw from research and keep your service account.</p>
+<p>Earlier versions could submit photos and depth data with research consent. If your consent is still valid, uploads are on and the original service can verify your identity, the app may automatically sync corrections to earlier submissions. These may include the original image identifier, installation and revision codes, consent version, image dimensions, manual or model outlines, area, estimated depth or volume, wound group, side and body site. Corrections do not resend the photograph or full depth map. Research use follows the original consent, including wound analysis, measurement research and model improvement.</p>
+<p>Turning off uploads stops future corrections. It cannot recall requests already sent. To address data already submitted, request withdrawal separately and check its progress. The scope depends on which service and installation can be verified. Confirmation of removal of currently visible media does not establish removal of all prior copies, archives, other services, exports or trained models. Withdrawal status, essential codes and handling records may remain to prevent delayed requests from restoring data.</p></details>
+<details><summary>Delete an account, cancel Plus or remove a record</summary>
+<p><strong>Account deletion.</strong> In Settings, open the service account and deletion controls. The service handles account closure, revocation of Apple sign-in access and data cleanup in stages. It also requests withdrawal of research participation it can verify as linked to the account. Acceptance does not mean your data has already been deleted. Check the progress of each step. Older installations, unlinked research records and other services may need separate checks. Records on your phone remain.</p>
+<p><strong>Cancel renewal.</strong> Cancel Plus separately in Apple’s subscription settings. Removing the app or requesting account deletion does not cancel renewal for you.</p>
+<p><strong>Remove a local record.</strong> Delete it in Records. This does not automatically delete cloud data or PDFs already shared. Keep the app and original device available if you still need to check or withdraw data. Contact support if needed.</p></details>
+<details><summary>Service providers, locations and retention</summary>
+<p>If you install through Apple’s testing program, Apple may share device information, crash reports or feedback you submit with the developer. Use only synthetic data to report issues. Participation in testing does not imply consent to research.</p>
+<p>Apple provides sign-in, device verification and transaction services. The backend uses Google Cloud for processing, storage and security. Connections expose IP addresses. Request logs may retain the original IP address. Research services also use installation codes and salted IP digests for rate limits. Ads and cross-app tracking are disabled in this configuration. Health, photo, depth and research data are not used for advertising.</p>
+<p>Cloud storage is planned primarily in Taiwan. Some provider operations and logs may involve processing outside Taiwan. Retention depends on the purpose, including account maintenance, subscription verification, prevention of duplicate usage charges, withdrawal processing and necessary auditing. Digests, transaction links, audit records and backups may outlast the result retrieval window.</p>
+<p class="flag">Under review · Production locations, retention periods, backup cleanup and provider safeguards still need confirmation.</p></details>
+<aside><h2>Contact and data rights</h2>
+<p>Jack Studio is operated by individual developer Hou Hsien Chi (侯憲棋), currently designated to handle WoundAILite personal service data. Email us to request access, a copy, corrections, cessation of collection, processing or use, or deletion. We will verify your identity and the scope of your request.</p>
+<p><a href="mailto:jack.hou@gmail.com">jack.hou@gmail.com</a></p>
+<p>We receive your email address and message to handle your inquiry. Please do not email photos, medical records, passwords or verification codes. For research questions, also see the contacts in your original consent materials.</p></aside>
+</section>
+</main>
+</body>
+</html>

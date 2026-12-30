@@ -20,14 +20,21 @@ struct LitePersonalBalance: Decodable, Equatable {
     }
 
     func availabilityMessage(locale: Locale) -> String {
-        if attempt_limit_reached { return LiteServiceCopy.text("今日辨識嘗試已達上限", locale: locale) }
-        if remaining > 0 {
-            return LiteServiceCopy.format("今天還可辨識 %@ 次", locale: locale, String(remaining))
+        let available: String
+        if attempt_limit_reached {
+            available = LiteServiceCopy.text("今日辨識嘗試已達上限", locale: locale)
+        } else if remaining > 0 {
+            available = LiteServiceCopy.format("今天還可辨識 %@ 次", locale: locale, String(remaining))
+        } else if pending > 0 {
+            available = LiteServiceCopy.text("目前沒有可用次數。", locale: locale)
+        } else {
+            available = LiteServiceCopy.text("今天的辨識額度已用完。", locale: locale)
         }
-        if used < limit && pending > 0 {
-            return LiteServiceCopy.text("剩餘名額正由處理中的辨識使用，完成後可再查看。", locale: locale)
-        }
-        return LiteServiceCopy.text("今天的辨識額度已用完。", locale: locale)
+        // A balance is account-wide. It cannot tell us which photo ran or whether it succeeded.
+        guard pending > 0 else { return available }
+        let split = LiteServiceCopy.format("已用 %@ 次，預留 %@ 次。預留不代表辨識成功。",
+                                           locale: locale, String(used), String(pending))
+        return available + "\n" + split
     }
 
     var waitingForReservedUses: Bool {
@@ -547,8 +554,12 @@ struct LitePersonalBalanceView: View {
             if phase == .active, let value, verifiedGeneration == identity.generation, value.isFresh(at: clock.date) {
                 LabeledContent(copy.text("可用次數"), value: value.attempt_limit_reached ? copy.text("今日嘗試已達上限") : copy.format("%@ 次", String(value.remaining)))
                 LabeledContent(copy.text("每日方案總額"), value: copy.format("%@ 次", String(value.limit)))
-                LabeledContent(copy.text("已完成"), value: copy.format("%@ 次", String(value.used)))
-                if value.pending > 0 { LabeledContent(copy.text("處理中或已預留"), value: copy.format("%@ 次", String(value.pending))) }
+                LabeledContent(LiteServiceCopy.text("已用次數", locale: locale), value: copy.format("%@ 次", String(value.used)))
+                if value.pending > 0 {
+                    LabeledContent(LiteServiceCopy.text("預留次數", locale: locale), value: copy.format("%@ 次", String(value.pending)))
+                    Text(LiteServiceCopy.text("預留會暫時減少可用次數，尚未計入已用次數。", locale: locale))
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
                 Text(copy.format("核對於 %@；%@ 重置。", copy.date(Date(timeIntervalSince1970: Double(value.as_of)), includesDate: false), copy.date(Date(timeIntervalSince1970: Double(value.resets_at)))))
                     .font(.footnote).foregroundStyle(.secondary)
             } else if currentRead != nil {

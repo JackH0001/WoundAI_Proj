@@ -472,8 +472,13 @@ final class NativeEntryUITests: XCTestCase {
         privacy.tap()
         XCTAssertTrue(app.navigationBars[english ? "Privacy policy" : "隱私權政策"].waitForExistence(timeout: 5))
         let page = app.webViews.descendants(matching: .any)
+        #if WOUND_LITE_STORE_DISTRIBUTION
+        let en = page.matching(NSPredicate(format: "label == %@", "WoundAILite Privacy Notice")).firstMatch
+        let zh = page.matching(NSPredicate(format: "label == %@", "WoundAILite 隱私說明")).firstMatch
+        #else
         let en = page.matching(NSPredicate(format: "label == %@", "WoundAILite TestFlight Privacy Notice")).firstMatch
         let zh = page.matching(NSPredicate(format: "label == %@", "WoundAILite TestFlight 隱私說明")).firstMatch
+        #endif
         let initial = english ? en : zh
         let alternate = english ? zh : en
         XCTAssertTrue(initial.waitForExistence(timeout: 10))

@@ -213,7 +213,11 @@
 "重新查詢方案" = "Check plan again";
 "正在讀取目前方案…" = "Checking your plan…";
 "方案內容" = "Plan details";
-"剩餘名額正由處理中的辨識使用，完成後可再查看。" = "Analyses in progress are holding the remaining uses. Check again when they finish.";
+"目前沒有可用次數。" = "No analyses available right now.";
+"已用 %@ 次，預留 %@ 次。預留不代表辨識成功。" = "Used %@ · Reserved %@. A reservation does not confirm a result.";
+"已用次數" = "Used";
+"預留次數" = "Reserved";
+"預留會暫時減少可用次數，尚未計入已用次數。" = "Reservations reduce your available allowance temporarily. They are not counted as used.";
 "今天的辨識額度已用完。" = "You have used today’s analysis allowance.";
 "已登入個人服務。" = "You’re signed in to personal services.";
 "帳號已變更，請再登入一次。" = "Your account changed. Sign in again.";

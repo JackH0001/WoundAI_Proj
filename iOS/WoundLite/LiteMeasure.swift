@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 import UIKit
 
@@ -81,12 +82,14 @@ final class LiteMeasureVM: ObservableObject {
         note = "未找到可用圈選；照片與深度已保留，可自行圈選。"
     }
 
+    private var targetAccountChanges: AnyCancellable?
     @Published private var verifiedTargets: LiteContourTargets?
     @Published var presentedTargets: LiteContourTargets?
     var availableTargets: LiteContourTargets? {
         guard let targets = verifiedTargets, let draft, savedId == nil,
               !draftNeedsReload, !serviceUnreadable, manualEditor == nil,
               targets.captureID == draft.id, targets.revision == draft.revision,
+              targets.accountGeneration == native?.identity.generation,
               targets.operation == serviceResult?.operation,
               targets.resultHash == serviceResult?.reply?.receipt?.result_sha256 else { return nil }
         return targets
@@ -496,6 +499,31 @@ final class LiteMeasureVM: ObservableObject {
             self.draft?.id == draft.id && recordStore?.captureCanResume(draft.id) != false
                 && (statusOnly ? image === captureImage : generation == gen)
         }
+        func presentCurrentResult() async {
+            guard let result = serviceResult else { return }
+            note = result.message
+            if result.note == "confirmed", savedAnalysisContours.isEmpty {
+                showEmptyAnalysisResult()
+            } else if result.note == "confirmed", !userEdited {
+                // Keep the durable receipt. A canvas already open owns its geometry, including unsaved edits.
+                guard manualEditor == nil, !statusOnly || !captureBusy else {
+                    resultApplicationPending = true
+                    return
+                }
+                if statusOnly {
+                    captureBusy = true
+                    queryingRecognitionStatus = false
+                    statusOnly = false
+                }
+                do { try await useNativeResult() }
+                catch {
+                    if sameCapture() {
+                        resultApplicationPending = true
+                        note = error is LiteRecognitionAccountMismatch ? LiteRecognitionAccountMismatch.message : Self.applySavedHint
+                    }
+                }
+            }
+        }
         guard (try? await native.captures.load(draft.id)) == draft else {
             if sameCapture() {
                 draftNeedsReload = true
@@ -507,8 +535,20 @@ final class LiteMeasureVM: ObservableObject {
             let saved = try await readRecognitionRecord(native, draft: draft, width: imageW, height: imageH)
             guard sameCapture() else { return }
             guard saved != nil || serviceResult == nil else { throw LiteServiceFailure.conflict }
+            let changed = saved != serviceResult
             serviceResult = saved
-            if let queryOperation, saved?.operation != queryOperation || saved?.needsStatusCheck != true { return }
+            if let queryOperation, let saved {
+                // A prior view may have advanced the journal since this query button was drawn.
+                // Show that local outcome without turning the old tap into a prepare or upload.
+                guard saved.operation == queryOperation else {
+                    note = saved.message
+                    return
+                }
+                if !saved.needsStatusCheck {
+                    if changed { await presentCurrentResult() }
+                    return
+                }
+            }
         } catch {
             if sameCapture() { serviceUnreadable = true; note = "辨識回執無法核對，暫停雲端處理；仍可保存本機圈選。" }
             return
@@ -575,29 +615,7 @@ final class LiteMeasureVM: ObservableObject {
                 return
             }
         }
-        guard let result = serviceResult else { return }
-        note = result.message
-        if result.note == "confirmed", savedAnalysisContours.isEmpty {
-            showEmptyAnalysisResult()
-        } else if result.note == "confirmed", !userEdited {
-            // Keep the durable receipt. A canvas already open owns its geometry, including unsaved edits.
-            guard manualEditor == nil, !statusOnly || !captureBusy else {
-                resultApplicationPending = true
-                return
-            }
-            if statusOnly {
-                captureBusy = true
-                queryingRecognitionStatus = false
-                statusOnly = false
-            }
-            do { try await useNativeResult() }
-            catch {
-                if sameCapture() {
-                    resultApplicationPending = true
-                    note = error is LiteRecognitionAccountMismatch ? LiteRecognitionAccountMismatch.message : Self.applySavedHint
-                }
-            }
-        }
+        await presentCurrentResult()
     }
 
     /// Both ways of closing the sheet return to the same draft without dispatching a photo.
@@ -665,27 +683,8 @@ final class LiteMeasureVM: ObservableObject {
             showEmptyAnalysisResult()
             return
         }
-        var targets: LiteContourTargets?
-        var chosen = candidates
-        if candidates.count > 1 {
-            guard let hash = r.reply?.receipt?.result_sha256 else { throw LiteServiceFailure.conflict }
-            targets = LiteContourTargets(captureID: draft.id, revision: draft.revision, operation: r.operation,
-                                         resultHash: hash, polygons: candidates, width: imageW, height: imageH)
-            let saved = draft.source == "cloud" && !draft.manuallyEdited && draft.polygons.count == 1
-                ? candidates.firstIndex(of: draft.polygons[0]) : nil
-            guard let selected = index ?? saved else {
-                verifiedTargets = targets
-                resultApplicationPending = false
-                note = "辨識到多個輪廓。請在照片中選擇這次要量測的一處。"
-                return
-            }
-            guard candidates.indices.contains(selected) else { throw LiteServiceFailure.conflict }
-            chosen = [candidates[selected]]
-        }
-        var next = draft
-        next.polygons = chosen; next.source = "cloud"; next.manuallyEdited = false
-        next.origin = .cloud(route: answer.route, contract: answer.student_output_contract)
-        if next != draft {
+        let targetGeneration = native.identity.generation
+        func verifyLocalOwner() async throws {
             // An explicit apply can arrive after an account switch. Verify the
             // local identity without renewing, uploading, or changing the draft.
             if let expected = r.expectedAccount {
@@ -703,6 +702,37 @@ final class LiteMeasureVM: ObservableObject {
                       self.draft == draft, serviceResult == r,
                       recordStore?.captureCanResume(draft.id) != false else { throw LiteServiceFailure.conflict }
             }
+        }
+        var targets: LiteContourTargets?
+        var chosen = candidates
+        if candidates.count > 1 {
+            // Showing options exposes the model output even before a selection is applied.
+            try await verifyLocalOwner()
+            if targetAccountChanges == nil {
+                targetAccountChanges = native.identity.$generation.dropFirst().sink { [weak self] _ in
+                    self?.verifiedTargets = nil
+                    self?.presentedTargets = nil
+                }
+            }
+            guard let hash = r.reply?.receipt?.result_sha256 else { throw LiteServiceFailure.conflict }
+            targets = LiteContourTargets(captureID: draft.id, revision: draft.revision, accountGeneration: targetGeneration, operation: r.operation,
+                                         resultHash: hash, polygons: candidates, width: imageW, height: imageH)
+            let saved = draft.source == "cloud" && !draft.manuallyEdited && draft.polygons.count == 1
+                ? candidates.firstIndex(of: draft.polygons[0]) : nil
+            guard let selected = index ?? saved else {
+                verifiedTargets = targets
+                resultApplicationPending = false
+                note = "辨識到多個輪廓。請在照片中選擇這次要量測的一處。"
+                return
+            }
+            guard candidates.indices.contains(selected) else { throw LiteServiceFailure.conflict }
+            chosen = [candidates[selected]]
+        }
+        var next = draft
+        next.polygons = chosen; next.source = "cloud"; next.manuallyEdited = false
+        next.origin = .cloud(route: answer.route, contract: answer.student_output_contract)
+        if next != draft {
+            if targets == nil { try await verifyLocalOwner() }
             do { self.draft = try await native.captures.update(next, previous: draft) }
             catch {
                 guard index != nil else { throw error }
@@ -717,7 +747,8 @@ final class LiteMeasureVM: ObservableObject {
             }
         }
         if let revision = self.draft?.revision { targets?.revision = revision }
-        verifiedTargets = targets
+        // Account changes while the local draft write was suspended invalidate the picker.
+        verifiedTargets = targetGeneration == native.identity.generation ? targets : nil
         resultApplicationPending = false
         polys = chosen; source = next.source; contourOrigin = next.origin; userEdited = false
         note = "已套用個人服務圈選。請確認邊界後存入紀錄；這次辨識不代表同意研究或已上傳研究資料。"
@@ -1957,11 +1988,12 @@ struct LitePreview: View {
 struct LiteContourTargets: Identifiable, Equatable {
     let captureID: String
     var revision: Int
+    let accountGeneration: Int
     let operation: String
     let resultHash: String
     let polygons: [[[Int]]]
     let width: Int, height: Int
-    var id: String { captureID + "/" + operation + "/" + resultHash + "/" + String(revision) }
+    var id: String { "\(captureID)/\(operation)/\(resultHash)/\(revision)/\(accountGeneration)" }
 
     func relativeCenter(_ index: Int) -> CGPoint {
         let points = polygons[index]

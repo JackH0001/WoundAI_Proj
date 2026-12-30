@@ -171,6 +171,82 @@ class RecoveryTests(unittest.TestCase):
             self.l.claim(t,'e'*32)
         self.now+=1;self.assertEqual(self.l.receipt(t)['outcome'],'reserved')
 
+    def test_reserve_clock_rollback_during_admission_preserves_grant_and_day(self):
+        grant = free_grant(SUBJECT, self.now - 2)
+        self.snap()
+        key = self.l.key(SUBJECT, self.day)
+        before = self.store.load(key)
+        def rollback(_):
+            self.now -= 1
+            return True
+        def reserve():
+            return self.l.reserve(SUBJECT, self.day, self.ticket().operation, 'd'*64, grant)
+        with patch.object(self.policy, 'verify_writer_fence', side_effect=rollback), self.assertRaises(UsageConflict):
+            reserve()
+        self.now += 1
+        self.assertEqual(self.store.load(key), before)
+        self.assertEqual(reserve(), self.ticket())
+
+    def assert_rollback_rejected_after_load(self, action):
+        # Simulate a one-second clock correction between a validated read and
+        # the timestamp used for a conditional write. Inspect the raw store
+        # to detect damage even when a post-write receipt correctly fails.
+        key = self.l.key(SUBJECT, self.day)
+        before, clock, load = self.store.load(key), self.now, self.l._load
+        def retreat(*args, **kwargs):
+            row = load(*args, **kwargs)
+            self.now = clock - 1
+            return row
+        try:
+            with patch.object(self.l, '_load', side_effect=retreat), self.assertRaises(StateUnavailable):
+                action()
+        finally:
+            self.now = clock
+        self.assertEqual(self.store.load(key), before)
+        self.assertEqual(self.l._load(SUBJECT, self.day), before)
+
+    def test_rollback_after_load_before_settle(self):
+        t = self.reserve()
+        self.now += 1
+        self.assertTrue(self.l.claim(t, 'e'*32))
+        finish = lambda: self.l.settle(t, 'e'*32, 'succeeded', 'f'*64)
+        self.assert_rollback_rejected_after_load(finish)
+        self.assertEqual(finish()['outcome'], 'succeeded')
+        self.assertEqual(self.snap()['used'], 1)
+        self.assertEqual(finish(), self.l.receipt(t))
+
+    def test_rollback_after_load_before_cancel(self):
+        t = self.reserve()
+        cancel = lambda: self.l.cancel_unstarted(t, 'f'*64)
+        self.assert_rollback_rejected_after_load(cancel)
+        self.assertEqual(cancel()['outcome'], 'cancelled')
+        self.assertEqual(self.snap()['pending'], 0)
+
+    def test_rollback_after_load_before_expiry_preserves_later_fence(self):
+        t = self.reserve()
+        self.now += 86400
+        proof = self.l.fence_missing(self.ticket(2))
+        self.assert_rollback_rejected_after_load(lambda: self.l.active_receipt(t))
+        self.assertEqual(self.l.active_receipt(t)['outcome'], 'cancelled')
+        self.assertEqual(self.l.fence_missing(self.ticket(2)), proof)
+
+    def test_rollback_after_load_before_second_fence(self):
+        self.snap()
+        self.now += 86400
+        self.l.fence_missing(self.ticket(1))
+        fence = lambda: self.l.fence_missing(self.ticket(2))
+        self.assert_rollback_rejected_after_load(fence)
+        self.assertEqual(fence(), self.l._fence_proof(self.ticket(2)))
+        self.assertEqual(self.snap()['attempts'], 2)
+
+    def test_rollback_after_load_before_fence_over_midnight(self):
+        self.snap()
+        self.now = (self.day + 1)*86400
+        fence = lambda: self.l.fence_missing(self.ticket(1))
+        self.assert_rollback_rejected_after_load(fence)
+        self.assertEqual(fence(), self.l._fence_proof(self.ticket(1)))
+        self.assertEqual(self.snap()['attempts'], 1)
+
     def test_unknown_running_never_expires(self):
         t=self.reserve();self.assertTrue(self.l.claim(t,'e'*32));self.now+=86400*3
         self.assertEqual(self.snap()['pending'],1);self.assertEqual(self.l.receipt(t)['outcome'],'running')

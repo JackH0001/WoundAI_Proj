@@ -42,6 +42,11 @@ def verify(ios, output):
                 for key in ("WOUNDLITE_OWNER_REVIEW", "WOUNDLITE_SAVED_RECORD_TEST", "WOUNDLITE_RESEARCH_CAPTURE"):
                     require(cfg[key] == "NO", f"{name} unexpectedly sets {key} to {cfg[key]}")
 
+    ui = targets["WoundLiteNativeUITests"][1]
+    for key in objects[ui["buildConfigurationList"]]["buildConfigurations"]:
+        flags = objects[key]["buildSettings"]["SWIFT_ACTIVE_COMPILATION_CONDITIONS"].split()
+        require("WOUND_LITE_STORE_DISTRIBUTION" in flags, "Store UI tests must use the store language assertions")
+
     phases = [objects[k] for k in app["buildPhases"]]
     checks = [phase for phase in phases if phase.get("isa") == "PBXShellScriptBuildPhase"
               and "check_store_origin.py" in " ".join(phase.get("inputPaths", []))]
@@ -82,7 +87,7 @@ def verify(ios, output):
     resources = [resource_path(objects[build_file]["fileRef"]) for phase in app["buildPhases"]
                  if objects[phase]["isa"] == "PBXResourcesBuildPhase" for build_file in objects[phase]["files"]]
     for expected in (ios / "LiteNativeStore/PersonalService.plist", ios / "LiteNativeSandbox/PrivacyInfo.xcprivacy",
-                     ios.parent / "site/privacy/woundlite.html"):
+                     ios.parent / "site/privacy/store/woundlite.html"):
         matches = [path for path in resources if path.name == expected.name]
         require(matches == [expected] and expected.is_file(), f"{expected.name} must come from {expected}")
 
@@ -97,7 +102,7 @@ def verify_privacy_phase(ios, output, phases):
     require(len(checks) == 1, "Missing or duplicated archive privacy check")
     check = checks[0]
     require(check["inputPaths"] == ["$(SRCROOT)/ci/check_store_privacy.py",
-                                    "$(SRCROOT)/../site/privacy/woundlite.html",
+                                    "$(SRCROOT)/../site/privacy/store/woundlite.html",
                                     "$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/woundlite.html",
                                     "$(SRCROOT)/LiteNativeStore/PrivacyApproval.sha256"]
             and str(check.get("alwaysOutOfDate")) == "1"
@@ -120,11 +125,16 @@ def verify_privacy_phase(ios, output, phases):
 
     # CI checks the tracked inputs with a stand-in for the copied resource.
     # Only the explicit PENDING state permits CI to proceed with a blocked archive.
-    page = ios.parent / "site/privacy/woundlite.html"
+    page = ios.parent / "site/privacy/store/woundlite.html"
     require(not page.is_symlink() and 0 < page.stat().st_size <= 1024 * 1024,
             "Expected a nonempty publication source up to 1 MiB")
     bundled.write_bytes(page.read_bytes())
     pending = tracked.read_bytes() in (b"PENDING", b"PENDING\n")
+    # Inspect the real markup even when the approval check would exit early.
+    # The actual archive guard never receives allow_draft.
+    import runpy
+    validator = runpy.run_path(str(script))
+    validator["check_layout"](page.read_bytes(), allow_draft=pending)
     run("install", not pending, "checked-in privacy notice", page, tracked)
     print("Store privacy approval pending. Archive blocked." if pending else "Approved store notice verified.")
 
@@ -160,6 +170,10 @@ def verify_privacy_phase(ios, output, phases):
                     fixture.replace(b"two", b"<p>&nbsp;</p>"), fixture.replace(b"zh-Hant", b"zh-hant"),
                     fixture.replace(b"</section>", b"", 1), fixture.replace(b"read-zh", b"other"),
                     fixture.replace(b'read-en">', b'read-en" checked>'),
+                    fixture + b'<meta name="woundailite-status" content="draft">',
+                    fixture + b"Draft for review", fixture + "尚未生效".encode(),
+                    fixture + b"Under review \xc2\xb7", fixture + "待核實".encode(),
+                    fixture + b'<meta name="robots" content="noindex">',
                     fixture + b"TestFlight", fixture.replace(b"app-store", b"beta"),
                     fixture.replace(b"zh-Hant", b"en"), fixture.replace(b'"en"', b'"fr"')):
         source.write_bytes(invalid)

@@ -5,6 +5,8 @@ include:
   - project.lite-sandbox.yml
 targets:
   WoundLite:
+    templateAttributes:
+      noticeDirectory: ../site/privacy/store
     preBuildScripts:
       - name: Require a dedicated production service before archiving
         basedOnDependencyAnalysis: false
@@ -23,7 +25,7 @@ targets:
         basedOnDependencyAnalysis: false
         inputFiles:
           - "$(SRCROOT)/ci/check_store_privacy.py"
-          - "$(SRCROOT)/../site/privacy/woundlite.html"
+          - "$(SRCROOT)/../site/privacy/store/woundlite.html"
           - "$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/woundlite.html"
           - "$(SRCROOT)/LiteNativeStore/PrivacyApproval.sha256"
         script: |
@@ -50,3 +52,7 @@ targets:
     settings:
       base:
         SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) WOUND_LITE_NATIVE_SANDBOX WOUND_LITE_STORE_DISTRIBUTION"
+  WoundLiteNativeUITests:
+    settings:
+      base:
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) $(WOUNDLITE_UI_EXPECTATION) WOUND_LITE_STORE_DISTRIBUTION"

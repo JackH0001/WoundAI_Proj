@@ -2,6 +2,60 @@ import XCTest
 @testable import WoundLite
 
 final class LitePrivacyResourceTests: XCTestCase {
+    #if WOUND_LITE_STORE_DISTRIBUTION
+    private func storeNotice() throws -> String {
+        let url = try XCTUnwrap(Bundle.main.url(forResource: "woundlite", withExtension: "html"))
+        return try String(contentsOf: url, encoding: .utf8)
+    }
+
+    private func section(_ language: String) throws -> Substring {
+        let html = try storeNotice()
+        let start = try XCTUnwrap(html.range(of: "<section lang=\"\(language)\">")?.upperBound)
+        let end = try XCTUnwrap(html.range(of: "</section>", range: start..<html.endIndex)?.lowerBound)
+        return html[start..<end]
+    }
+
+    func testStoreNoticeHasWorkingLanguageMarkersAndNoExternalAssets() throws {
+        let html = try storeNotice()
+        for marker in ["<meta name=\"woundailite-audience\" content=\"app-store\">",
+                       "id=\"read-zh\" checked>", "id=\"read-en\">", "default-src 'none'"] {
+            XCTAssertEqual(html.components(separatedBy: marker).count, 2, marker)
+        }
+        for language in ["zh-Hant", "en"] {
+            let body = try section(language)
+            XCTAssertEqual(body.components(separatedBy: "mailto:").count, 2, language)
+            XCTAssertTrue(body.contains("mailto:jack.hou@gmail.com"), language)
+        }
+        for forbidden in ["TestFlight", "紙上標靶", "paper targets", "<script", "<iframe", "https://", "http://"] {
+            XCTAssertFalse(html.localizedCaseInsensitiveContains(forbidden), forbidden)
+        }
+    }
+
+    func testStoreNoticeSeparatesPersonalAndPreviouslyConsentedResearch() throws {
+        for (language, terms) in [
+            ("zh-Hant", ["WoundAILite 隱私說明", "不傳送深度圖或手繪輪廓", "不會將新拍的照片或深度圖送往研究服務",
+                         "仍可能自動同步修訂", "關閉研究上傳會停止後續修訂傳送", "單獨撤回研究並保留服務帳號"]),
+            ("en", ["WoundAILite Privacy Notice", "does not send new photos or depth maps to the research service",
+                    "may still sync automatically", "Turning off uploads stops future corrections",
+                    "withdraw from research and keep your service account"])
+        ] {
+            let body = try section(language)
+            for term in terms { XCTAssertTrue(body.contains(term), term) }
+        }
+    }
+
+    func testBothLanguagesDistinguishRetrievalFromErasureAndSubscriptionCancellation() throws {
+        for (language, terms) in [
+            ("zh-Hant", ["建立工作起 24 小時", "伺服器清理另行處理", "受理不代表資料已刪除", "不會替您取消續訂",
+                         "請只用合成資料回報問題", "時間軸 PDF", "可能保留原始 IP"]),
+            ("en", ["24 hours from job creation", "Data cleanup is a separate process", "Acceptance does not mean",
+                    "does not cancel renewal", "Use only synthetic data", "timeline PDFs", "IP addresses"])
+        ] {
+            let body = try section(language)
+            for term in terms { XCTAssertTrue(body.contains(term), term) }
+        }
+    }
+    #else
     func testBothLanguagesAndStudyScopeAreAvailableInTheAppBundle() throws {
         let url = try XCTUnwrap(Bundle.main.url(forResource: "woundlite", withExtension: "html"))
         let html = try String(contentsOf: url, encoding: .utf8)
@@ -64,4 +118,5 @@ final class LitePrivacyResourceTests: XCTestCase {
             }
         }
     }
+    #endif
 }

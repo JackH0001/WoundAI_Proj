@@ -55,6 +55,8 @@ targetTemplates:
     sources:
       - path: ${privacyDirectory}/PrivacyInfo.xcprivacy
         buildPhase: resources
+      - path: ${noticeDirectory}/woundlite.html
+        buildPhase: resources
 
 targets:
 
@@ -109,6 +111,7 @@ targets:
       - LitePrivacyManifest
     templateAttributes:
       privacyDirectory: WoundLite
+      noticeDirectory: ../site/privacy
     sources:
       - path: WoundMeasurementApp/Generated
       - path: WoundMeasurementApp/Core
@@ -145,9 +148,6 @@ targets:
         buildPhase: resources
       - path: WoundLite/Info.plist
         buildPhase: none
-      # Same bilingual source as the reviewed website. Included for offline reading.
-      - path: ../site/privacy/woundlite.html
-        buildPhase: resources
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.woundai.lite

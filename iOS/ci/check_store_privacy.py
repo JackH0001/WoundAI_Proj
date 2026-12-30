@@ -26,10 +26,19 @@ def check(source, bundled, approval):
         raise ValueError("bundled notice differs from the publication source")
     if hashlib.sha256(payload).hexdigest() != expected.decode("ascii").strip():
         raise ValueError("notice differs from the approved store version")
+    check_layout(payload, allow_draft=False)
+
+
+def check_layout(payload, *, allow_draft=False):
+    # This check can inspect draft markup in CI. It never authorizes a build.
     notice = payload.decode("utf-8")
     folded = notice.casefold()
     if any(marker in folded for marker in ("testflight", "this beta", "紙上標靶", "paper targets", "外測", "內測")):
         raise ValueError("test-only disclosures cannot be used for store distribution")
+    draft_markers = ("woundailite-status", "商店版草案", "尚未生效", "待核實",
+                     "draft for review", "not in effect", "under review ·", "noindex")
+    if not allow_draft and any(marker in folded for marker in draft_markers):
+        raise ValueError("an unpublished privacy draft cannot be used for store distribution")
     # LitePrivacyView switches languages by replacing these exact input endings.
     notice = re.sub(r"<!--.*?-->", "", notice, flags=re.S)
     required = ('<meta name="woundailite-audience" content="app-store">',
