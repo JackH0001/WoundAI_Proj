@@ -240,7 +240,8 @@
 "目前沒有待確認的登入。若要登入，請點選「使用 Apple 登入」。" = "There is no pending sign-in. To sign in, tap Sign in with Apple.";
 "請查看更新後的方案與月費，再決定是否訂閱。" = "Review the updated plan and monthly price before deciding whether to subscribe.";
 "請重新登入原服務帳號，再按「恢復購買」。" = "Sign in to your original service account, then tap Restore Purchases again.";
-"目前無法確認 App 的商店來源。您仍可使用本機紀錄。" = "The app’s store source could not be verified. You can still use your local records.";
+"正在確認 App 來源，請稍候…" = "Verifying this app. Please wait…";
+"目前無法驗證 App 來源。要恢復 Plus，請先重試驗證，無須重新訂閱。本機紀錄仍可查看。" = "We couldn’t verify this app. Retry verification to restore Plus. You don’t need to subscribe again. Your local records are still available.";
 "個人服務尚未開放。您仍可使用本機紀錄。" = "Personal services are not available yet. You can still use your local records.";
 "服務無法驗證這部裝置上的 App。請檢查是否有可用更新，再試一次。" = "The service couldn’t verify the app on this device. Check for an app update, then try again.";
 "Apple 已回覆登入，服務仍無法驗證這部裝置上的 App。請檢查更新，再核對未完成登入。" = "Apple responded to sign-in, but the service couldn’t verify the app on this device. Check for an app update, then check your pending sign-in.";

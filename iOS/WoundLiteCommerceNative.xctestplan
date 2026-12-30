@@ -1,0 +1,26 @@
+{
+  "configurations": [{
+    "id": "D1C7D186-DA0E-416D-ADE9-EBE341BD4AD1",
+    "name": "Local StoreKit",
+    "options": {}
+  }],
+  "defaultOptions": {
+    "storeKitConfigurationFileReference": {"identifier": "container:WoundLiteCommerce.storekit"},
+    "testTimeoutsEnabled": true,
+    "maximumTestExecutionTimeAllowance": 60,
+    "targetForVariableExpansion": {
+      "containerPath": "container:WoundAILiteNativeSandbox.xcodeproj",
+      "identifier": "4E9F9E59A6B8A344B2E1DF68",
+      "name": "WoundLite"
+    }
+  },
+  "testTargets": [{
+    "parallelizable": false,
+    "target": {
+      "containerPath": "container:WoundAILiteNativeSandbox.xcodeproj",
+      "identifier": "C08C3A7AF8B4B1685C655FA9",
+      "name": "WoundLiteTests"
+    }
+  }],
+  "version": 1
+}

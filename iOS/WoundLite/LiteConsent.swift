@@ -193,11 +193,16 @@ struct LiteSettingsView: View {
                 } else if let nativeSetupNotice {
                     Section(LiteServiceCopy.text("個人服務")) {
                         switch nativeSetupNotice {
+                        case .verifyingDistribution:
+                            ProgressView(LiteServiceCopy.text("正在確認 App 來源，請稍候…"))
+                                .accessibilityIdentifier("lite.settings.verifyingDistribution")
                         case .missingConfiguration:
                             Text(LiteServiceCopy.text("個人服務尚未開放。您仍可使用本機紀錄。"))
                         case .distributionUnavailable(let retry):
-                            Text(LiteServiceCopy.text("目前無法確認 App 的商店來源。您仍可使用本機紀錄。"))
+                            Text(LiteServiceCopy.text("目前無法驗證 App 來源。要恢復 Plus，請先重試驗證，無須重新訂閱。本機紀錄仍可查看。"))
+                                .accessibilityIdentifier("lite.settings.distributionUnavailable")
                             Button(copy.text("重新準備服務入口"), action: retry)
+                                .accessibilityIdentifier("lite.settings.retryDistribution")
                         case .storageUnavailable(let retry):
                             Text(copy.text("服務資料暫時無法讀取。請解鎖裝置後再試。"))
                             Button(copy.text("重新準備服務入口"), action: retry)

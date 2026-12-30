@@ -13,6 +13,41 @@ def require(condition, message):
         raise ValueError(message)
 
 
+def verify_commerce_plan(ios, project, expected_plan):
+    """Only the project name and native target IDs vary between the three local test plans."""
+    objects = json.loads(subprocess.check_output(
+        ["plutil", "-convert", "json", "-o", "-", str(project / "project.pbxproj")]))["objects"]
+    ids = {node["name"]: key for key, node in objects.items() if node["isa"] == "PBXNativeTarget"}
+    tree = ElementTree.parse(project / "xcshareddata/xcschemes/WoundLiteCommerceLab.xcscheme")
+    action = tree.find("TestAction")
+    plans = action.findall("./TestPlans/TestPlanReference")
+    require(action.get("buildConfiguration") == "Debug" and len(plans) == 1 and
+            plans[0].get("default") == "YES" and plans[0].get("reference") == "container:" + expected_plan,
+            f"{project.name} must use its own single Debug commerce test plan")
+    expected = json.loads((ios / "WoundLiteCommerce.xctestplan").read_bytes())
+    require(expected["defaultOptions"]["storeKitConfigurationFileReference"] ==
+            {"identifier": "container:WoundLiteCommerce.storekit"} and
+            (ios / "WoundLiteCommerce.storekit").is_file(), "Missing local StoreKit configuration")
+    require(len(expected["testTargets"]) == 1 and set(expected["testTargets"][0]) == {"target", "parallelizable"}
+            and expected["testTargets"][0]["parallelizable"] is False,
+            "Run the full local commerce bundle without parallel StoreKit sessions")
+    for target, name in [(expected["defaultOptions"]["targetForVariableExpansion"], "WoundLite"),
+                         (expected["testTargets"][0]["target"], "WoundLiteTests")]:
+        target.update(containerPath="container:" + project.name, name=name, identifier=ids[name])
+    actual = json.loads((ios / expected_plan).read_bytes())
+    require(actual == expected, f"{expected_plan} must match its generated app and test bundle, with no test filters")
+
+
+def verify_commerce_profiles(ios, output):
+    verify_commerce_plan(ios, output / "WoundAILiteStore.xcodeproj", "WoundLiteCommerceStore.xctestplan")
+    for spec, project, plan in [
+        ("project.yml", "WoundMeasurementApp.xcodeproj", "WoundLiteCommerce.xctestplan"),
+        ("project.lite-sandbox.yml", "WoundAILiteNativeSandbox.xcodeproj", "WoundLiteCommerceNative.xctestplan"),
+    ]:
+        subprocess.run(["xcodegen", "generate", "--spec", str(ios / spec), "--project", str(output)], check=True)
+        verify_commerce_plan(ios, output / project, plan)
+
+
 def verify(ios, output):
     subprocess.run(["xcodegen", "generate", "--spec", str(ios / "project.lite-store.yml"),
                     "--project", str(output)], check=True)
@@ -186,5 +221,6 @@ if __name__ == "__main__":
     ios = Path(__file__).resolve().parents[1]
     with tempfile.TemporaryDirectory(prefix=".ci-store-profile-", dir=ios) as directory:
         verify(ios, Path(directory))
+        verify_commerce_profiles(ios, Path(directory))
     subprocess.run([sys.executable, "-ISB", str(ios / "ci/test_store_origin.py")], check=True)
     print("Store archive scheme, app and test settings, and app resources verified.")

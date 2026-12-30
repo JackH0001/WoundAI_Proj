@@ -56,3 +56,11 @@ targets:
     settings:
       base:
         SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) $(WOUNDLITE_UI_EXPECTATION) WOUND_LITE_STORE_DISTRIBUTION"
+
+schemes:
+  # Xcode test plan references are specific to the generated project and its targets.
+  WoundLiteCommerceLab:
+    test:
+      testPlans:REPLACE:
+        - path: WoundLiteCommerceStore.xctestplan
+          defaultPlan: true

@@ -7,6 +7,43 @@ final class NativeEntryUITests: XCTestCase {
         return app
     }
 
+    #if WOUND_LITE_STORE_DISTRIBUTION && targetEnvironment(simulator)
+    // A simulator cannot supply a verified App Store or TestFlight installation.
+    // No sign-in, retry, Apple billing link or payment button is tapped here.
+    @MainActor func testEnglishUnverifiedStoreExplainsPlusRecovery() {
+        checkUnverifiedStore(english: true)
+    }
+
+    @MainActor func testChineseUnverifiedStoreExplainsPlusRecovery() {
+        checkUnverifiedStore(english: false)
+    }
+
+    @MainActor private func checkUnverifiedStore(english: Bool) {
+        continueAfterFailure = false
+        let app = application(language: english ? "en" : "zh-Hant")
+        app.launch()
+        let gate = app.buttons[english ? "Settings and data withdrawal" : "設定與資料撤回"]
+        let settings = gate.waitForExistence(timeout: 3) ? gate : app.tabBars.buttons[english ? "Settings" : "設定"]
+        XCTAssertTrue(settings.waitForExistence(timeout: 8))
+        XCTAssertFalse(app.staticTexts["lite.research.consent.title"].exists)
+        settings.tap()
+        let billing = app.descendants(matching: .any)["lite.billing.manage"].firstMatch
+        XCTAssertTrue(billing.waitForExistence(timeout: 8))
+        let explanation = app.staticTexts["lite.settings.distributionUnavailable"]
+        XCTAssertTrue(explanation.waitForExistence(timeout: 15))
+        XCTAssertEqual(explanation.label, english ? "We couldn’t verify this app. Retry verification to restore Plus. You don’t need to subscribe again. Your local records are still available." : "目前無法驗證 App 來源。要恢復 Plus，請先重試驗證，無須重新訂閱。本機紀錄仍可查看。")
+        let retry = app.buttons["lite.settings.retryDistribution"]
+        for _ in 0..<4 where !retry.isHittable { app.swipeUp() }
+        XCTAssertTrue(retry.isHittable)
+        XCTAssertFalse(app.buttons["lite.offer.buy"].exists)
+        XCTAssertFalse(app.buttons["lite.settings.signIn"].exists)
+        XCTAssertFalse(app.buttons["lite.settings.plus"].exists)
+        XCTAssertFalse(app.staticTexts["lite.research.consent.title"].exists)
+        attach(app, english ? "en-store-verification" : "zh-store-verification")
+        app.terminate()
+    }
+    #endif
+
     @MainActor func testEnglishFirstUseCanOpenMeasureAndPlusBeforeResearch() {
         verifyFirstUse(language: "en")
     }

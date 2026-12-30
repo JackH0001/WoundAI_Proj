@@ -60,6 +60,7 @@ extension EnvironmentValues {
 }
 
 enum LiteNativeSetupNotice {
+    case verifyingDistribution
     case missingConfiguration
     case distributionUnavailable(retry: () -> Void)
     case storageUnavailable(retry: () -> Void)
@@ -159,6 +160,10 @@ private struct CandidateWindowProbe: UIViewRepresentable {
         defer { preparing = false }
         do {
             presentationScope = .initial
+            #if WOUND_LITE_STORE_DISTRIBUTION
+            // Keep a visible, non-actionable state while StoreKit is confirming the installation.
+            notice = .verifyingDistribution
+            #endif
             let scope = try await LiteNativeCandidateBinding.installed()
             presentationScope = scope.presentation
             let client = try await LiteAttestClients.shared.client(origin: scope.origin, audience: scope.environment.audience)
