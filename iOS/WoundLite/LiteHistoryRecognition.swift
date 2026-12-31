@@ -14,9 +14,17 @@ extension ImageLoadQueue {
 enum LiteHistoryRecognition {
     static func unavailableMessage(for result: LiteServiceRecord) -> String {
         if result.note == "ready", result.next == "run", result.reply?.state == "ready" {
-            return "這筆工作仍需送圖才能辨識。紀錄頁只查詢結果，手繪圈選已保留。"
+            return "上次查詢時仍需送圖才能辨識。手繪圈選已保留，紀錄頁不會重送照片。"
         }
         return result.note == "expired" ? "雲端結果已過查詢期限，手繪紀錄不變。" : "查無可用的辨識結果。手繪紀錄仍在，沒有重送照片。"
+    }
+
+    // A saved capture may predate operation pins. Only its original verified
+    // ready receipt can explain why there is no result. Never follow a successor.
+    static func isOriginalReady(_ row: LiteServiceRecord, captureID: String) -> Bool {
+        row.captureID == captureID && row.operation == captureID && (row.recoveryHistory ?? []).isEmpty
+            && row.note == "ready" && row.next == "run" && row.reply?.state == "ready"
+            && row.reply?.receipt != nil && row.expectedAccount != nil
     }
 
     static func canInspect(_ record: LiteRecord) -> Bool {
@@ -59,10 +67,16 @@ enum LiteHistoryRecognition {
         }
         // Older manual saves did not store operation IDs. Never infer a match
         // from a photo alone or fall back to a fresh operation.
-        if pin == nil, displayed == nil, row.next != "status", row.note != "confirmed" { return nil }
+        let hintOnly = pin == nil && displayed == nil && row.next != "status" && row.note != "confirmed"
+        if hintOnly {
+            guard record.source == "manual", isOriginalReady(row, captureID: id) else { return nil }
+        }
         guard pin == nil || pin == row.operation, row.expectedAccount != nil,
               await ImageLoadQueue.shared.matchesRecognition(row, images: store.images, name: record.imageName)
-        else { throw LiteServiceFailure.conflict }
+        else {
+            if hintOnly { return nil }
+            throw LiteServiceFailure.conflict
+        }
 
         func verify(_ value: LiteServiceRecord) async throws {
             switch await identity.readRecognitionAccess() {
@@ -85,6 +99,15 @@ enum LiteHistoryRecognition {
                   current.woundAccount == record.woundAccount, current.savedRecognitionOperation == pin,
                   current.savedRecognitionAccount == record.savedRecognitionAccount
             else { throw LiteServiceFailure.conflict }
+        }
+        if hintOnly {
+            // This path was silent for unrelated jobs. Preserve that privacy,
+            // including when the record or signed-in account changes mid-read.
+            guard try await service.storedIfPresent(id) == row else { return nil }
+            do { try await verify(row) }
+            catch is CancellationError { throw CancellationError() }
+            catch { return nil }
+            return row
         }
         try await verify(row)
         guard let displayed else { return row }

@@ -6329,9 +6329,9 @@ extension LiteNativeSessionTests {
         XCTAssertEqual(ready?.next, "run")
         let explanation = LiteHistoryRecognition.unavailableMessage(for: try XCTUnwrap(ready))
         XCTAssertEqual(LiteHistoryCopy(locale: Locale(identifier: "zh_Hant_TW")).text(explanation),
-                       "這筆工作仍需送圖才能辨識。紀錄頁只查詢結果，手繪圈選已保留。")
+                       "上次查詢時仍需送圖才能辨識。手繪圈選已保留，紀錄頁不會重送照片。")
         XCTAssertEqual(LiteHistoryCopy(locale: Locale(identifier: "en_US")).text(explanation),
-                       "This request still needs the photo. This page only checks for results. Your manual outline is saved.")
+                       "The last check showed that the photo was still needed. Your manual outline is saved. This page won’t resend the photo.")
         do {
             _ = try await LiteHistoryRecognition.read(row, store: store, identity: service.identity,
                 service: service.service, querying: pending)
@@ -6377,6 +6377,103 @@ extension LiteNativeSessionTests {
         let after = await wire.counts()
         XCTAssertEqual(after, before)
     }
+
+    private func legacyReadyHistory() async throws -> (SessionWire, SessionJournal, LiteStore, LiteRecord, LiteServiceRecord) {
+        let (wire, journal, store, saved, pending) = try await saveWhileWaiting(losePrepare: true)
+        var legacy = saved
+        legacy.savedRecognitionOperation = nil
+        legacy.savedRecognitionAccount = nil
+        let restored = try JSONDecoder().decode(LiteRecord.self, from: JSONEncoder().encode(legacy))
+        XCTAssertTrue(store.update(restored))
+        let session = try runtime(wire, journal, time: sessionTime + 10)
+        let local = try await LiteHistoryRecognition.read(restored, store: store, identity: session.identity, service: session.service)
+        XCTAssertEqual(local, pending)
+        let response = try await LiteHistoryRecognition.read(restored, store: store, identity: session.identity,
+                                                              service: session.service, querying: local)
+        let ready = try XCTUnwrap(response)
+        XCTAssertEqual(ready.next, "run")
+        XCTAssertEqual(ready.operation, ready.captureID)
+        XCTAssertNotNil(ready.reply?.receipt)
+        return (wire, journal, store, restored, ready)
+    }
+
+    func testHistoryLegacyReadyReopensWithReadOnlyHintAndNoDispatch() async throws {
+        let (wire, journal, store, row, ready) = try await legacyReadyHistory()
+        let image = try XCTUnwrap(store.images.rawBytes(row.imageName))
+        let sidecar = try XCTUnwrap(row.depthName)
+        let depth = try XCTUnwrap(store.images.rawBytes(sidecar))
+        let before = await wire.counts()
+        XCTAssertEqual(before["service/status"], 1)
+        XCTAssertNil(before["service/run"])
+        for second in [15, 20] {
+            XCTAssertTrue(store.reload())
+            let saved = try XCTUnwrap(store.records.first(where: { $0.id == row.id }))
+            XCTAssertNil(saved.savedRecognitionOperation)
+            XCTAssertNil(saved.savedRecognitionAccount)
+            let session = try runtime(wire, journal, time: sessionTime + second)
+            let local = try await LiteHistoryRecognition.read(saved, store: store, identity: session.identity, service: session.service)
+            XCTAssertEqual(local, ready)
+            let message = LiteHistoryRecognition.unavailableMessage(for: try XCTUnwrap(local))
+            XCTAssertEqual(LiteHistoryCopy(locale: Locale(identifier: "zh_Hant_TW")).text(message),
+                           "上次查詢時仍需送圖才能辨識。手繪圈選已保留，紀錄頁不會重送照片。")
+            XCTAssertEqual(LiteHistoryCopy(locale: Locale(identifier: "en_US")).text(message),
+                           "The last check showed that the photo was still needed. Your manual outline is saved. This page won’t resend the photo.")
+            do {
+                _ = try await LiteHistoryRecognition.read(saved, store: store, identity: session.identity,
+                                                          service: session.service, querying: local)
+                XCTFail("A ready journal must never authorize a run from history")
+            } catch LiteServiceFailure.conflict {}
+            XCTAssertEqual(store.images.rawBytes(saved.imageName), image)
+            XCTAssertEqual(store.images.rawBytes(sidecar), depth)
+            XCTAssertEqual(saved.polysJson, row.polysJson)
+            XCTAssertEqual(saved.surfaceCm2, row.surfaceCm2)
+        }
+        let after = await wire.counts()
+        XCTAssertEqual(after, before)
+    }
+
+    func testHistoryLegacyHintRejectsUnboundOrReplacementJobs() async throws {
+        let (_, _, _, _, ready) = try await legacyReadyHistory()
+        XCTAssertTrue(LiteHistoryRecognition.isOriginalReady(ready, captureID: ready.captureID))
+        var other = ready
+        other.operation = String(repeating: "b", count: 32)
+        XCTAssertFalse(LiteHistoryRecognition.isOriginalReady(other, captureID: ready.captureID))
+        other = ready
+        other.reply = nil
+        XCTAssertFalse(LiteHistoryRecognition.isOriginalReady(other, captureID: ready.captureID))
+        other = ready
+        other.note = "expired"
+        XCTAssertFalse(LiteHistoryRecognition.isOriginalReady(other, captureID: ready.captureID))
+        other = ready
+        other.dispatchAccountSHA256 = nil
+        other.accountSHA256 = nil
+        XCTAssertFalse(LiteHistoryRecognition.isOriginalReady(other, captureID: ready.captureID))
+    }
+
+    func testHistoryLegacyReadyHintHiddenForOtherPhotoOrAccount() async throws {
+        let (wire, journal, store, row, _) = try await legacyReadyHistory()
+        let s = try runtime(wire, journal, time: sessionTime + 15)
+        let image = try XCTUnwrap(store.images.save(jpeg: otherHistoryJPEG()))
+        defer { store.images.delete(image) }
+        var changed = row
+        changed.imageName = image
+        XCTAssertTrue(store.update(changed))
+        let mismatch = try await LiteHistoryRecognition.read(changed, store: store, identity: s.identity, service: s.service)
+        XCTAssertNil(mismatch)
+        XCTAssertTrue(store.update(row))
+        await s.identity.signOut()
+        await wire.setLoginAccount(String(repeating: "b", count: 64))
+        let other = try runtime(wire, journal, time: sessionTime + 20)
+        await other.identity.signIn()
+        let before = await wire.counts()
+        let hidden = try await LiteHistoryRecognition.read(row, store: store, identity: other.identity, service: other.service)
+        XCTAssertNil(hidden)
+        let after = await wire.counts()
+        XCTAssertEqual(before, after)
+        XCTAssertEqual(after["service/status"], 1)
+        XCTAssertNil(after["service/run"])
+    }
+
 
     func testHistoryCanReadOlderManualRecordWithoutOperationPin() async throws {
         let (wire, journal, store, row, pending) = try await saveWhileWaiting()
