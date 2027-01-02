@@ -176,6 +176,8 @@
 "雲端已受理，帳號服務已關閉。" = "The cloud accepted the request and account services are closed.";
 "額度每日在 UTC 0 時重算，台灣時間為上午 8 時。處理中的辨識會暫時保留名額。查看已保存的結果不扣次數。" = "The daily allowance resets at 00:00 UTC (08:00 in Taiwan). Analyses in progress temporarily reserve a slot. Viewing saved results does not use the allowance.";
 "；Apple 憑證金鑰：" = "; Apple credential key:";
+"本人申請已送出，服務尚未開通。請到「服務帳號與刪除」點「匯出本人核對資料」。收到核對完成通知後再登入。" = "Your request was submitted. Service access is not active yet. Open Service account and deletion and tap Export owner verification file. Sign in again once verification is confirmed.";
+"手機已保存本人申請。若還沒匯出，請到「服務帳號與刪除」點「匯出本人核對資料」。收到核對完成通知後再登入。" = "Your verification request is saved on this phone. If you haven’t exported it yet, open Service account and deletion and tap Export owner verification file. Sign in again once verification is confirmed.";
 "本人帳號核對已送出，服務尚未開通。收到核對完成通知後再按登入；原紀錄保留，本次不會購買或使用辨識額度。" = "Your account verification has been submitted. Service access is not active yet. Sign in again after verification is confirmed. Your records are retained; this step makes no purchase and uses no analysis allowance.";
 "本人帳號仍待核對。收到核對完成通知後再按登入；不會重送舊授權碼。" = "Your account is still awaiting verification. Sign in again after verification is confirmed. The old authorization code will not be resent.";
 "本人內測核對" = "Owner testing";
@@ -211,7 +213,11 @@
 "重新查詢方案" = "Check plan again";
 "正在讀取目前方案…" = "Checking your plan…";
 "方案內容" = "Plan details";
-"剩餘名額正由處理中的辨識使用，完成後可再查看。" = "Analyses in progress are holding the remaining uses. Check again when they finish.";
+"目前沒有可用次數。" = "No analyses available right now.";
+"已用 %@ 次，預留 %@ 次。預留不代表辨識成功。" = "Used %@ · Reserved %@. A reservation does not confirm a result.";
+"已用次數" = "Used";
+"預留次數" = "Reserved";
+"預留會暫時減少可用次數，尚未計入已用次數。" = "Reservations reduce your available allowance temporarily. They are not counted as used.";
 "今天的辨識額度已用完。" = "You have used today’s analysis allowance.";
 "已登入個人服務。" = "You’re signed in to personal services.";
 "帳號已變更，請再登入一次。" = "Your account changed. Sign in again.";
@@ -234,7 +240,8 @@
 "目前沒有待確認的登入。若要登入，請點選「使用 Apple 登入」。" = "There is no pending sign-in. To sign in, tap Sign in with Apple.";
 "請查看更新後的方案與月費，再決定是否訂閱。" = "Review the updated plan and monthly price before deciding whether to subscribe.";
 "請重新登入原服務帳號，再按「恢復購買」。" = "Sign in to your original service account, then tap Restore Purchases again.";
-"目前無法確認 App 的商店來源。您仍可使用本機紀錄。" = "The app’s store source could not be verified. You can still use your local records.";
+"正在確認 App 來源，請稍候…" = "Verifying this app. Please wait…";
+"目前無法驗證 App 來源。要恢復 Plus，請先重試驗證，無須重新訂閱。本機紀錄仍可查看。" = "We couldn’t verify this app. Retry verification to restore Plus. You don’t need to subscribe again. Your local records are still available.";
 "個人服務尚未開放。您仍可使用本機紀錄。" = "Personal services are not available yet. You can still use your local records.";
 "服務無法驗證這部裝置上的 App。請檢查是否有可用更新，再試一次。" = "The service couldn’t verify the app on this device. Check for an app update, then try again.";
 "Apple 已回覆登入，服務仍無法驗證這部裝置上的 App。請檢查更新，再核對未完成登入。" = "Apple responded to sign-in, but the service couldn’t verify the app on this device. Check for an app update, then check your pending sign-in.";

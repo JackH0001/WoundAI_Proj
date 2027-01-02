@@ -5,6 +5,8 @@ include:
   - project.lite-sandbox.yml
 targets:
   WoundLite:
+    templateAttributes:
+      noticeDirectory: ../site/privacy/store
     preBuildScripts:
       - name: Require a dedicated production service before archiving
         basedOnDependencyAnalysis: false
@@ -16,6 +18,21 @@ targets:
           case "$ACTION" in
             install|archive)
               exec /usr/bin/python3 -ISB "$SCRIPT_INPUT_FILE_0" "$SCRIPT_INPUT_FILE_1" "$WOUNDLITE_NATIVE_SANDBOX_ORIGIN" "$WOUNDLITE_BACKEND_URL"
+              ;;
+          esac
+    postBuildScripts:
+      - name: Check the bundled store privacy notice
+        basedOnDependencyAnalysis: false
+        inputFiles:
+          - "$(SRCROOT)/ci/check_store_privacy.py"
+          - "$(SRCROOT)/../site/privacy/store/woundlite.html"
+          - "$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/woundlite.html"
+          - "$(SRCROOT)/LiteNativeStore/PrivacyApproval.sha256"
+        script: |
+          set -eu
+          case "$ACTION" in
+            install|archive)
+              exec /usr/bin/python3 -ISB "$SCRIPT_INPUT_FILE_0" "$SCRIPT_INPUT_FILE_1" "$SCRIPT_INPUT_FILE_2" "$SCRIPT_INPUT_FILE_3"
               ;;
           esac
     sources:
@@ -35,3 +52,15 @@ targets:
     settings:
       base:
         SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) WOUND_LITE_NATIVE_SANDBOX WOUND_LITE_STORE_DISTRIBUTION"
+  WoundLiteNativeUITests:
+    settings:
+      base:
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) $(WOUNDLITE_UI_EXPECTATION) WOUND_LITE_STORE_DISTRIBUTION"
+
+schemes:
+  # Xcode test plan references are specific to the generated project and its targets.
+  WoundLiteCommerceLab:
+    test:
+      testPlans:REPLACE:
+        - path: WoundLiteCommerceStore.xctestplan
+          defaultPlan: true

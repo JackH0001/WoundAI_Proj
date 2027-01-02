@@ -313,10 +313,11 @@ struct LiteRecordDetailView: View {
                                         imageH: img.cgImage?.height ?? 1)
                         }
                         detailCard(r)
-                        if r.source == "manual", let nativeSession, !store.needsReload {
+                        if LiteHistoryRecognition.canInspect(r), let nativeSession, !store.needsReload {
                             LiteHistoryRecognitionPanel(record: r, store: store, identity: nativeSession.identity,
                                                         service: nativeSession.service)
-                                .id([r.id, r.imageName, r.woundAccount ?? "", r.savedRecognitionOperation ?? ""])
+                                .id([r.id, r.source, r.imageName, r.woundAccount ?? "",
+                                     r.savedRecognitionOperation ?? "", r.savedRecognitionAccount ?? ""])
                                 .disabled(busy || pdfBusy)
                         }
                         if !r.isOutlineOnly, LiteNativeBuild.showsSavedRecordTest, let nativeSession {
@@ -468,7 +469,8 @@ struct LiteRecordDetailView: View {
                     throw LiteWoundTrackingError.otherAccount
                 }
                 let permit = try await nativeSession?.woundPermit(id: wound.id, owner: owner ?? original.woundAccount,
-                                                                  resume: owner == nil && !wound.ended)
+                                                                  resume: owner == nil && !wound.ended,
+                                                                  store: store, including: original.id)
                 guard nativeSession?.identity.generation == accountGeneration,
                       let latest = record, latest.woundID == original.woundID,
                       latest.woundAccount == original.woundAccount else { throw LiteWoundTrackingError.changed }

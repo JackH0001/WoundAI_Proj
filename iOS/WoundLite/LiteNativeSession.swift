@@ -426,8 +426,15 @@ struct LiteSandboxSignedTransport: LiteAuthenticatedTransport {
                 return
             }
             guard try await identity.service.installation() == owner else { throw LiteAccountFailure.conflict }
+            // Only report an exportable request from this installation. This is
+            // a local read, not a retry of the Apple sign-in or a live approval.
+            let request = LiteNativeBuild.showsOwnerReview ? try? await identity.ownerReviewReference() : nil
             registration = .confirmed
-            message = "已讀取這部裝置的登記。"
+            if request?.installation == owner, request?.operation != nil {
+                message = LiteAccountIdentityStore.savedOwnerRequest
+            } else {
+                message = "已讀取這部裝置的登記。"
+            }
         } catch {
             registration = .unreadable
             message = "暫時無法讀取原裝置登記。請解鎖後重新核對。"
@@ -935,6 +942,7 @@ struct LiteOwnerReceiptCheck: View {
     let record: LiteServiceRecord
     let service: LiteServiceClient
     @ObservedObject var identity: LiteAccountIdentityStore
+    var compareSaved: (@MainActor () async throws -> Void)? = nil
     @Environment(\.locale) private var locale
     @State private var request: Task<Void,Never>?
     @State private var response: String?
@@ -958,7 +966,11 @@ struct LiteOwnerReceiptCheck: View {
                             case .checking, .unavailable: throw LiteReceiptCheckFailure.unavailable
                             }
                             guard start == identity.generation, !Task.isCancelled else { return }
-                            try await service.compareStoredReceipt(record)
+                            if let compareSaved {
+                                try await compareSaved()
+                            } else {
+                                try await service.compareStoredReceipt(record)
+                            }
                             message = "雲端收據與手機保存的原始辨識結果相符。手繪圈選不變。"
                         } catch LiteReceiptCheckFailure.expired {
                             message = "雲端結果已過期。手機上的圈選仍保留。"

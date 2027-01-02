@@ -6,7 +6,8 @@ struct LiteResearchCopy {
     let locale: Locale
 
     static var limitedCaptureNotice: String? {
-        #if WOUND_LITE_STORE_DISTRIBUTION
+        // Native owner and store builds both require explicit opt-in for new research media.
+        #if WOUND_LITE_NATIVE_SANDBOX
         if Bundle.main.object(forInfoDictionaryKey: "LiteResearchCaptureEnabled") as? String != "YES" {
             return "本版不會將新拍的照片或深度圖送往研究服務。若原研究同意仍有效，先前已上傳的紀錄仍可同步圈選與量測修訂。"
         }

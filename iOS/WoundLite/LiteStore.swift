@@ -60,8 +60,10 @@ struct LiteRecord: Codable, Identifiable {
     var woundEnded: Bool? = nil
     var cloudSync: LiteCloudSyncState? = nil
     var researchCapture: LitePendingResearchCapture? = nil
-    /// Pins a pending personal lookup. Never used to submit a photo or authorize research.
+    /// Pins a personal lookup, including a confirmed result. Never used to submit a photo or authorize research.
     var savedRecognitionOperation: String? = nil
+    /// Local restriction on future tracking. This does not grant service access.
+    var savedRecognitionAccount: String? = nil
     var manuallyConfirmed: Bool? = nil
     /// Old values remain unchanged; missing provenance is not retroactively certified.
     var measurementContext: LiteMeasurementContext? = nil
@@ -134,9 +136,48 @@ final class LiteStore: ObservableObject {
         }
         return LiteGrouping.groups(local).first?.id
     }
+    /// Offline records have no roster owner. When adopting them, consult the local
+    /// journal for saves from before the account pin. Never resume or send a photo.
+    func checkTrackingLinks(_ id: String, including recordID: String?, for context: LiteDeletionContext,
+                            service: LiteServiceClient) async throws -> @MainActor () throws -> Void {
+        let snapshot = loadedIndex
+        guard recordID == nil || records.contains(where: { $0.id == recordID }),
+              confirmCaptureIndex() else { throw LiteWoundTrackingError.changed }
+        for row in records where row.woundID == id || row.id == recordID {
+            guard row.woundAccount == nil || row.woundAccount == context.account,
+                  row.savedRecognitionAccount == nil || row.savedRecognitionAccount == context.account
+            else { throw LiteWoundTrackingError.otherAccount }
+            guard row.woundAccount == nil, row.savedRecognitionAccount == nil else { continue }
+            let pin = row.savedRecognitionOperation
+            guard let capture = try? LiteNativeSession.captureID(recordID: row.id),
+                  let receipt = try await service.storedIfPresent(capture) else {
+                if pin != nil { throw LiteWoundTrackingError.unavailable }
+                continue
+            }
+            guard pin != nil || receipt.next == "status" || receipt.note == "confirmed" else { continue }
+            guard pin == nil || pin == receipt.operation, let account = receipt.expectedAccount,
+                  receipt.installation == context.installation, receipt.origin == context.origin,
+                  await ImageLoadQueue.shared.matchesRecognition(receipt, images: images, name: row.imageName)
+            else { throw LiteWoundTrackingError.unavailable }
+            guard account == context.account else { throw LiteWoundTrackingError.otherAccount }
+        }
+        return { [self] in
+            guard !Task.isCancelled, snapshot == loadedIndex, confirmCaptureIndex() else {
+                throw LiteWoundTrackingError.changed
+            }
+        }
+    }
+
+    static let mixedRecognitionMessage = "這些辨識紀錄來自不同帳號。請分開記錄，原照片已保留。"
+
+    private func trackingMatches(_ id: String, account: String?, including row: LiteRecord? = nil) -> Bool {
+        LiteGrouping.recognitionAccountsAgree(records.filter { $0.woundID == id },
+                                               account: account, including: row)
+    }
+
     private func trackable(_ wound: LiteWoundGroup, permit: LiteWoundPermit?) -> Bool {
         let owners = Set(records.filter { $0.woundID == wound.id }.compactMap(\.woundAccount))
-        guard owners.count <= 1 else { return false }
+        guard owners.count <= 1, trackingMatches(wound.id, account: permit?.account) else { return false }
         if let permit {
             return permit.id == wound.id && (owners.isEmpty || owners.contains(permit.account))
                 && (wound.account == nil || wound.account == permit.account)
@@ -150,6 +191,8 @@ final class LiteStore: ObservableObject {
         let owners = Set(records.filter { $0.woundID == id }.compactMap(\.woundAccount))
         guard let group = wounds.first(where:{ $0.id == id }), owners.count <= 1,
               group.account == nil || group.account == account else { return false }
+        // Ending a local group must remain possible so legacy mixed rows can be split.
+        if let account, !trackingMatches(id, account: account) { return false }
         var next = records
         for i in next.indices where next[i].woundID == id {
             next[i].woundEnded = true
@@ -189,6 +232,10 @@ final class LiteStore: ObservableObject {
         var next = records
         let current = wounds.first(where:{ $0.id == wound.id }) ?? wound
         let storedAccount = records[index].woundAccount
+        guard trackingMatches(wound.id, account: permit?.account, including: records[index]) else {
+            storageError = Self.mixedRecognitionMessage
+            return false
+        }
         guard !current.ended, trackable(current,permit:permit),
               storedAccount == nil || storedAccount == permit?.account else {
             storageError = "請先核對這個帳戶的追蹤名額；原紀錄已保留。"
@@ -241,6 +288,10 @@ final class LiteStore: ObservableObject {
             return nil
         }
         let location = wound.location ?? enteredLocation
+        guard trackingMatches(wound.id, account: permit?.account, including: record) else {
+            storageError = Self.mixedRecognitionMessage
+            return nil
+        }
         guard !wound.ended, trackable(wound,permit:permit) else {
             storageError = "這個傷口目前無可用追蹤名額。請選擇正在追蹤的傷口，或先結束一處追蹤。照片已保留。"
             return nil

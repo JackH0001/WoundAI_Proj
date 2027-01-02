@@ -60,6 +60,7 @@ extension EnvironmentValues {
 }
 
 enum LiteNativeSetupNotice {
+    case verifyingDistribution
     case missingConfiguration
     case distributionUnavailable(retry: () -> Void)
     case storageUnavailable(retry: () -> Void)
@@ -88,10 +89,14 @@ struct LiteNativeCandidateBinding {
         try Self(origin(bundleID: bundleID, configured: configured), .sandbox)
     }
 
+    private static func validateStoreBuild(bundleID: String?, ownerOnly: Bool, savedRecordTest: Bool) throws {
+        guard bundleID == "com.woundai.lite", !ownerOnly, !savedRecordTest else { throw LiteAttestFailure.invalidConfiguration }
+    }
+
     static func store(verified: AppStore.Environment?, verifiedBundle: String?,
                       bundleID: String?, sandboxOrigin: String?, productionOrigin: String?,
                       ownerOnly: Bool, savedRecordTest: Bool) throws -> Self {
-        guard bundleID == "com.woundai.lite", !ownerOnly, !savedRecordTest else { throw LiteAttestFailure.invalidConfiguration }
+        try validateStoreBuild(bundleID: bundleID, ownerOnly: ownerOnly, savedRecordTest: savedRecordTest)
         guard verifiedBundle == bundleID else { throw LitePurchaseFailure.purchaseDistributionUnavailable }
         if verified == .sandbox { return try candidate(bundleID: bundleID, configured: sandboxOrigin) }
         guard verified == .production else { throw LitePurchaseFailure.purchaseDistributionUnavailable }
@@ -109,6 +114,10 @@ struct LiteNativeCandidateBinding {
         let bundle = Bundle.main
         let sandbox = bundle.object(forInfoDictionaryKey: "LiteNativeSandboxOrigin") as? String
         #if WOUND_LITE_STORE_DISTRIBUTION
+        // An ineligible build cannot select either service. Skip any App Store
+        // interaction in that case, including when opening local records.
+        try validateStoreBuild(bundleID: bundle.bundleIdentifier,
+            ownerOnly: LiteNativeBuild.showsOwnerReview, savedRecordTest: LiteNativeBuild.showsSavedRecordTest)
         let signed = try? await AppTransaction.shared.payloadValue
         let resource = bundle.url(forResource: "PersonalService", withExtension: "plist")
         let production = resource.flatMap { try? Data(contentsOf: $0) }.flatMap {
@@ -151,6 +160,10 @@ private struct CandidateWindowProbe: UIViewRepresentable {
         defer { preparing = false }
         do {
             presentationScope = .initial
+            #if WOUND_LITE_STORE_DISTRIBUTION
+            // Keep a visible, non-actionable state while StoreKit is confirming the installation.
+            notice = .verifyingDistribution
+            #endif
             let scope = try await LiteNativeCandidateBinding.installed()
             presentationScope = scope.presentation
             let client = try await LiteAttestClients.shared.client(origin: scope.origin, audience: scope.environment.audience)

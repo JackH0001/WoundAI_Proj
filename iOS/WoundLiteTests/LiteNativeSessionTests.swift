@@ -272,6 +272,7 @@ private actor SessionWire: LiteAuthenticatedTransport {
             if lostRun { lostRun = false; throw LiteServiceFailure.invalidResponse }
             result = golden["completed"] as! [String: Any]
         case "service/status":
+            XCTAssertEqual(Set(body.keys), ["anon_id", "operation"])
             let callback = beforeServiceStatus
             beforeServiceStatus = nil
             await callback?()
@@ -297,7 +298,7 @@ private actor SessionWire: LiteAuthenticatedTransport {
         default: XCTFail("Unexpected route " + path); throw LiteAccountFailure.invalid
         }
         return (try JSONSerialization.data(withJSONObject: result), HTTPURLResponse(url: request.url!, statusCode: code,
-            httpVersion: nil, headerFields: code == 422 ? ["Content-Type":"application/json"] : nil)!)
+            httpVersion: nil, headerFields: code == 422 || path == "service/status" ? ["Content-Type":"application/json"] : nil)!)
     }
     func image() -> Data { Data(base64Encoded: golden["jpeg"] as! String)! }
     func capture() -> String { golden["capture_id"] as! String }
@@ -975,13 +976,87 @@ private actor SessionWire: LiteAuthenticatedTransport {
         XCTAssertEqual(kit.buys + kit.restores + kit.finishes, 0)
     }
 
+    func testOtherInstallationDoesNotInheritPendingOwnerNotice() async throws {
+        let wire = try SessionWire(owner: String(repeating: "b", count: 32))
+        let journal = SessionJournal(), apple = SessionApple()
+        let original = try runtime(wire, journal, apple: apple)
+        await original.checkExistingRegistration()
+        await wire.awaitOwnerReview(true)
+        _ = await original.signInFromSettings()
+        let requests = await wire.counts(), saved = await journal.snapshot()
+        XCTAssertEqual(requests["account/confirm"], 1)
+        let different = try SessionWire(owner: String(repeating: "c", count: 32))
+        let other = try runtime(different, journal, apple: apple)
+        await other.checkExistingRegistration()
+        XCTAssertEqual(other.message, "已讀取這部裝置的登記。")
+        let current = try await other.identity.ownerReviewReference()
+        XCTAssertNil(current.operation)
+        let after = await wire.counts(), same = await journal.snapshot()
+        let otherCalls = await different.counts()
+        XCTAssertEqual(otherCalls, ["registration": 0])
+        XCTAssertEqual(after, requests)
+        XCTAssertEqual(saved, same)
+        XCTAssertEqual(apple.calls, 1)
+    }
+
+    func testReopenedSettingsRetainOwnerRequestLocallyUntilExplicitSignIn() async throws {
+        let wire = try SessionWire(owner: String(repeating: "b", count: 32))
+        let apple = SessionApple(), kit = SessionStoreKit(), journal = SessionJournal()
+        let first = try runtime(wire, journal, apple: apple, storeKit: kit)
+        await first.checkExistingRegistration()
+        await wire.awaitOwnerReview(true)
+        let answer = await first.signInFromSettings()
+        let requests = await wire.counts(), saved = await journal.snapshot()
+        XCTAssertEqual(requests, ["registration": 0, "account/challenge": 1, "account/confirm": 1])
+        let reopened = try runtime(wire, journal, apple: apple, storeKit: kit)
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 430, height: 932))
+        window.rootViewController = UIHostingController(rootView: NavigationStack {
+            LiteNativeSessionView(session: reopened)
+        })
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true; window.rootViewController = nil }
+        for _ in 0..<150 where reopened.registration == .checking || reopened.registering {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertEqual(reopened.registration, .confirmed)
+        if LiteNativeBuild.showsOwnerReview {
+            XCTAssertTrue(answer?.contains("匯出本人核對資料") == true)
+            XCTAssertTrue(reopened.message.contains("服務帳號與刪除"))
+            XCTAssertTrue(reopened.message.contains("匯出本人核對資料"))
+            let english = reopened.presentationSignInStatus(reopened.message, locale: Locale(identifier: "en"))
+            XCTAssertTrue(english.contains("Service account and deletion"))
+            let original = try await first.identity.ownerReviewReference()
+            let current = try await reopened.identity.ownerReviewReference()
+            XCTAssertNotNil(original.operation)
+            XCTAssertEqual(current.operation, original.operation)
+        } else {
+            XCTAssertEqual(reopened.message, "已讀取這部裝置的登記。")
+            XCTAssertFalse(answer?.contains("匯出本人核對資料") == true)
+        }
+        let unchanged = await journal.snapshot(), quiet = await wire.counts()
+        XCTAssertEqual(unchanged, saved)
+        XCTAssertEqual(quiet, requests)
+        XCTAssertEqual(apple.calls, 1)
+        XCTAssertEqual(kit.buys + kit.restores + kit.unfinishedReads + kit.finishes, 0)
+        XCTAssertNil(reopened.purchaseObservationAccount)
+        await wire.awaitOwnerReview(false)
+        let request = await reopened.identity.pendingReviewForSignIn()
+        let reply = await reopened.signInFromSettings(replacing: request)
+        XCTAssertEqual(reply, "已登入個人服務。")
+        await reopened.checkExistingRegistration()
+        XCTAssertEqual(reopened.message, "已讀取這部裝置的登記。")
+        XCTAssertEqual(apple.calls, 2)
+        let final = await wire.counts()
+        XCTAssertEqual(final, ["registration": 0, "account/challenge": 2, "account/confirm": 2])
+    }
+
     func testRegisteredSettingsShowsOwnerWaitAndNeverReplaysApprovalToCheckQuota() async throws {
         let wire = try SessionWire(), apple = SessionApple(), kit = SessionStoreKit()
         let session = try runtime(wire, SessionJournal(), apple: apple, storeKit: kit)
         await session.checkExistingRegistration()
         await wire.awaitOwnerReview(true)
         let wait = await session.signInFromSettings()
-        XCTAssertEqual(wait, "本人帳號核對已送出，服務尚未開通。收到核對完成通知後再按登入；原紀錄保留，本次不會購買或使用辨識額度。")
+        XCTAssertEqual(wait, LiteNativeBuild.showsOwnerReview ? "本人申請已送出，服務尚未開通。請到「服務帳號與刪除」點「匯出本人核對資料」。收到核對完成通知後再登入。" : "本人帳號核對已送出，服務尚未開通。收到核對完成通知後再按登入；原紀錄保留，本次不會購買或使用辨識額度。")
         do { _ = try await session.personalBalance(); XCTFail("Owner review is pending") } catch {}
         let pending = await wire.counts()
         XCTAssertEqual(pending, ["registration": 0, "account/challenge": 1, "account/confirm": 1])
@@ -3319,6 +3394,139 @@ extension LiteNativeSessionTests {
         XCTAssertEqual(counts["service/status"], 1)
     }
 
+    // The journal can advance between rendering the button and tapping it.
+    private func exerciseStalePhotoQuery(_ scenario: String) async throws {
+        let path = captureFiles(); defer { try? FileManager.default.removeItem(at: path) }
+        let wire = try SessionWire(), journal = SessionJournal(), files = LiteCaptureDraftStore(directory: path)
+        let draft = try await captureFixture(wire, in: files)
+        let first = try runtime(wire, journal, captures: files)
+        await first.identity.signIn()
+        if scenario == "ready" { await wire.losePrepareBeforeReady() } else { await wire.loseRun() }
+        let started = try await first.recognizeSaved(recordID: draft.id, jpeg: draft.jpeg)
+        XCTAssertEqual(started.next, "status")
+        let session = try runtime(wire, journal, time: sessionTime + 6, captures: files)
+        let store = LiteStore(fileURL: path.appendingPathComponent("index.json"))
+        let original = LiteMeasureVM(native: session)
+        await original.restoreDraft(draft.id, in: store)
+        XCTAssertEqual(original.recognitionButtonTitle, "查詢這次辨識結果")
+        let outline = [[[5,5],[5,55],[55,55],[55,5]]]
+        if scenario == "manual" { await original.applyManual(outline, correctionIoU: 0.7) }
+        let prior = try await files.load(draft.id)
+        if scenario == "expired" {
+            await wire.replyToPhotoStatus(#"{"error":"lite_operation_expired","retry_action":"none","keep_local":true}"#, code: 410)
+        }
+        let final = try await session.service.resume(started.captureID, statusOnly: true,
+                                                     expectedOperation: started.operation) { _ in
+            throw LiteServiceFailure.invalidState
+        }
+        XCTAssertEqual(final.note, scenario == "manual" ? "confirmed" : scenario)
+        XCTAssertTrue(original.serviceResult?.needsStatusCheck == true)
+        let before = await wire.counts()
+        await original.recognizeNative(fromButton: true, queryOperation: started.operation)
+        let after = await wire.counts()
+        XCTAssertEqual(after, before)
+        XCTAssertEqual(after["service/prepare"], 1)
+        XCTAssertEqual(after["service/status"], 1)
+        XCTAssertEqual(after["service/run"] ?? 0, scenario == "ready" ? 0 : 1)
+        XCTAssertEqual(original.serviceResult, final)
+        XCTAssertEqual(original.draft?.jpeg, draft.jpeg)
+        XCTAssertEqual(original.draft?.encodedDepth, draft.encodedDepth)
+        XCTAssertFalse(original.busy)
+        if scenario == "manual" {
+            let persisted = try await files.load(draft.id)
+            XCTAssertEqual(original.polys, outline)
+            XCTAssertTrue(original.hasManualContour)
+            XCTAssertTrue(original.canOfferSavedOutline)
+            XCTAssertEqual(persisted, prior)
+            XCTAssertEqual(original.note, final.message)
+        } else if scenario == "confirmed" {
+            XCTAssertEqual(original.draft?.source, "cloud")
+            XCTAssertFalse(original.draft?.polygons.isEmpty ?? true)
+        } else {
+            XCTAssertEqual(original.note, final.message)
+            XCTAssertEqual(original.draft, draft)
+        }
+    }
+
+    func testStalePhotoQueryKeepsManualEditsUntilExplicitReplacement() async throws {
+        try await exerciseStalePhotoQuery("manual")
+    }
+    func testStalePhotoQueryShowsVerifiedExpiryWithoutUpload() async throws {
+        try await exerciseStalePhotoQuery("expired")
+    }
+    func testStalePhotoQueryShowsReadyForExplicitSend() async throws {
+        try await exerciseStalePhotoQuery("ready")
+    }
+    func testStalePhotoQueryAppliesStoredMaskWithoutUploading() async throws {
+        try await exerciseStalePhotoQuery("confirmed")
+    }
+
+    func testStalePhotoQueryDoesNotOfferMultipleOutlinesToDifferentAccount() async throws {
+        let path = captureFiles(); defer { try? FileManager.default.removeItem(at: path) }
+        let contours = [[[4,4],[4,26],[26,26],[26,4]], [[30,30],[30,54],[54,54],[54,30]]]
+        let wire = try SessionWire(contours: contours), journal = SessionJournal(), files = LiteCaptureDraftStore(directory: path)
+        let draft = try await captureFixture(wire, in: files)
+        let first = try runtime(wire, journal, captures: files)
+        await first.identity.signIn()
+        await wire.loseRun()
+        let held = try await first.recognizeSaved(recordID: draft.id, jpeg: draft.jpeg)
+        let session = try runtime(wire, journal, time: sessionTime + 6, captures: files)
+        let other = try runtime(wire, journal, time: sessionTime + 10, captures: files)
+        let store = LiteStore(fileURL: path.appendingPathComponent("index.json"))
+        let oldView = LiteMeasureVM(native: other)
+        await oldView.restoreDraft(draft.id, in: store)
+        XCTAssertEqual(oldView.recognitionButtonTitle, "查詢這次辨識結果")
+        let result = try await session.service.resume(held.captureID, statusOnly: true,
+                                                      expectedOperation: held.operation) { _ in
+            throw LiteServiceFailure.invalidState
+        }
+        XCTAssertEqual(result.expectedAccount, sessionHash)
+        XCTAssertEqual(result.note, "confirmed")
+        let ownView = LiteMeasureVM(native: session)
+        await ownView.restoreDraft(draft.id, in: store)
+        XCTAssertEqual(ownView.availableTargets?.polygons, contours)
+        let offered = try XCTUnwrap(ownView.availableTargets)
+        ownView.presentedTargets = offered
+        await session.identity.signOut()
+        XCTAssertNil(ownView.availableTargets)
+        XCTAssertNil(ownView.presentedTargets)
+        await ownView.confirmNativeTarget(0, from: offered)
+        XCTAssertEqual(ownView.draft, draft)
+        let otherHash = String(repeating: "b", count: 64)
+        await wire.setLoginAccount(otherHash)
+        await other.identity.signIn()
+        let account = try await other.identity.localServiceContext()
+        XCTAssertEqual(account.account, otherHash)
+        let before = await wire.counts()
+        await oldView.recognizeNative(fromButton: true, queryOperation: held.operation)
+        XCTAssertNil(oldView.availableTargets)
+        XCTAssertNil(oldView.presentedTargets)
+        XCTAssertEqual(oldView.note, LiteRecognitionAccountMismatch.message)
+        await oldView.replaceWithNativeResult()
+        XCTAssertNil(oldView.availableTargets)
+        XCTAssertNil(oldView.presentedTargets)
+        XCTAssertEqual(oldView.note, LiteRecognitionAccountMismatch.message)
+        let reopened = LiteMeasureVM(native: other)
+        await reopened.restoreDraft(draft.id, in: store)
+        XCTAssertNil(reopened.availableTargets)
+        XCTAssertEqual(reopened.note, LiteRecognitionAccountMismatch.message)
+        let persisted = try await files.load(draft.id)
+        XCTAssertEqual(persisted, draft)
+        let after = await wire.counts()
+        XCTAssertEqual(after, before)
+        XCTAssertEqual(after["service/run"], 1)
+        XCTAssertEqual(after["service/status"], 1)
+        await other.identity.signOut()
+        let offline = try runtime(wire, journal, time: sessionTime + 12, captures: files)
+        let offlineView = LiteMeasureVM(native: offline)
+        let startOffline = await wire.counts()
+        await offlineView.restoreDraft(draft.id, in: store)
+        XCTAssertEqual(offlineView.availableTargets?.polygons, contours)
+        let endOffline = await wire.counts()
+        XCTAssertEqual(endOffline, startOffline)
+    }
+
+
     func testLostRunReplyResumesFromSameDraftWithStatusOnly() async throws {
         let path = captureFiles(); defer { try? FileManager.default.removeItem(at: path) }
         let wire = try SessionWire(), journal = SessionJournal(), files = LiteCaptureDraftStore(directory: path)
@@ -3663,6 +3871,27 @@ extension LiteNativeSessionTests {
         XCTAssertNotNil(vm.estimate); XCTAssertTrue(vm.hasManualContour)
         let after = await wire.counts(); XCTAssertEqual(before, after)
         let readBack = try await files.load(draft.id); XCTAssertEqual(readBack.polygons, vm.polys)
+        let id = try LiteWoundRoster.newID(for: draft.id)
+        let location = LiteWoundLocation(side: "right", site: "heel")
+        XCTAssertTrue(vm.saveLocallyOnly)
+        let permit = try await r.woundPermit(id: id, owner: nil,
+            recognitionOwner: vm.recognitionOwnerForSave, localOnly: vm.saveLocallyOnly, store: store)
+        XCTAssertNil(permit)
+        do {
+            _ = try await r.woundPermit(id: id, owner: sessionHash, localOnly: vm.saveLocallyOnly, store: store)
+            XCTFail("Do not change a linked group")
+        } catch LiteWoundTrackingError.unavailable {}
+        XCTAssertNil(vm.saveCapture(in: store, selectedWoundID: "", location: location,
+            permit: LiteWoundPermit(id: id, account: sessionHash)))
+        let local = try XCTUnwrap(vm.saveCapture(in: store, selectedWoundID: "", location: location, permit: permit))
+        defer {
+            store.images.delete(local.imageName)
+            if let sidecar = local.depthName { store.images.delete(sidecar) }
+        }
+        XCTAssertNil(local.woundAccount)
+        XCTAssertEqual(store.images.rawBytes(local.imageName), draft.jpeg)
+        let saved = await wire.counts()
+        XCTAssertEqual(saved, before)
     }
 
     func testUnreadableMeasurementIndexPreventsDraftRecovery() async throws {
@@ -6098,6 +6327,11 @@ extension LiteNativeSessionTests {
         let ready = try await LiteHistoryRecognition.read(row, store: store, identity: service.identity,
             service: service.service, querying: pending)
         XCTAssertEqual(ready?.next, "run")
+        let explanation = LiteHistoryRecognition.unavailableMessage(for: try XCTUnwrap(ready))
+        XCTAssertEqual(LiteHistoryCopy(locale: Locale(identifier: "zh_Hant_TW")).text(explanation),
+                       "上次查詢時仍需送圖才能辨識。手繪圈選已保留，紀錄頁不會重送照片。")
+        XCTAssertEqual(LiteHistoryCopy(locale: Locale(identifier: "en_US")).text(explanation),
+                       "The last check showed that the photo was still needed. Your manual outline is saved. This page won’t resend the photo.")
         do {
             _ = try await LiteHistoryRecognition.read(row, store: store, identity: service.identity,
                 service: service.service, querying: pending)
@@ -6144,10 +6378,108 @@ extension LiteNativeSessionTests {
         XCTAssertEqual(after, before)
     }
 
+    private func legacyReadyHistory() async throws -> (SessionWire, SessionJournal, LiteStore, LiteRecord, LiteServiceRecord) {
+        let (wire, journal, store, saved, pending) = try await saveWhileWaiting(losePrepare: true)
+        var legacy = saved
+        legacy.savedRecognitionOperation = nil
+        legacy.savedRecognitionAccount = nil
+        let restored = try JSONDecoder().decode(LiteRecord.self, from: JSONEncoder().encode(legacy))
+        XCTAssertTrue(store.update(restored))
+        let session = try runtime(wire, journal, time: sessionTime + 10)
+        let local = try await LiteHistoryRecognition.read(restored, store: store, identity: session.identity, service: session.service)
+        XCTAssertEqual(local, pending)
+        let response = try await LiteHistoryRecognition.read(restored, store: store, identity: session.identity,
+                                                              service: session.service, querying: local)
+        let ready = try XCTUnwrap(response)
+        XCTAssertEqual(ready.next, "run")
+        XCTAssertEqual(ready.operation, ready.captureID)
+        XCTAssertNotNil(ready.reply?.receipt)
+        return (wire, journal, store, restored, ready)
+    }
+
+    func testHistoryLegacyReadyReopensWithReadOnlyHintAndNoDispatch() async throws {
+        let (wire, journal, store, row, ready) = try await legacyReadyHistory()
+        let image = try XCTUnwrap(store.images.rawBytes(row.imageName))
+        let sidecar = try XCTUnwrap(row.depthName)
+        let depth = try XCTUnwrap(store.images.rawBytes(sidecar))
+        let before = await wire.counts()
+        XCTAssertEqual(before["service/status"], 1)
+        XCTAssertNil(before["service/run"])
+        for second in [15, 20] {
+            XCTAssertTrue(store.reload())
+            let saved = try XCTUnwrap(store.records.first(where: { $0.id == row.id }))
+            XCTAssertNil(saved.savedRecognitionOperation)
+            XCTAssertNil(saved.savedRecognitionAccount)
+            let session = try runtime(wire, journal, time: sessionTime + second)
+            let local = try await LiteHistoryRecognition.read(saved, store: store, identity: session.identity, service: session.service)
+            XCTAssertEqual(local, ready)
+            let message = LiteHistoryRecognition.unavailableMessage(for: try XCTUnwrap(local))
+            XCTAssertEqual(LiteHistoryCopy(locale: Locale(identifier: "zh_Hant_TW")).text(message),
+                           "上次查詢時仍需送圖才能辨識。手繪圈選已保留，紀錄頁不會重送照片。")
+            XCTAssertEqual(LiteHistoryCopy(locale: Locale(identifier: "en_US")).text(message),
+                           "The last check showed that the photo was still needed. Your manual outline is saved. This page won’t resend the photo.")
+            do {
+                _ = try await LiteHistoryRecognition.read(saved, store: store, identity: session.identity,
+                                                          service: session.service, querying: local)
+                XCTFail("A ready journal must never authorize a run from history")
+            } catch LiteServiceFailure.conflict {}
+            XCTAssertEqual(store.images.rawBytes(saved.imageName), image)
+            XCTAssertEqual(store.images.rawBytes(sidecar), depth)
+            XCTAssertEqual(saved.polysJson, row.polysJson)
+            XCTAssertEqual(saved.surfaceCm2, row.surfaceCm2)
+        }
+        let after = await wire.counts()
+        XCTAssertEqual(after, before)
+    }
+
+    func testHistoryLegacyHintRejectsUnboundOrReplacementJobs() async throws {
+        let (_, _, _, _, ready) = try await legacyReadyHistory()
+        XCTAssertTrue(LiteHistoryRecognition.isOriginalReady(ready, captureID: ready.captureID))
+        var other = ready
+        other.operation = String(repeating: "b", count: 32)
+        XCTAssertFalse(LiteHistoryRecognition.isOriginalReady(other, captureID: ready.captureID))
+        other = ready
+        other.reply = nil
+        XCTAssertFalse(LiteHistoryRecognition.isOriginalReady(other, captureID: ready.captureID))
+        other = ready
+        other.note = "expired"
+        XCTAssertFalse(LiteHistoryRecognition.isOriginalReady(other, captureID: ready.captureID))
+        other = ready
+        other.dispatchAccountSHA256 = nil
+        other.accountSHA256 = nil
+        XCTAssertFalse(LiteHistoryRecognition.isOriginalReady(other, captureID: ready.captureID))
+    }
+
+    func testHistoryLegacyReadyHintHiddenForOtherPhotoOrAccount() async throws {
+        let (wire, journal, store, row, _) = try await legacyReadyHistory()
+        let s = try runtime(wire, journal, time: sessionTime + 15)
+        let image = try XCTUnwrap(store.images.save(jpeg: otherHistoryJPEG()))
+        defer { store.images.delete(image) }
+        var changed = row
+        changed.imageName = image
+        XCTAssertTrue(store.update(changed))
+        let mismatch = try await LiteHistoryRecognition.read(changed, store: store, identity: s.identity, service: s.service)
+        XCTAssertNil(mismatch)
+        XCTAssertTrue(store.update(row))
+        await s.identity.signOut()
+        await wire.setLoginAccount(String(repeating: "b", count: 64))
+        let other = try runtime(wire, journal, time: sessionTime + 20)
+        await other.identity.signIn()
+        let before = await wire.counts()
+        let hidden = try await LiteHistoryRecognition.read(row, store: store, identity: other.identity, service: other.service)
+        XCTAssertNil(hidden)
+        let after = await wire.counts()
+        XCTAssertEqual(before, after)
+        XCTAssertEqual(after["service/status"], 1)
+        XCTAssertNil(after["service/run"])
+    }
+
+
     func testHistoryCanReadOlderManualRecordWithoutOperationPin() async throws {
         let (wire, journal, store, row, pending) = try await saveWhileWaiting()
         var legacy = row
         legacy.savedRecognitionOperation = nil
+        legacy.savedRecognitionAccount = nil
         let bytes = try JSONEncoder().encode(legacy)
         XCTAssertFalse(String(decoding: bytes, as: UTF8.self).contains("savedRecognitionOperation"))
         let decoded = try JSONDecoder().decode(LiteRecord.self, from: bytes)
@@ -6224,10 +6556,10 @@ extension LiteNativeSessionTests {
         let vm = LiteMeasureVM(native: other, captureParticipation: { nil })
         await vm.restoreDraft(draft.id, in: store)
         await vm.applyManual([[[5,5],[5,55],[55,55],[55,5]]], correctionIoU: 0.7)
-        XCTAssertEqual(vm.pendingRecognitionOwner, sessionHash)
+        XCTAssertEqual(vm.recognitionOwnerForSave, sessionHash)
         let wound = try LiteWoundRoster.newID(for: draft.id)
         do {
-            _ = try await other.woundPermit(id: wound, owner: nil, recognitionOwner: vm.pendingRecognitionOwner)
+            _ = try await other.woundPermit(id: wound, owner: nil, recognitionOwner: vm.recognitionOwnerForSave)
             XCTFail("A different account must not open a wound for the pending job")
         } catch LiteWoundTrackingError.otherAccount {}
         XCTAssertNil(vm.saveCapture(in: store, selectedWoundID: "",
@@ -6242,5 +6574,531 @@ extension LiteNativeSessionTests {
         XCTAssertNil(counts["service/wounds"])
         XCTAssertNil(counts["service/status"])
         XCTAssertEqual(counts["service/run"], 1)
+    }
+}
+
+// The trace remains linked to the original job even after the service answers.
+extension LiteNativeSessionTests {
+    func testCompletedManualDraftRejectsDifferentAccountBeforeClaimAndSave() async throws {
+        let (wire, journal, files, draft, store) = try await interruptedPhoto()
+        let a = try runtime(wire, journal, time: sessionTime + 6, captures: files)
+        let drawing = [[[5,5],[5,55],[55,55],[55,5]]]
+        let original = LiteMeasureVM(native: a, captureParticipation: { nil })
+        await original.restoreDraft(draft.id, in: store)
+        await original.applyManual(drawing, correctionIoU: 0.7)
+        await original.resumePendingRecognition()
+        let confirmed = try XCTUnwrap(original.serviceResult)
+        XCTAssertEqual(confirmed.note, "confirmed")
+        XCTAssertEqual(confirmed.expectedAccount, sessionHash)
+        XCTAssertNil(original.pendingSaveOperation)
+        XCTAssertEqual(original.recognitionOwnerForSave, sessionHash)
+        await a.identity.signOut()
+        let b = try runtime(wire, journal, time: sessionTime + 10, captures: files)
+        let secondAccount = String(repeating: "b", count: 64)
+        await wire.setLoginAccount(secondAccount)
+        await b.identity.signIn()
+        let reopened = LiteMeasureVM(native: b, captureParticipation: { nil })
+        await reopened.restoreDraft(draft.id, in: store)
+        XCTAssertEqual(reopened.polys, drawing)
+        XCTAssertNil(reopened.pendingSaveOperation)
+        XCTAssertEqual(reopened.recognitionOwnerForSave, sessionHash)
+        let wound = try LiteWoundRoster.newID(for: draft.id)
+        do {
+            _ = try await b.woundPermit(id: wound, owner: nil, recognitionOwner: reopened.recognitionOwnerForSave)
+            XCTFail("Do not use a different account's slot after confirmation")
+        } catch LiteWoundTrackingError.otherAccount {}
+        let otherSave = reopened.saveCapture(in: store, selectedWoundID: "",
+            location: .init(side: "right", site: "heel"), permit: LiteWoundPermit(id: wound, account: secondAccount))
+        defer {
+            for row in store.records {
+                store.images.delete(row.imageName)
+                if let name = row.depthName { store.images.delete(name) }
+            }
+        }
+        XCTAssertNil(otherSave?.id)
+        let before = await wire.counts()
+        XCTAssertNil(before["service/wounds"])
+        guard otherSave == nil else { return }
+        let preserved = try await files.load(draft.id)
+        XCTAssertEqual(preserved.polygons, drawing)
+        XCTAssertEqual(preserved.jpeg, draft.jpeg)
+        XCTAssertEqual(preserved.encodedDepth, draft.encodedDepth)
+        await b.identity.signOut()
+        await wire.setLoginAccount(sessionHash)
+        let back = try runtime(wire, journal, time: sessionTime + 20, captures: files)
+        await back.identity.signIn()
+        let vm = LiteMeasureVM(native: back, captureParticipation: { nil })
+        await vm.restoreDraft(draft.id, in: store)
+        let permit = try await back.woundPermit(id: wound, owner: nil, recognitionOwner: vm.recognitionOwnerForSave)
+        XCTAssertEqual(permit?.account, sessionHash)
+        let row = try XCTUnwrap(vm.saveCapture(in: store, selectedWoundID: "",
+            location: .init(side: "right", site: "heel"), permit: permit))
+        XCTAssertEqual(row.savedRecognitionOperation, confirmed.operation)
+        XCTAssertEqual(row.savedRecognitionAccount, sessionHash)
+        let recovered = try await LiteHistoryRecognition.read(row, store: store, identity: back.identity, service: back.service)
+        XCTAssertEqual(recovered, confirmed)
+        let calls = await wire.counts()
+        XCTAssertEqual(calls["service/prepare"], 1)
+        XCTAssertEqual(calls["service/run"], 1)
+        XCTAssertEqual(calls["service/status"], 1)
+    }
+}
+
+
+extension LiteNativeSessionTests {
+    func testOfflineSaveDoesNotLetAnotherAccountClaimOrRegroupOriginalRecognition() async throws {
+        let (wire, journal, store, row, _) = try await saveWhileWaiting()
+        XCTAssertNil(row.woundAccount)
+        XCTAssertEqual(row.savedRecognitionAccount, sessionHash)
+        let group = try XCTUnwrap(store.wounds.first)
+        let old = try runtime(wire, journal)
+        await old.identity.signOut()
+        let offline = try await old.woundPermit(id: group.id, owner: nil, store: store)
+        XCTAssertNil(offline)
+        XCTAssertTrue(store.finishWound(group.id, account: nil))
+        XCTAssertTrue(store.resumeWound(group, permit: nil))
+        let mismatch = String(repeating: "b", count: 64)
+        await wire.setLoginAccount(mismatch)
+        let other = try runtime(wire, journal, time: sessionTime + 10)
+        await other.identity.signIn()
+        let unrelated = UUID().uuidString
+        var destination = store.newWound(id: unrelated)
+        destination.location = group.location
+        let b = LiteWoundPermit(id: group.id, account: mismatch)
+        XCTAssertFalse(store.maySave(to: group.id, permit: b))
+        XCTAssertFalse(store.finishWound(group.id, account: mismatch))
+        XCTAssertFalse(store.resumeWound(group, permit: b))
+        XCTAssertFalse(store.assign(row, to: destination, permit: LiteWoundPermit(id: unrelated, account: mismatch)))
+        // Check the current schema, then the two earlier formats, with and without the operation pin.
+        for format in [2, 1, 0] {
+            var legacy = row
+            if format < 2 { legacy.savedRecognitionAccount = nil }
+            if format == 0 { legacy.savedRecognitionOperation = nil }
+            XCTAssertTrue(store.update(legacy))
+            do {
+                _ = try await other.woundPermit(id: group.id, owner: nil, resume: true, store: store)
+                XCTFail("Do not bind the local group to another account")
+            } catch LiteWoundTrackingError.otherAccount {}
+            do {
+                _ = try await other.finishTracking(group, store: store)
+                XCTFail("Do not finish another account's wound")
+            } catch LiteWoundTrackingError.otherAccount {}
+            do {
+                _ = try await other.woundPermit(id: unrelated, owner: nil, store: store, including: row.id)
+                XCTFail("Do not reassign the local row to another account")
+            } catch LiteWoundTrackingError.otherAccount {}
+        }
+        let before = await wire.counts()
+        XCTAssertNil(before["service/wounds"])
+        XCTAssertNil(before["service/status"])
+        XCTAssertNil(store.records.first?.woundAccount)
+        XCTAssertEqual(store.records.first?.woundID, group.id)
+        await other.identity.signOut()
+        await wire.setLoginAccount(sessionHash)
+        let back = try runtime(wire, journal, time: sessionTime + 20)
+        await back.identity.signIn()
+        let permit = try await back.woundPermit(id: group.id, owner: nil, resume: true, store: store)
+        XCTAssertEqual(permit?.account, sessionHash)
+        XCTAssertTrue(store.resumeWound(group, permit: permit))
+        XCTAssertEqual(store.records.first?.woundAccount, sessionHash)
+        let after = await wire.counts()
+        XCTAssertEqual(after["service/run"], 1)
+        XCTAssertNil(after["service/status"])
+    }
+
+    func testOfflineTrackingChecksIndexAgainBeforeOpeningASlot() async throws {
+        let (wire, journal, store, row, _) = try await saveWhileWaiting(outlineOnly: true)
+        let group = try XCTUnwrap(store.wounds.first)
+        let owner = try runtime(wire, journal, time: sessionTime + 10)
+        await wire.onWoundRead {
+            await MainActor.run { XCTAssertTrue(store.finishWound(group.id, account: nil)) }
+        }
+        do {
+            _ = try await owner.woundPermit(id: group.id, owner: nil, store: store)
+            XCTFail("Stale group")
+        } catch LiteWoundTrackingError.changed {}
+        let calls = await wire.counts()
+        XCTAssertEqual(calls["service/wounds"], 1)
+        XCTAssertEqual(store.records.first?.id, row.id)
+        XCTAssertEqual(store.records.first?.woundEnded, true)
+        XCTAssertNil(store.records.first?.woundAccount)
+    }
+
+    func testUnpinnedLegacyPhotoMismatchDoesNotOpenTrackingSlot() async throws {
+        let (wire, journal, store, row, _) = try await saveWhileWaiting()
+        let owner = try runtime(wire, journal, time: sessionTime + 10)
+        let changed = try XCTUnwrap(store.images.save(jpeg: otherHistoryJPEG()))
+        defer { store.images.delete(changed) }
+        var legacy = row
+        legacy.savedRecognitionOperation = nil
+        legacy.savedRecognitionAccount = nil
+        legacy.imageName = changed
+        XCTAssertTrue(store.update(legacy))
+        do {
+            _ = try await owner.woundPermit(id: try XCTUnwrap(row.woundID), owner: nil, store: store)
+            XCTFail("Mismatched capture")
+        } catch LiteWoundTrackingError.unavailable {}
+        let calls = await wire.counts()
+        XCTAssertNil(calls["service/wounds"])
+        XCTAssertNil(store.records.first?.woundAccount)
+    }
+
+    func testMissingPinnedJournalBlocksLegacyAdoptionWithoutChangingPhoto() async throws {
+        let (wire, _, store, row, _) = try await saveWhileWaiting()
+        var legacy = row
+        legacy.savedRecognitionAccount = nil
+        XCTAssertTrue(store.update(legacy))
+        let photo = store.images.rawBytes(row.imageName)
+        let differentJournal = SessionJournal()
+        let owner = try runtime(wire, differentJournal, time: sessionTime + 10)
+        await owner.identity.signIn()
+        do {
+            _ = try await owner.woundPermit(id: try XCTUnwrap(row.woundID), owner: nil, store: store)
+            XCTFail("Missing journal for operation pin")
+        } catch LiteWoundTrackingError.unavailable {}
+        let calls = await wire.counts()
+        XCTAssertNil(calls["service/wounds"])
+        XCTAssertEqual(photo, store.images.rawBytes(row.imageName))
+        XCTAssertNil(store.records.first?.woundAccount)
+    }
+}
+
+extension LiteNativeSessionTests {
+    func testOtherLoginCannotReplaceManualDraftWithOriginalAccountsResult() async throws {
+        let (wire, journal, files, draft, store) = try await interruptedPhoto()
+        let first = try runtime(wire, journal, time: sessionTime + 6, captures: files)
+        let vm = LiteMeasureVM(native: first, captureParticipation: { nil })
+        await vm.restoreDraft(draft.id, in: store)
+        let drawing = [[[5,5],[5,55],[55,55],[55,5]]]
+        await vm.applyManual(drawing, correctionIoU: 0.7)
+        await vm.resumePendingRecognition()
+        XCTAssertEqual(vm.serviceResult?.note, "confirmed")
+        let manual = try await files.load(draft.id)
+        await first.identity.signOut()
+        let other = try runtime(wire, journal, time: sessionTime + 10, captures: files)
+        await wire.setLoginAccount(String(repeating: "b", count: 64))
+        await other.identity.signIn()
+        let reopened = LiteMeasureVM(native: other, captureParticipation: { nil })
+        await reopened.restoreDraft(draft.id, in: store)
+        XCTAssertTrue(reopened.canOfferSavedOutline)
+        let before = await wire.counts()
+        await reopened.replaceWithNativeResult()
+        XCTAssertEqual(reopened.note, LiteRecognitionAccountMismatch.message)
+        XCTAssertTrue(reopened.hasManualContour)
+        XCTAssertEqual(reopened.polys, drawing)
+        let retained = try await files.load(draft.id)
+        XCTAssertEqual(retained.revision, manual.revision)
+        XCTAssertEqual(retained.polygons, drawing)
+        let after = await wire.counts()
+        XCTAssertEqual(before, after)
+        await other.identity.signOut()
+        await wire.setLoginAccount(sessionHash)
+        let original = try runtime(wire, journal, time: sessionTime + 20, captures: files)
+        await original.identity.signIn()
+        let returned = LiteMeasureVM(native: original, captureParticipation: { nil })
+        await returned.restoreDraft(draft.id, in: store)
+        await returned.replaceWithNativeResult()
+        XCTAssertFalse(returned.hasManualContour)
+        XCTAssertNotEqual(returned.polys, drawing)
+        let calls = await wire.counts()
+        XCTAssertEqual(calls["service/run"], 1)
+    }
+}
+
+extension LiteNativeSessionTests {
+    func testSignedOutOfflineApplyUsesSavedResultWithoutStartingRecognitionAgain() async throws {
+        let (wire, journal, files, draft, store) = try await interruptedPhoto()
+        let first = try runtime(wire, journal, time: sessionTime + 6, captures: files)
+        let vm = LiteMeasureVM(native: first, captureParticipation: { nil })
+        await vm.restoreDraft(draft.id, in: store)
+        let drawing = [[[5,5],[5,55],[55,55],[55,5]]]
+        await vm.applyManual(drawing, correctionIoU: 0.7)
+        await vm.resumePendingRecognition()
+        XCTAssertEqual(vm.serviceResult?.note, "confirmed")
+        await first.identity.signOut()
+        let before = await wire.counts()
+        let offline = try runtime(wire, journal, time: sessionTime + 10, captures: files)
+        let reopened = LiteMeasureVM(native: offline, captureParticipation: { nil })
+        await reopened.restoreDraft(draft.id, in: store)
+        XCTAssertTrue(reopened.hasManualContour)
+        await reopened.replaceWithNativeResult()
+        XCTAssertNotEqual(reopened.polys, drawing)
+        XCTAssertFalse(reopened.hasManualContour)
+        XCTAssertEqual(reopened.recognitionOwnerForSave, sessionHash)
+        let after = await wire.counts()
+        XCTAssertEqual(after, before)
+        XCTAssertEqual(after["service/run"], 1)
+    }
+}
+
+extension LiteNativeSessionTests {
+    private func savedCloudPair() async throws -> (SessionWire, SessionJournal, LiteStore, LiteRecord, LiteServiceRecord) {
+        let path = captureFiles(), wire = try SessionWire(), journal = SessionJournal()
+        let files = LiteCaptureDraftStore(directory: path)
+        let index = path.appendingPathComponent("index.json")
+        let service = try runtime(wire, journal, captures: files)
+        let store = LiteStore(fileURL: index)
+        let draft = try await captureFixture(wire, in: files)
+        await service.identity.signIn()
+        let original = try await service.recognizeSaved(recordID: draft.id, jpeg: draft.jpeg)
+        XCTAssertEqual(original.note, "confirmed")
+        let vm = LiteMeasureVM(native: service, captureParticipation: { nil })
+        await vm.restoreDraft(draft.id, in: store)
+        XCTAssertEqual(vm.source, "cloud")
+        let ready = try XCTUnwrap(vm.draft)
+        let saved = try XCTUnwrap(vm.saveCapture(in: store, selectedWoundID: "",
+            location: .init(side: "right", site: "heel")))
+        XCTAssertEqual(vm.finishSavedCapture(in: store), saved.id)
+        await vm.markDraftSaved(ready, in: store)
+        let image = saved.imageName, sidecar = try XCTUnwrap(saved.depthName)
+        addTeardownBlock {
+            await MainActor.run {
+                store.images.delete(image); store.images.delete(sidecar)
+                try? FileManager.default.removeItem(at: path)
+            }
+        }
+        let reopened = LiteStore(fileURL: index)
+        let row = try XCTUnwrap(reopened.records.first)
+        XCTAssertEqual(row.source, "cloud")
+        XCTAssertEqual(row.savedRecognitionAccount, sessionHash)
+        XCTAssertNil(row.researchCapture)
+        XCTAssertEqual(reopened.images.rawBytes(image), draft.jpeg)
+        XCTAssertEqual(reopened.images.rawBytes(sidecar), draft.encodedDepth)
+        return (wire, journal, reopened, row, original)
+    }
+
+    func testHistorySavedCloudReceiptOnlyOnOwnerBuildAndOnlyOnTap() async throws {
+        let (wire, journal, store, row, original) = try await savedCloudPair()
+        let identity = try runtime(wire, journal, time: sessionTime + 10)
+        let before = await wire.counts()
+        let local = try await LiteHistoryRecognition.read(row, store: store, identity: identity.identity, service: identity.service)
+        let opened = await wire.counts()
+        XCTAssertEqual(before, opened)
+        if LiteNativeBuild.showsOwnerReview {
+            XCTAssertEqual(row.savedRecognitionOperation, original.operation)
+            let loaded = try XCTUnwrap(local)
+            XCTAssertEqual(loaded, original)
+            try await LiteHistoryRecognition.compare(loaded, for: row, store: store, identity: identity.identity, service: identity.service)
+        } else {
+            XCTAssertNil(local)
+        }
+        let final = await wire.counts()
+        XCTAssertEqual(final["service/status", default: 0], LiteNativeBuild.showsOwnerReview ? 1 : 0)
+        XCTAssertEqual(final["service/prepare"], 1)
+        XCTAssertEqual(final["service/run"], 1)
+        XCTAssertTrue(store.reload())
+        XCTAssertEqual(store.records.first?.polysJson, row.polysJson)
+        XCTAssertEqual(store.records.first?.surfaceCm2, row.surfaceCm2)
+    }
+}
+
+extension LiteNativeSessionTests {
+    func testHistorySavedCloudReceiptLegacyPhotoIsMatchedByIdentityAndOperation() async throws {
+        let (wire, journal, store, row, original) = try await savedCloudPair()
+        let s = try runtime(wire, journal, time: sessionTime + 10)
+        XCTAssertEqual(LiteHistoryRecognition.canInspect(row), LiteNativeBuild.showsOwnerReview)
+        var legacy = row
+        legacy.savedRecognitionOperation = nil
+        XCTAssertTrue(store.update(legacy))
+        let loaded = try await LiteHistoryRecognition.read(legacy, store: store, identity: s.identity, service: s.service)
+        XCTAssertEqual(loaded, LiteNativeBuild.showsOwnerReview ? original : nil)
+        legacy.savedRecognitionAccount = nil
+        XCTAssertFalse(LiteHistoryRecognition.canInspect(legacy))
+        var other = row
+        other.savedRecognitionOperation = String(repeating: "f", count: 32)
+        XCTAssertTrue(store.update(other))
+        let missing = try await LiteHistoryRecognition.read(other, store: store, identity: s.identity, service: s.service)
+        XCTAssertNil(missing)
+        do {
+            try await LiteHistoryRecognition.compare(original, for: row, store: store, identity: s.identity, service: s.service)
+            XCTFail("Stale saved operation")
+        } catch LiteServiceFailure.conflict { }
+        let counts = await wire.counts()
+        XCTAssertNil(counts["service/status"])
+        XCTAssertEqual(counts["service/run"], 1)
+    }
+
+    func testHistorySavedCloudReceiptRefusesOtherAccountAndMissingMedia() async throws {
+        let (wire, journal, store, row, original) = try await savedCloudPair()
+        let s = try runtime(wire, journal, time: sessionTime + 10)
+        await s.identity.signOut()
+        await wire.setLoginAccount(String(repeating: "b", count: 64))
+        let other = try runtime(wire, journal, time: sessionTime + 12)
+        await other.identity.signIn()
+        do {
+            try await LiteHistoryRecognition.compare(original, for: row, store: store, identity: other.identity, service: other.service)
+            XCTFail("Changed account")
+        } catch is LiteRecognitionAccountMismatch { XCTAssertTrue(LiteNativeBuild.showsOwnerReview) }
+          catch LiteServiceFailure.conflict { XCTAssertFalse(LiteNativeBuild.showsOwnerReview) }
+        await other.identity.signOut()
+        await wire.setLoginAccount(sessionHash)
+        let back = try runtime(wire, journal, time: sessionTime + 14)
+        await back.identity.signIn()
+        store.images.delete(row.imageName)
+        do {
+            try await LiteHistoryRecognition.compare(original, for: row, store: store, identity: back.identity, service: back.service)
+            XCTFail("Missing original")
+        } catch LiteServiceFailure.conflict { }
+        let counts = await wire.counts()
+        XCTAssertNil(counts["service/status"])
+        XCTAssertEqual(counts["service/run"], 1)
+    }
+
+    func testHistorySavedCloudReceiptIgnoresLateAnswerAfterRecordChanges() async throws {
+        let (wire, journal, store, row, original) = try await savedCloudPair()
+        let s = try runtime(wire, journal, time: sessionTime + 10)
+        await wire.onServiceStatus {
+            var changed = row
+            changed.savedRecognitionOperation = String(repeating: "d", count: 32)
+            XCTAssertTrue(store.update(changed))
+        }
+        do {
+            try await LiteHistoryRecognition.compare(original, for: row, store: store, identity: s.identity, service: s.service)
+            XCTFail("Changed while checking")
+        } catch LiteServiceFailure.conflict { }
+        let counts = await wire.counts()
+        XCTAssertEqual(counts["service/status", default: 0], LiteNativeBuild.showsOwnerReview ? 1 : 0)
+        XCTAssertEqual(counts["service/run"], 1)
+        XCTAssertEqual(store.records.first?.polysJson, row.polysJson)
+    }
+}
+
+extension LiteNativeSessionTests {
+    func testCaptureExplainsSavedOwnerRequestWithoutRepeatingLoginOrSendingTheDraft() async throws {
+        let path = captureFiles()
+        defer { try? FileManager.default.removeItem(at: path) }
+        let files = LiteCaptureDraftStore(directory: path), journal = SessionJournal()
+        let wire = try SessionWire(owner: String(repeating: "b", count: 32)), apple = SessionApple(), kit = SessionStoreKit()
+        let draft = try await captureFixture(wire, in: files)
+        let store = LiteStore(fileURL: path.appendingPathComponent("index.json"))
+        let first = try runtime(wire, journal, apple: apple, storeKit: kit, captures: files)
+        let vm = LiteMeasureVM(native: first)
+        await vm.restoreDraft(draft.id, in: store)
+        await vm.recognizeNative(fromButton: true)
+        XCTAssertTrue(vm.showRecognitionAccount)
+        await wire.awaitOwnerReview(true)
+        _ = await first.signInFromSettings(returnToCapture: { XCTFail("No approval yet") })
+        let original = try await first.identity.ownerReviewReference()
+        XCTAssertNotNil(original.operation)
+        let initial = await wire.counts()
+        vm.showRecognitionAccount = false
+        await vm.recognitionAccountDismissed()
+        let expected = LiteNativeBuild.showsOwnerReview
+            ? "手機已保存本人申請。請到設定的「服務登入、訂閱與刪帳」查看下一步。收到核對完成通知後再登入。"
+            : "個人服務暫時無法使用。可稍後再試，或在手機圈選。"
+        XCTAssertEqual(vm.note, expected)
+        let reopened = try runtime(wire, journal, apple: apple, storeKit: kit, captures: files)
+        let second = LiteMeasureVM(native: reopened)
+        await second.restoreDraft(draft.id, in: store)
+        await second.recognizeNative(fromButton: true)
+        XCTAssertEqual(second.note, expected)
+        XCTAssertFalse(second.showRecognitionAccount)
+        XCTAssertEqual(second.draft, draft)
+        XCTAssertNil(second.serviceResult)
+        let after = await wire.counts()
+        XCTAssertEqual(after, initial)
+        let kept = try await reopened.identity.ownerReviewReference()
+        XCTAssertEqual(kept.operation, original.operation)
+        XCTAssertEqual(apple.calls, 1)
+        XCTAssertEqual(kit.buys + kit.restores + kit.finishes, 0)
+        await wire.awaitOwnerReview(false)
+        let confirmation = await reopened.identity.pendingReviewForSignIn()
+        _ = await reopened.signInFromSettings(replacing: confirmation)
+        await second.resumePendingRecognition()
+        let confirmed = await wire.counts()
+        XCTAssertEqual(confirmed["account/confirm"], 2)
+        XCTAssertNil(confirmed["service/prepare"])
+        XCTAssertNil(confirmed["service/run"])
+        XCTAssertEqual(second.draft, draft)
+        await second.recognizeNative(fromButton: true)
+        let sent = await wire.counts()
+        XCTAssertEqual(sent["service/prepare"], 1)
+        XCTAssertEqual(sent["service/run"], 1)
+        XCTAssertEqual(second.serviceResult?.note, "confirmed")
+    }
+
+    func testCaptureOwnerRequestCopyMatchesTheSettingsDestinationInBothLanguages() {
+        let note = "手機已保存本人申請。請到設定的「服務登入、訂閱與刪帳」查看下一步。收到核對完成通知後再登入。"
+        XCTAssertEqual(LiteCaptureCopy(locale: Locale(identifier: "zh-Hant")).message(note), note)
+        XCTAssertEqual(LiteCaptureCopy(locale: Locale(identifier: "en")).message(note),
+            "Your request is saved on this phone. Open Settings → Sign-in, subscriptions and account deletion for next steps. Sign in again after you receive confirmation.")
+    }
+}
+
+private extension SessionWire {
+    func holdOriginalPhoto() throws {
+        var reply = try XCTUnwrap(golden["prepare"] as? [String: Any])
+        var receipt = try XCTUnwrap(reply["receipt"] as? [String: Any])
+        receipt["outcome"] = "running"
+        reply["state"] = "pending"
+        reply["retry_action"] = "status"
+        reply["receipt"] = receipt
+        replyToPhotoStatus(String(decoding: try JSONSerialization.data(withJSONObject: reply), as: UTF8.self), code: 202)
+    }
+}
+
+extension LiteNativeSessionTests {
+    func testAllowanceWaitsForConfirmedOutlineBeforeRefreshing() async throws {
+        let (wire, journal, files, draft, store) = try await interruptedPhoto()
+        let session = try runtime(wire, journal, time: sessionTime + 6, captures: files)
+        let vm = LiteMeasureVM(native: session, captureParticipation: { nil })
+        await vm.restoreDraft(draft.id, in: store)
+        var observedWhileBusy = false
+        let observation = vm.$serviceResult.sink { record in
+            guard record?.note == "confirmed" else { return }
+            observedWhileBusy = vm.busy
+            XCTAssertEqual(LiteAllowanceCaptureChange(record: record, busy: vm.busy), .applying)
+        }
+        defer { observation.cancel() }
+        await vm.resumePendingRecognition()
+        let record = try XCTUnwrap(vm.serviceResult)
+        XCTAssertTrue(observedWhileBusy)
+        XCTAssertFalse(vm.busy)
+        XCTAssertEqual(LiteAllowanceCaptureChange(record: record, busy: vm.busy),
+                       .changed(operation: record.operation, revision: record.revision))
+        let stored = try await files.load(draft.id)
+        XCTAssertFalse(stored.polygons.isEmpty)
+        XCTAssertEqual(stored.source, "cloud")
+        XCTAssertEqual(stored.jpeg, draft.jpeg)
+        XCTAssertEqual(stored.encodedDepth, draft.encodedDepth)
+        let calls = await wire.counts()
+        XCTAssertEqual(calls["service/run"], 1)
+        XCTAssertEqual(calls["service/status"], 1)
+    }
+
+    func testAllowanceCoalescesOnlyRepeatedRunningReceipt() async throws {
+        let (wire, journal, files, draft, store) = try await interruptedPhoto()
+        try await wire.holdOriginalPhoto()
+        func poll(_ offset: Int) async throws -> LiteServiceRecord {
+            let session = try runtime(wire, journal, time: sessionTime + offset, captures: files)
+            let vm = LiteMeasureVM(native: session)
+            await vm.restoreDraft(draft.id, in: store)
+            await vm.resumePendingRecognition()
+            return try XCTUnwrap(vm.serviceResult)
+        }
+        let first = try await poll(6)
+        let second = try await poll(12)
+        XCTAssertEqual(first.note, "pending")
+        XCTAssertGreaterThan(second.revision, first.revision)
+        XCTAssertGreaterThan(second.retryAt, first.retryAt)
+        let key = LiteAllowanceCaptureChange(record: first, busy: false)
+        XCTAssertEqual(key, LiteAllowanceCaptureChange(record: second, busy: true))
+        XCTAssertEqual(key, LiteAllowanceCaptureChange(record: second, busy: false))
+        var offline = second
+        offline.lastRequestWasOffline = true
+        XCTAssertNotEqual(key, LiteAllowanceCaptureChange(record: offline, busy: false))
+        var denied = second
+        denied.unverifiedStatusReply = true
+        XCTAssertNotEqual(key, LiteAllowanceCaptureChange(record: denied, busy: false))
+        var other = second
+        other.accountSHA256 = String(repeating: "b", count: 64)
+        XCTAssertNotEqual(key, LiteAllowanceCaptureChange(record: other, busy: false))
+        await wire.useSavedStatusAgain()
+        let settled = try await poll(18)
+        XCTAssertEqual(settled.note, "confirmed")
+        XCTAssertNotEqual(key, LiteAllowanceCaptureChange(record: settled, busy: false))
+        let calls = await wire.counts()
+        XCTAssertEqual(calls["service/run"], 1)
+        XCTAssertEqual(calls["service/status"], 3)
     }
 }

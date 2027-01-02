@@ -267,18 +267,54 @@ private actor BalanceTransport: LiteAuthenticatedTransport {
     }
 
     func testOfferSeparatesAttemptsPendingCompletedAndRemainingUses() throws {
-        let cases: [([String: Any], String)] = [
-            (["attempt_limit_reached": true], "今日辨識嘗試已達上限"),
-            ([:], "剩餘名額正由處理中的辨識使用，完成後可再查看。"),
-            (["used": 2, "pending": 0], "今天的辨識額度已用完。"),
-            (["limit": 10, "remaining": 8], "今天還可辨識 8 次")
+        let cases: [([String: Any], String, String)] = [
+            (["attempt_limit_reached": true], "今日辨識嘗試已達上限", "You have reached today’s analysis attempt limit."),
+            ([:], "目前沒有可用次數。", "No analyses available right now."),
+            (["used": 2, "pending": 0], "今天的辨識額度已用完。", "You have used today’s analysis allowance."),
+            (["limit": 10, "remaining": 8], "今天還可辨識 8 次", "Analyses left today: 8")
         ]
-        for (fields, expected) in cases {
-            let value = try JSONDecoder().decode(LitePersonalBalance.self, from: data(fields))
-            try value.validate(account: account, at: date)
-            XCTAssertEqual(value.availabilityMessage(locale: Locale(identifier: "zh-Hant")), expected)
-            XCTAssertNotEqual(value.availabilityMessage(locale: Locale(identifier: "en")), expected)
+        for (fields, zh, en) in cases {
+            let value = try checked(fields)
+            let detail = value.pending > 0
+            XCTAssertEqual(value.availabilityMessage(locale: Locale(identifier: "zh-Hant")),
+                           zh + (detail ? "\n已用 1 次，預留 1 次。預留不代表辨識成功。" : ""))
+            XCTAssertEqual(value.availabilityMessage(locale: Locale(identifier: "en")),
+                           en + (detail ? "\nUsed 1 · Reserved 1. A reservation does not confirm a result." : ""))
         }
+    }
+
+    func testUnsettledAnalysisShowsUsedAndReservedWithoutSuggestingUpgrade() throws {
+        let values: [([String: Any], String, String)] = [
+            (["used": 0, "remaining": 1], "今天還可辨識 1 次", "Analyses left today: 1"),
+            (["used": 0, "pending": 2], "目前沒有可用次數。", "No analyses available right now."),
+            (["plan": "plus", "limit": 15, "used": 10, "pending": 2, "remaining": 3],
+             "今天還可辨識 3 次", "Analyses left today: 3"),
+            (["plan": "free", "used": 3, "plus_limit": 12], "目前沒有可用次數。", "No analyses available right now.")
+        ]
+        for (fields, zh, en) in values {
+            let value = try checked(fields)
+            XCTAssertFalse(value.canGainUsesWithPlus)
+            XCTAssertEqual(value.availabilityMessage(locale: Locale(identifier: "zh_Hant_TW")),
+                           "\(zh)\n已用 \(value.used) 次，預留 \(value.pending) 次。預留不代表辨識成功。")
+            XCTAssertEqual(value.availabilityMessage(locale: Locale(identifier: "en_US")),
+                           "\(en)\nUsed \(value.used) · Reserved \(value.pending). A reservation does not confirm a result.")
+        }
+    }
+
+    func testQuotaMessageAfterStatusLookupOrDayResetDropsPriorReservation() throws {
+        let old = try checked(["used": 0, "remaining": 1])
+        let settled = try checked(["used": 1, "remaining": 1, "pending": 0])
+        XCTAssertEqual(old.remaining, settled.remaining)
+        XCTAssertNotEqual(old.availabilityMessage(locale: Locale(identifier: "en")), settled.availabilityMessage(locale: Locale(identifier: "en")))
+        XCTAssertEqual(settled.availabilityMessage(locale: Locale(identifier: "zh-Hant")), "今天還可辨識 1 次")
+        let next = try JSONDecoder().decode(LitePersonalBalance.self, from: data([
+            "as_of": old.resets_at, "resets_at": old.resets_at + 86400, "used": 0, "pending": 0, "remaining": 2
+        ]))
+        let reset = Date(timeIntervalSince1970: Double(old.resets_at))
+        XCTAssertFalse(old.isFresh(at: reset))
+        try next.validate(account: account, at: reset)
+        XCTAssertEqual(next.availabilityMessage(locale: Locale(identifier: "en")), "Analyses left today: 2")
+        XCTAssertEqual(next.availabilityMessage(locale: Locale(identifier: "zh-Hant")), "今天還可辨識 2 次")
     }
 
     func testOnlyExhaustedFreeAccountWithAvailablePlusCapacityGetsUpgradeLink() throws {

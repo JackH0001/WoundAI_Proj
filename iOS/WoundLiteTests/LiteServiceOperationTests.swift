@@ -1629,6 +1629,35 @@ extension LiteServiceOperationTests {
 }
 
 extension LiteServiceOperationTests {
+    func testUnconfirmedPhotoQueryExplainsFailureUntilSameJobCanBeChecked() async throws {
+        let (fixture, wire, journal, service) = try await setup()
+        let id = fixture.capture_id
+        let unavailable = Data(#"{"error":"lite_operation_unconfirmed","retry_action":"status","keep_local":true}"#.utf8)
+        await wire.plan([
+            ServiceStep(action: "prepare", data: Data(), networkError: .timedOut),
+            ServiceStep(action: "status", data: unavailable, code: 503, wait: "7"),
+            ServiceStep(action: "status", data: try fixture.bytes(fixture.prepare))
+        ])
+        _ = try await service.resume(id) { _ in XCTFail("Unexpected photo"); return nil }
+        let pending = try await client(wire, journal, 1005).resume(id, statusOnly: true) { _ in XCTFail("Unexpected photo"); return nil }
+        XCTAssertTrue(pending.pausesAutomaticReads)
+        XCTAssertEqual(pending.next, "status")
+        XCTAssertEqual(pending.message, "暫時無法確認辨識進度。請稍後再查詢，查詢不會重送照片。")
+        XCTAssertEqual(LiteCaptureCopy(locale: Locale(identifier: "en")).message(pending.message),
+                       "We couldn't check the analysis status. Try again later. Checking won't resend your photo.")
+        let restored = try await client(wire, journal, 1011).stored(id)
+        XCTAssertEqual(restored, pending)
+        let recovered = try await client(wire, journal, 1012).resume(id, statusOnly: true) { _ in XCTFail("Unexpected photo"); return nil }
+        XCTAssertEqual(recovered.operation, pending.operation)
+        XCTAssertEqual(recovered.next, "run")
+        XCTAssertFalse(recovered.pausesAutomaticReads)
+        XCTAssertNotEqual(recovered.message, pending.message)
+        let calls = await wire.requests()
+        XCTAssertEqual(calls.compactMap { $0.url?.lastPathComponent }, ["prepare", "status", "status"])
+    }
+}
+
+extension LiteServiceOperationTests {
     func testUnavailableStatusPreservesServerDeadlineAndNeverContinuesIntoImageUpload() async throws {
         let (fixture, wire, journal, service) = try await setup()
         let id = fixture.capture_id

@@ -246,6 +246,7 @@ class UsageLedger:
             rev, state = self._load(subject, day)
             if state['v'] == 1: return rev, state
             now = self.now()
+            if now < state['updated']: raise StateUnavailable('server clock moved backwards')
             if not self._apply_expiry(state, subject, day, now): return rev, state
             state['updated'] = now
             if self.store.compare_exchange(self.key(subject, day), rev, state):
@@ -280,7 +281,10 @@ class UsageLedger:
                 return old['proof']
             if len(state['entries']) + len(state['fences']) >= self.ATTEMPT_LIMIT:
                 raise StateUnavailable('bounded fence capacity exhausted; manual reconciliation required')
-            now = self.now(); proof = self._fence_proof(ticket)
+            now = self.now()
+            if now < state['updated'] or ticket.day >= now//86400:
+                raise StateUnavailable('server clock moved backwards during fence')
+            proof = self._fence_proof(ticket)
             state['fences'][ticket.operation] = dict(digest=ticket.request_digest, at=now, proof=proof)
             state['updated'] = now
             if self.store.compare_exchange(self.key(ticket.subject, ticket.day), rev, state): return proof
@@ -432,7 +436,9 @@ class UsageLedger:
                     raise UsageConflict('terminal receipt cannot change')
                 return self.receipt(ticket)
             if last[1] != 'running': raise UsageConflict('execution not claimed')
-            now = self.now(); e['history'].append([now, outcome, receipt_sha256]); state['updated'] = now
+            now = self.now()
+            if now < state['updated']: raise StateUnavailable('server clock moved backwards')
+            e['history'].append([now, outcome, receipt_sha256]); state['updated'] = now
             if self.store.compare_exchange(self.key(ticket.subject, ticket.day), rev, state):
                 return self.receipt(ticket)
         raise StateUnavailable('settlement contention')
@@ -444,7 +450,9 @@ class UsageLedger:
             last = e['history'][-1]
             if last[1] == 'cancelled' and last[2] == receipt_sha256: return self.receipt(ticket)
             if last[1] != 'reserved': raise UsageConflict('started or completed work cannot be cancelled')
-            now = self.now(); e['history'].append([now, 'cancelled', receipt_sha256]); state['updated'] = now
+            now = self.now()
+            if now < state['updated']: raise StateUnavailable('server clock moved backwards')
+            e['history'].append([now, 'cancelled', receipt_sha256]); state['updated'] = now
             if self.store.compare_exchange(self.key(ticket.subject, ticket.day), rev, state): return self.receipt(ticket)
         raise StateUnavailable('cancellation contention')
 

@@ -147,21 +147,33 @@ extension LiteNativeSession {
 
   /// Previously bound groups cannot be silently reopened by a stale handset.
   func woundPermit(id: String, owner: String?, resume: Bool = false,
-                   recognitionOwner: String? = nil, onLimit: ((LiteWoundRoster) -> Void)? = nil) async throws
+                   recognitionOwner: String? = nil, localOnly: Bool = false,
+                   store: LiteStore? = nil, including recordID: String? = nil,
+                   onLimit: ((LiteWoundRoster) -> Void)? = nil) async throws
     -> LiteWoundPermit?
   {
+    // Never use unresolved evidence to claim a slot, even with a live login.
+    if localOnly {
+      guard owner == nil else { throw LiteWoundTrackingError.unavailable }
+      return nil
+    }
     guard let context = try await trackingContext() else {
       if owner != nil { throw LiteWoundTrackingError.otherAccount }
       return nil
     }
-    // A pending capture may be attached to a new wound, so its owner
+    // A capture with a pending or completed result may be attached to a new wound, so its owner
     // must be checked separately before reading or claiming a roster slot.
     guard recognitionOwner == nil || recognitionOwner == context.account,
           owner == nil || owner == context.account else {
       throw LiteWoundTrackingError.otherAccount
     }
+    let start = identity.generation
+    let check = try await store?.checkTrackingLinks(id, including: recordID, for: context, service: service)
+    guard start == identity.generation else { throw LiteWoundTrackingError.changed }
+    try check?()
     let wire = try LiteWoundRoster.wireID(id)
     let status = try await woundRequest(context, action: "status")
+    try check?()
     if status.active.contains(wire) {
       guard status.active.prefix(status.limit).contains(wire) else {
         onLimit?(status)
@@ -172,6 +184,7 @@ extension LiteNativeSession {
     if owner != nil, !resume { throw LiteWoundTrackingError.ended }
     let result = try await woundRequest(
       context, action: "open", wound: wire, revision: status.revision, onLimit: onLimit)
+    try check?()
     guard result.active.prefix(result.limit).contains(wire) else {
       throw LiteWoundTrackingError.changed
     }
@@ -193,7 +206,7 @@ extension LiteNativeSession {
     return limit.isCurrent(in: self) ? limit : nil
   }
 
-  func finishTracking(_ group: LiteWoundGroup) async throws -> String? {
+  func finishTracking(_ group: LiteWoundGroup, store: LiteStore? = nil) async throws -> String? {
     guard let context = try await trackingContext() else {
       if group.account != nil { throw LiteWoundTrackingError.otherAccount }
       return nil
@@ -201,10 +214,16 @@ extension LiteNativeSession {
     guard group.account == nil || group.account == context.account else {
       throw LiteWoundTrackingError.otherAccount
     }
+    let start = identity.generation
+    let check = try await store?.checkTrackingLinks(group.id, including: nil, for: context, service: service)
+    guard start == identity.generation else { throw LiteWoundTrackingError.changed }
+    try check?()
     let wire = try LiteWoundRoster.wireID(group.id)
     let status = try await woundRequest(context, action: "status")
+    try check?()
     let result = try await woundRequest(
       context, action: "finish", wound: wire, revision: status.revision)
+    try check?()
     guard !result.active.contains(wire) else { throw LiteWoundTrackingError.changed }
     return context.account
   }

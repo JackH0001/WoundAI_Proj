@@ -11,11 +11,8 @@ import XCTest
     }
 
     func testStoreCaptureLimitMatchesTheCompiledProfileAndPreservesWithdrawalErrors() throws {
-        #if WOUND_LITE_STORE_DISTRIBUTION
-        let restricted = Bundle.main.object(forInfoDictionaryKey: "LiteResearchCaptureEnabled") as? String != "YES"
-        #else
-        let restricted = false
-        #endif
+        let restricted = LiteNativeBuild.includesService &&
+            Bundle.main.object(forInfoDictionaryKey: "LiteResearchCaptureEnabled") as? String != "YES"
         XCTAssertEqual(LiteResearchCopy.limitedCaptureNotice != nil, restricted)
         let title = "已重新同意：僅啟用新的研究上傳"
         let success = "已確認重新加入。僅新的拍攝可研究上傳；先前撤回、舊待傳版本與手機紀錄保留，不會自動重傳。"

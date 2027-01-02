@@ -10,6 +10,15 @@ final class LiteServiceCopyTests: XCTestCase {
         return try XCTUnwrap(PropertyListSerialization.propertyList(from: Data(contentsOf: url), format: nil) as? [String: String])
     }
 
+    func testStoreVerificationExplainsHowToRestoreWithoutBuyingAgain() throws {
+        let original = "目前無法驗證 App 來源。要恢復 Plus，請先重試驗證，無須重新訂閱。本機紀錄仍可查看。"
+        XCTAssertEqual(try table("zh-Hant")[original], original)
+        XCTAssertEqual(try table("en")[original], "We couldn’t verify this app. Retry verification to restore Plus. You don’t need to subscribe again. Your local records are still available.")
+        let progress = "正在確認 App 來源，請稍候…"
+        XCTAssertEqual(try table("zh-Hant")[progress], progress)
+        XCTAssertEqual(try table("en")[progress], "Verifying this app. Please wait…")
+    }
+
     func testBothTablesAreInTheAppAndHaveMatchingKeys() throws {
         let english = try table("en"), chinese = try table("zh-Hant")
         XCTAssertEqual(Set(english.keys), Set(chinese.keys))

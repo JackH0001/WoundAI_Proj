@@ -102,6 +102,21 @@ enum LiteOfferPlanStatus: Equatable {
     }
 }
 
+/// Only a pending payment prompt belongs to this page. Never cancel a transaction
+/// already handed to StoreKit when the sheet itself takes the scene out of focus.
+struct LiteCheckoutLifetime: ViewModifier {
+    @Environment(\.scenePhase) private var phase
+    @Binding var pending: UUID?
+
+    func body(content: Content) -> some View {
+        content
+            .onDisappear { pending = nil }
+            .onChange(of: phase) { _, next in
+                if next != .active { pending = nil }
+            }
+    }
+}
+
 /// The candidate injects a trusted service bridge. Reading the disclosures needs no service access.
 struct LiteNativePurchaseView: View {
     @Environment(\.liteRearLiDARAvailable) private var canCapture
@@ -121,6 +136,7 @@ struct LiteNativePurchaseView: View {
     }
     @Environment(\.scenePhase) private var phase
     @Environment(\.locale) private var locale
+    @State private var pendingCheckout: UUID?
     @State private var plan = LiteOfferPlanStatus.checking
     @State private var finishedInitialPriceCheck = false
     @State private var ownerPreparationNotice: String?
@@ -178,6 +194,7 @@ struct LiteNativePurchaseView: View {
             }
         }
         .navigationTitle(Self.title(canCapture: canSubscribe, locale: locale))
+        .modifier(LiteCheckoutLifetime(pending: $pendingCheckout))
         .task(id: end) {
             // A one-shot TimelineView can miss the deadline inside Form. Wake the
             // entire page together and leave the retry to the account holder.
@@ -345,7 +362,12 @@ struct LiteNativePurchaseView: View {
             Text(balance.availabilityMessage(locale: locale))
             if canSubscribe, balance.plan == .free, review == nil, let offer = store.offer {
                 Button(LiteServiceCopy.format("以 %@／月訂閱", locale: locale, offer.displayPrice)) {
+                    guard phase == .active, pendingCheckout == nil else { return }
+                    let tap = UUID()
+                    pendingCheckout = tap
                     Task { @MainActor in
+                        defer { if pendingCheckout == tap { pendingCheckout = nil } }
+                        guard pendingCheckout == tap else { return }
                         // A tap may arrive after the last screen update.
                         guard query.account == account, store.purchaseReview(for: account, at: Date()) == nil else { return }
                         let current = checked == query ? plan : .checking
@@ -355,7 +377,9 @@ struct LiteNativePurchaseView: View {
                         }, purchase: {
                             guard canSubscribe, query.account == account else { return }
                             recheckForPurchase = nil
-                            await store.purchase(accepting: offer, for: account)
+                            await store.purchase(accepting: offer, for: account) {
+                                pendingCheckout == tap
+                            }
                         })
                     }
                 }

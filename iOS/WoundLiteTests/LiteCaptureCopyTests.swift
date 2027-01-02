@@ -45,7 +45,13 @@ import SwiftUI
         XCTAssertEqual(a["關閉清單"], "Close list")
         XCTAssertEqual(en.format("照片 %@", "2"), "Photo 2")
         XCTAssertEqual(zh.format("照片 %@", "2"), "照片 2")
-        XCTAssertEqual(a.count, 204); XCTAssertEqual(Set(a.keys), Set(b.keys))
+        let savedRequest = "手機已保存本人申請。請到設定的「服務登入、訂閱與刪帳」查看下一步。收到核對完成通知後再登入。"
+        XCTAssertEqual(b[savedRequest], savedRequest)
+        XCTAssertEqual(a[savedRequest], "Your request is saved on this phone. Open Settings → Sign-in, subscriptions and account deletion for next steps. Sign in again after you receive confirmation.")
+        let queryUnavailable = "暫時無法確認辨識進度。請稍後再查詢，查詢不會重送照片。"
+        XCTAssertEqual(b[queryUnavailable], queryUnavailable)
+        XCTAssertEqual(a[queryUnavailable], "We couldn't check the analysis status. Try again later. Checking won't resend your photo.")
+        XCTAssertEqual(a.count, 206); XCTAssertEqual(Set(a.keys), Set(b.keys))
         for (key, value) in a {
             XCTAssertEqual(b[key],key); XCTAssertFalse(value.isEmpty)
             XCTAssertEqual(key.components(separatedBy: "%@").count,value.components(separatedBy: "%@").count)
@@ -67,8 +73,10 @@ import SwiftUI
     func testPersonalAnalysisNoticeMatchesInstalledResearchScopeInBothLanguages() {
         let en = LiteCaptureCopy(locale: Locale(identifier: "en_US"), presentation: .sandbox)
         let zh = LiteCaptureCopy(locale: Locale(identifier: "zh_Hant_TW"), presentation: .sandbox)
-        #if WOUND_LITE_STORE_DISTRIBUTION
-        if Bundle.main.object(forInfoDictionaryKey: "LiteResearchCaptureEnabled") as? String != "YES" {
+        if LiteNativeBuild.includesService,
+           Bundle.main.object(forInfoDictionaryKey: "LiteResearchCaptureEnabled") as? String != "YES" {
+            XCTAssertTrue(en.personalAnalysisNotice.contains("paper targets or artificial models"))
+            XCTAssertTrue(zh.personalAnalysisNotice.contains("紙上標靶或人造模型"))
             XCTAssertTrue(en.personalAnalysisNotice.contains("only this photo is sent"))
             XCTAssertTrue(en.personalAnalysisNotice.contains("The depth map stays on your device."))
             XCTAssertTrue(en.personalAnalysisNotice.contains("does not send new photos or depth maps to the research service"))
@@ -77,7 +85,6 @@ import SwiftUI
             XCTAssertTrue(zh.personalAnalysisNotice.contains("不會將新拍的照片或深度圖送往研究服務"))
             return
         }
-        #endif
         XCTAssertEqual(en.personalAnalysisNotice, "Send only photos of paper targets or artificial models. Personal cloud analysis sends this photo and checks your allowance. You can also trace the outline on your device. Research upload requires separate consent.")
         XCTAssertEqual(zh.personalAnalysisNotice, "請只送出紙上標靶或人造模型的照片。個人雲端辨識會傳送這張照片並核對您的額度。您也可以在手機上自行圈選。研究上傳須另行同意。")
     }

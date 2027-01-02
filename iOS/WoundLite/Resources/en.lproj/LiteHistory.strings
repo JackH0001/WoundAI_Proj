@@ -202,7 +202,9 @@
 "正在查詢原辨識結果…" = "Checking the original result…";
 "這次辨識沒有找到圈選，手繪紀錄不變。" = "No cloud outline was found. Your manual outline is unchanged.";
 "雲端結果已過查詢期限，手繪紀錄不變。" = "The cloud result has expired. Your manual outline is unchanged.";
+"上次查詢時仍需送圖才能辨識。手繪圈選已保留，紀錄頁不會重送照片。" = "The last check showed that the photo was still needed. Your manual outline is saved. This page won’t resend the photo.";
 "查無可用的辨識結果。手繪紀錄仍在，沒有重送照片。" = "No result is available. Your manual outline is saved and the photo was not resent.";
 "請登入原本的個人服務帳號，再查詢這筆辨識。" = "Sign in to the original personal service account to check this result.";
 "暫時無法確認這筆辨識，原紀錄已保留。" = "Recognition could not be verified. Your saved record is unchanged.";
 "辨識結果尚未確認，可稍後再查。" = "The result is still unconfirmed. Try checking again later.";
+"這些辨識紀錄來自不同帳號。請分開記錄，原照片已保留。" = "These results belong to different accounts. Keep them in separate timelines. Your original photos are saved.";
